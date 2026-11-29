@@ -3851,10 +3851,20 @@ test("v2.5.8: strict targets auto-sanitize slash/dot MCP names, migrate legacy i
     );
     const cursorAfter = JSON.parse(await readFile(cursorFile, "utf8"));
     assert.equal(
-      cursorAfter.mcpServers["makenotion/notion-mcp-server"].type,
+      cursorAfter.mcpServers["makenotion-notion-mcp-server"].type,
       "sse",
-      "SSE-capable targets like Cursor infer type: sse for /sse endpoints",
+      "SSE-capable targets like Cursor infer type: sse for /sse endpoints and sanitize slash names",
     );
+    assert.equal(cursorAfter.mcpServers["makenotion/notion-mcp-server"], undefined);
+    // Verify all non-VS Code built-in targets enforce strict-id naming (including Antigravity)
+    const allBuiltins = getBuiltinTargets(fakeHome, "win32");
+    for (const tg of allBuiltins) {
+      if (tg.id === "vscode") {
+        assert.notEqual(tg.namePolicy, "strict-id", "VS Code must preserve Gallery slash/dot IDs");
+      } else {
+        assert.equal(tg.namePolicy, "strict-id", `Target ${tg.id} must enforce strict-id naming`);
+      }
+    }
     const expectedHomePosix = fakeHome.replaceAll("\\", "/");
     assert.equal(piAfter.mcpServers["ssh-mcp-server"].args[0], `${expectedHomePosix}/.ssh-mcp/build/index.js`);
     assert.equal(piAfter.mcpServers["ssh-mcp-server"].args[2], `${expectedHomePosix}/.ssh-mcp/servers.json`);

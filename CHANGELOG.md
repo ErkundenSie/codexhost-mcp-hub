@@ -2,6 +2,13 @@
 
 本项目记录每个正式版本的主要新增功能、优化与问题修复。
 
+## [v2.5.9] - 2026-11-30
+
+### 🛠️ Antigravity 与全非 VS Code 目标安全键名统一
+- **修复 Antigravity (`agy`) 含 `/` 名称导致工具无法启用的问题**：Antigravity 按 `mcp/<serverName>/<tool>.json` 存储工具 schema，名称中带 `/` 会被拆分为多层嵌套目录，导致连接正常但全部工具处于未启用状态。现将 `namePolicy: "strict-id"` 统一覆盖至 **Antigravity、Cursor、CodeBuddy、Kimi、WorkBuddy、Qoder / Qoder CN、ZCode、Hermes、DeepSeek Desktop / Web** 及项目级 `.cursor/mcp.json`（除 VS Code 保留商店原名外，全部 23 个其他内置 AI 目标统一自动映射为 `[A-Za-z0-9_-]` 安全键名，并自动迁移清理旧非法键）。
+
+---
+
 ## [v2.5.8] - 2026-11-29
 
 ### 🛠️ 跨 AI 同步兼容性与 OAuth 错误体验升级
