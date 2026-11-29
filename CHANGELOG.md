@@ -2,6 +2,16 @@
 
 本项目记录每个正式版本的主要新增功能、优化与问题修复。
 
+## [v2.5.8] - 2026-11-29
+
+### 🛠️ 跨 AI 同步兼容性与 OAuth 错误体验升级
+- **严格目标 MCP 名称自动安全映射**：同步至 **Pi**、**Oh My Pi (`omp`)**、**Codex**、**Grok**、**Claude Code / Desktop**、**Copilot CLI**、**OpenCode**、**Gemini CLI**、**Qwen Code**、**Kiro CLI**、**Devin CLI** 及项目级 `.codex/config.toml` / `.mcp.json` / `opencode.json` 时，自动将含 `/` 或 `.` 的 VS Code 商店命名空间 ID（如 `microsoft/playwright-mcp`、`io.github.upstash/context7`）映射为合规键名（`microsoft-playwright-mcp`、`io-github-upstash-context7`），同时在 VS Code 端保留原名与商店元数据；已写入的旧非法键名在下次应用时自动迁移清理，双向自动同步保持关联不重名。
+- **VS Code 专用变量兼容与提示**：同步至非 VS Code 目标时自动将 `${userHome}` 展开为本机真实用户目录（`probe.mjs` 探测本地脚本路径时同步展开校验）；对包含 `${input:...}` 的配置在卡片上展示「含 VS Code 变量」提醒标签。
+- **SSE 端点自动识别与探测回退**：VS Code 中标注为 `http` 的 `/sse` 地址（如 `http://127.0.0.1:3845/sse`）在同步至支持 SSE 的目标（如 Claude / Cursor / Copilot）时自动写入 `"type": "sse"`，同时尊重不支持旧版 SSE 的目标（Pi / OMP）与 VS Code 原有格式；连通探测遇到 `POST` 返回 `404/405` 时自动回退为 `GET` SSE 握手并安全释放连接。
+- **OAuth 结构化错误透传与非 DCR 引导**：`oauth/start`、`oauth/refresh`、`oauth/apply-header` 改为返回结构化错误载荷，不再被 CodexHost IPC 屏蔽为泛化的 `Extension backend could not complete the call`；遇到不支持 RFC 7591 动态客户端注册的服务（如官方 GitHub MCP）时弹出明确引导弹窗并支持一键跳转编辑填写 PAT / 请求头；新增 `bearerTokenEnvVar` 表单校验，防止误填 `KEY=VALUE`。
+
+---
+
 ## [v2.5.7] - 2026-11-27
 
 ### 🛠️ 稳定性与代码质量全面优化

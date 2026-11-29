@@ -459,6 +459,29 @@ export async function mount(root, api) {
     render();
     try {
       const res = await api.backend.invoke("oauth/start", { id: server.id });
+      if (res && res.ok === false) {
+        if (res.code === "OAUTH_NO_DCR") {
+          let fallbackOrigin = "";
+          try {
+            fallbackOrigin = new URL(server.transport?.url || "").origin;
+          } catch {
+            fallbackOrigin = server.transport?.url || "";
+          }
+          state.modal = {
+            type: "oauth-no-dcr",
+            server,
+            serverName: server.alias ? `${server.name}（${server.alias}）` : server.name,
+            authOrigin: res.meta?.authOrigin || fallbackOrigin,
+          };
+          return;
+        }
+        const errText =
+          res.code === "OAUTH_NO_METADATA"
+            ? t("oauthErrNoMetadata")
+            : res.error || "Unknown error";
+        showToast(t("oauthToastFailed", { name: server.name, error: errText }), true);
+        return;
+      }
       state.oauthPendingById[server.id] = {
         status: "pending",
         sessionId: res.sessionId,
@@ -504,6 +527,10 @@ export async function mount(root, api) {
     render();
     try {
       const res = await api.backend.invoke("oauth/refresh", { id: server.id });
+      if (res && res.ok === false) {
+        showToast(res.error || t("oauthErrRefreshFailed"), true);
+        return;
+      }
       if (res?.overview) {
         state.overview = res.overview;
         hydratePendingOAuth(state.overview);
@@ -576,7 +603,11 @@ export async function mount(root, api) {
         targets: [...targetIds],
         autoEnable: true,
       });
-      await api.backend.invoke("oauth/apply-header", { id: serverId });
+      const headerRes = await api.backend.invoke("oauth/apply-header", { id: serverId });
+      if (headerRes && headerRes.ok === false) {
+        showToast(headerRes.error || t("oauthErrApplyHeaderFailed"), true);
+        return;
+      }
       const res = await api.backend.invoke("servers/apply-single", { id: serverId });
       state.overview = res.overview;
       hydratePendingOAuth(state.overview);

@@ -10,6 +10,7 @@
  */
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { chmod, readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -20,6 +21,27 @@ const SESSION_TTL_MS = 180_000;
 const TOKEN_SKEW_MS = 60_000;
 const AUTO_REFRESH_THRESHOLD_MS = 5 * 60_000;
 const AUTO_REFRESH_INTERVAL_MS = 60_000;
+
+function readClientVersion() {
+  try {
+    const { version } = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+    if (typeof version === "string" && version.trim()) return version.trim();
+  } catch {
+    // Fallback when manifest.json is unavailable
+  }
+  return "0.0.0";
+}
+
+export class OAuthError extends Error {
+  constructor(code, message, meta = null) {
+    super(message);
+    this.name = "OAuthError";
+    this.code = code || "OAUTH_ERROR";
+    if (meta && typeof meta === "object") {
+      this.meta = meta;
+    }
+  }
+}
 
 export function normalizeOAuthServerKey(rawUrl) {
   const u = new URL(String(rawUrl ?? "").trim());
@@ -145,7 +167,7 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
           params: {
             protocolVersion: "2024-11-05",
             capabilities: {},
-            clientInfo: { name: "codexhost-mcp-hub", version: "2.5.4" },
+            clientInfo: { name: "codexhost-mcp-hub", version: readClientVersion() },
           },
         }),
       },
@@ -224,8 +246,10 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
   }
 
   if (!authMeta) {
-    throw new Error(
+    throw new OAuthError(
+      "OAUTH_NO_METADATA",
       `OAuth metadata not found for ${origin} (server does not expose RFC 9728 / RFC 8414 discovery endpoints)`,
+      { origin },
     );
   }
 
@@ -236,6 +260,7 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
       : [];
 
   return {
+    authOrigin,
     authorizationEndpoint: authMeta.authorization_endpoint,
     tokenEndpoint: authMeta.token_endpoint,
     registrationEndpoint: isHttpUrl(authMeta.registration_endpoint) ? authMeta.registration_endpoint : null,
@@ -246,10 +271,12 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
   };
 }
 
-async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutMs = 5000) {
+async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutMs = 5000, authOrigin = "") {
   if (!registrationEndpoint) {
-    throw new Error(
+    throw new OAuthError(
+      "OAUTH_NO_DCR",
       "Authorization server does not advertise a Dynamic Client Registration (RFC 7591) endpoint",
+      { authOrigin },
     );
   }
   const res = await fetchJsonWithTimeout(
@@ -272,7 +299,10 @@ async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutM
   );
   if (!res.ok || !res.json || typeof res.json.client_id !== "string" || !res.json.client_id.trim()) {
     const errMsg = res.json?.error_description || res.json?.error || `HTTP ${res.status}`;
-    throw new Error(`OAuth dynamic client registration failed: ${errMsg}`);
+    throw new OAuthError("OAUTH_DCR_FAILED", `OAuth dynamic client registration failed: ${errMsg}`, {
+      authOrigin,
+      status: res.status,
+    });
   }
   return {
     clientId: res.json.client_id.trim(),
@@ -545,7 +575,10 @@ export class OAuthManager {
   async startLogin(server, timeoutMs = 5000) {
     const url = server?.transport?.url;
     if (!url || (server.transport?.type !== "http" && server.transport?.type !== "sse")) {
-      throw new Error("OAuth is only supported for HTTP or SSE MCP servers");
+      throw new OAuthError(
+        "OAUTH_UNSUPPORTED_TRANSPORT",
+        "OAuth is only supported for HTTP or SSE MCP servers",
+      );
     }
     const serverKey = normalizeOAuthServerKey(url);
     this._cleanupSession(server.id, null);
@@ -580,7 +613,7 @@ export class OAuthManager {
     let client;
     try {
       meta = await discoverOAuthMetadata(url, timeoutMs);
-      client = await registerDynamicClient(meta.registrationEndpoint, redirectUri, timeoutMs);
+      client = await registerDynamicClient(meta.registrationEndpoint, redirectUri, timeoutMs, meta.authOrigin);
     } catch (err) {
       try {
         httpServer.close();
@@ -733,7 +766,10 @@ export class OAuthManager {
       const record = found?.record;
       const actualKey = found?.storageKey || storageKey;
       if (!record || !record.refreshToken || !record.tokenEndpoint) {
-        throw new Error("No refresh token available for this MCP server — please log in again");
+        throw new OAuthError(
+          "OAUTH_NO_REFRESH_TOKEN",
+          "No refresh token available for this MCP server — please log in again",
+        );
       }
       const previousAccessToken = record.accessToken || "";
       const payload = buildTokenFormBody({
@@ -757,7 +793,7 @@ export class OAuthManager {
       );
       if (!res.ok || !res.json || typeof res.json.access_token !== "string" || !res.json.access_token) {
         const errMsg = res.json?.error_description || res.json?.error || `HTTP ${res.status}`;
-        throw new Error(`Token refresh failed: ${errMsg}`);
+        throw new OAuthError("OAUTH_REFRESH_FAILED", `Token refresh failed: ${errMsg}`);
       }
       const expiresIn = Number(res.json.expires_in);
       const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : null;

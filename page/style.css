@@ -1051,7 +1051,8 @@
   color: var(--cx-page-danger, #cf222e);
 }
 
-.mh-tag-alias {
+.mh-tag-alias,
+.mh-tag-warn {
   border-color: var(--mh-amber-border);
   background: var(--mh-amber-bg);
   color: var(--mh-amber);

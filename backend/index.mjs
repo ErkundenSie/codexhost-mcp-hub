@@ -9,10 +9,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   detectBuiltinMcp,
+  detectVscodeInputPlaceholders,
   isCodexhostLoopbackServer,
   normalizeServerName,
   normalizeTransport,
   parseMcpJsonInput,
+  resolveTargetServerName,
+  resolveTransportForTarget,
   transportSignature,
 } from "../shared/models.mjs";
 import {
@@ -21,7 +24,7 @@ import {
   getProjectTargetDescriptors,
   readTargetConfig,
 } from "./adapters.mjs";
-import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthManager } from "./oauth.mjs";
+import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthError, OAuthManager } from "./oauth.mjs";
 import { probeMcpServer } from "./probe.mjs";
 import { HubStore, normalizeAutoSyncConfig } from "./store.mjs";
 import { McpFileWatcher } from "./watcher.mjs";
@@ -264,6 +267,8 @@ export function createHubController({
           name: target.name,
           shortName: target.shortName || target.name,
           format: target.format,
+          namePolicy: target.namePolicy || "default",
+          supportsSse: target.supportsSse !== false,
           rootKey: target.rootKey,
           defaultPath: target.defaultPath,
           configPath: target.configPath,
@@ -291,7 +296,12 @@ export function createHubController({
       for (const server of state.servers) {
         if (!server.enabled) continue;
         if (Array.isArray(server.targets) && server.targets.includes(targetScan.id)) {
-          desired[server.name] = server;
+          const nativeName = resolveTargetServerName(server.name, targetScan);
+          const effectiveTransport = resolveTransportForTarget(server.transport, targetScan, home);
+          desired[nativeName] = {
+            ...server,
+            transport: effectiveTransport,
+          };
         }
       }
     }
@@ -428,6 +438,22 @@ export function createHubController({
     const hubVariantKeys = new Set(
       state.servers.map((s) => `${s.name}\u0000${transportSignature(s.transport)}`),
     );
+    const isRepresentedInHub = (target, nativeName, sig) => {
+      if (hubVariantKeys.has(`${nativeName}\u0000${sig}`)) return true;
+      const ownerId = getManagedOwnerId(state, target.id, nativeName);
+      if (ownerId) {
+        const owner = state.servers.find((s) => s.id === ownerId);
+        if (owner) {
+          const effSig = transportSignature(resolveTransportForTarget(owner.transport, target, home));
+          if (effSig === sig) return true;
+        }
+      }
+      return state.servers.some(
+        (s) =>
+          resolveTargetServerName(s.name, target) === nativeName &&
+          transportSignature(resolveTransportForTarget(s.transport, target, home)) === sig,
+      );
+    };
     const byVariant = new Map();
     const countByName = new Map();
     const excludedBuiltins = [];
@@ -446,7 +472,9 @@ export function createHubController({
         const sig = transportSignature(ns.transport);
         const variantKey = `${ns.name}\u0000${sig}`;
         const existing = byVariant.get(variantKey);
+        const inHub = isRepresentedInHub(tg, ns.name, sig);
         if (existing) {
+          if (inHub) existing.alreadyInHub = true;
           if (!existing.presentIn.some((p) => p.targetId === tg.id)) {
             existing.presentIn.push({ targetId: tg.id, targetName: tg.shortName || tg.name });
           }
@@ -457,7 +485,7 @@ export function createHubController({
             transport: ns.transport,
             enabled: ns.enabled,
             isLoopback: ns.isLoopback,
-            alreadyInHub: hubVariantKeys.has(variantKey),
+            alreadyInHub: inHub,
             presentIn: [{ targetId: tg.id, targetName: tg.shortName || tg.name }],
           });
           countByName.set(ns.name, (countByName.get(ns.name) ?? 0) + 1);
@@ -536,35 +564,51 @@ export function createHubController({
     const enrichedServers = state.servers.map((s) => {
       const builtin = detectBuiltinMcp(s.name, s.transport);
       const targetStatuses = {};
+      const targetNativeNames = {};
       for (const tg of targets) {
-        const native = nativeLookupByTarget.get(tg.id)?.get(s.name);
-        const ownerId = getManagedOwnerId(state, tg.id, s.name);
+        const nativeName = resolveTargetServerName(s.name, tg);
+        if (nativeName !== s.name) {
+          targetNativeNames[tg.id] = nativeName;
+        }
+        const effectiveTransport = resolveTransportForTarget(s.transport, tg, home);
+        const native = nativeLookupByTarget.get(tg.id)?.get(nativeName);
+        const legacyInvalidNative =
+          nativeName !== s.name ? nativeLookupByTarget.get(tg.id)?.get(s.name) : null;
+        const legacyOwnedByMe = Boolean(
+          legacyInvalidNative && getManagedOwnerId(state, tg.id, s.name) === s.id,
+        );
+        const ownerId = getManagedOwnerId(state, tg.id, nativeName);
         const selected = s.enabled && Array.isArray(s.targets) && s.targets.includes(tg.id);
         const siblingWantsTarget = state.servers.some(
           (other) =>
             other.id !== s.id &&
-            other.name === s.name &&
+            resolveTargetServerName(other.name, tg) === nativeName &&
             other.enabled &&
             Array.isArray(other.targets) &&
             other.targets.includes(tg.id),
         );
         if (selected) {
           if (!native) {
-            targetStatuses[tg.id] = "pending-add";
+            targetStatuses[tg.id] = legacyOwnedByMe ? "pending-update" : "pending-add";
           } else if (
-            transportSignature(native.transport) !== transportSignature(s.transport) ||
-            native.enabled === false
+            transportSignature(native.transport) !== transportSignature(effectiveTransport) ||
+            native.enabled === false ||
+            legacyOwnedByMe
           ) {
             targetStatuses[tg.id] = "pending-update";
           } else {
             targetStatuses[tg.id] = "synced";
           }
         } else if (
-          ownerId === s.id &&
+          (ownerId === s.id || legacyOwnedByMe) &&
           !siblingWantsTarget &&
-          native &&
+          (native || legacyInvalidNative) &&
           tg.enabled &&
-          !(native.isBuiltin && (!native.builtinOwnerTargetId || native.builtinOwnerTargetId === tg.id))
+          !(
+            (native || legacyInvalidNative)?.isBuiltin &&
+            (!(native || legacyInvalidNative).builtinOwnerTargetId ||
+              (native || legacyInvalidNative).builtinOwnerTargetId === tg.id)
+          )
         ) {
           targetStatuses[tg.id] = "pending-remove";
         } else {
@@ -606,6 +650,8 @@ export function createHubController({
         isBuiltin: builtin.isBuiltin,
         builtinVendor: builtin.vendor,
         targetStatuses,
+        targetNativeNames,
+        vscodeInputVars: detectVscodeInputPlaceholders(s.transport),
         oauth: oauthStatus,
         oauthPending: oauthPending && oauthPending.status !== "idle" ? oauthPending : null,
         oauthAuthHint,
@@ -793,13 +839,23 @@ export function createHubController({
         const targetScan = scanById.get(target.id);
         if (!targetScan || !targetScan.enabled) continue;
 
-        const native = targetScan.nativeServers.find((ns) => ns.name === server.name);
-        const ownerId = getManagedOwnerId(state, target.id, server.name);
+        const nativeName = resolveTargetServerName(server.name, target);
+        const effectiveTransport = resolveTransportForTarget(server.transport, target, home);
+        const effectiveServer = { ...server, transport: effectiveTransport };
+        const native = targetScan.nativeServers.find((ns) => ns.name === nativeName);
+        const legacyNative =
+          nativeName !== server.name
+            ? targetScan.nativeServers.find((ns) => ns.name === server.name)
+            : null;
+        const legacyOwned = Boolean(
+          legacyNative && getManagedOwnerId(state, target.id, server.name) === server.id,
+        );
+        const ownerId = getManagedOwnerId(state, target.id, nativeName);
         const desired = server.enabled && Array.isArray(server.targets) && server.targets.includes(target.id);
         const siblingWantsTarget = state.servers.some(
           (other) =>
             other.id !== server.id &&
-            other.name === server.name &&
+            resolveTargetServerName(other.name, target) === nativeName &&
             other.enabled &&
             Array.isArray(other.targets) &&
             other.targets.includes(target.id),
@@ -807,18 +863,23 @@ export function createHubController({
 
         let action = "unchanged";
         if (desired) {
-          if (!native) action = "add";
+          if (!native) action = legacyOwned ? "update" : "add";
           else if (
-            transportSignature(native.transport) !== transportSignature(server.transport) ||
-            native.enabled === false
+            transportSignature(native.transport) !== transportSignature(effectiveTransport) ||
+            native.enabled === false ||
+            legacyOwned
           ) {
             action = "update";
           }
         } else if (
-          ownerId === server.id &&
+          (ownerId === server.id || legacyOwned) &&
           !siblingWantsTarget &&
-          native &&
-          !(native.isBuiltin && (!native.builtinOwnerTargetId || native.builtinOwnerTargetId === target.id))
+          (native || legacyNative) &&
+          !(
+            (native || legacyNative)?.isBuiltin &&
+            (!(native || legacyNative).builtinOwnerTargetId ||
+              (native || legacyNative).builtinOwnerTargetId === target.id)
+          )
         ) {
           action = "remove";
         }
@@ -835,12 +896,19 @@ export function createHubController({
           }
 
           if (action === "remove") {
-            await writeTargetSafe(target, {}, [server.name]);
-            clearManagedOwner(state, target.id, server.name);
+            const removals = [];
+            if (native && ownerId === server.id) removals.push(nativeName);
+            if (legacyOwned) removals.push(server.name);
+            if (removals.length === 0) removals.push(nativeName);
+            await writeTargetSafe(target, {}, removals);
+            clearManagedOwner(state, target.id, nativeName);
+            if (legacyOwned) clearManagedOwner(state, target.id, server.name);
           } else {
-            await writeTargetSafe(target, { [server.name]: server }, []);
+            const removals = legacyOwned ? [server.name] : [];
+            await writeTargetSafe(target, { [nativeName]: effectiveServer }, removals);
             await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, target.id));
-            setManagedOwner(state, target.id, server.name, server.id);
+            setManagedOwner(state, target.id, nativeName, server.id);
+            if (legacyOwned) clearManagedOwner(state, target.id, server.name);
           }
           updatedCount++;
           results.push({ targetId: target.id, targetName: target.name, status: "updated", action });
@@ -874,11 +942,13 @@ export function createHubController({
       const syncedIds = [];
       for (const tg of scanned) {
         if (!tg.enabled) continue;
-        const native = tg.nativeServers.find((ns) => ns.name === server.name);
+        const nativeName = resolveTargetServerName(server.name, tg);
+        const effectiveTransport = resolveTransportForTarget(server.transport, tg, home);
+        const native = tg.nativeServers.find((ns) => ns.name === nativeName);
         if (
           native &&
           native.enabled !== false &&
-          transportSignature(native.transport) === transportSignature(server.transport)
+          transportSignature(native.transport) === transportSignature(effectiveTransport)
         ) {
           syncedIds.push(tg.id);
         }
@@ -922,29 +992,41 @@ export function createHubController({
         const nativeByName = new Map(targetScan.nativeServers.map((ns) => [ns.name, ns]));
         const upserts = {};
         const removals = [];
+        const upsertOwners = [];
 
         for (const server of selectedServers) {
-          const native = nativeByName.get(server.name);
+          const nativeName = resolveTargetServerName(server.name, target);
+          const effectiveTransport = resolveTransportForTarget(server.transport, target, home);
+          const effectiveServer = { ...server, transport: effectiveTransport };
+          const native = nativeByName.get(nativeName);
+          const legacyNative = nativeName !== server.name ? nativeByName.get(server.name) : null;
+          const legacyOwned = Boolean(
+            legacyNative && getManagedOwnerId(state, target.id, server.name) === server.id,
+          );
           const currentTargets = new Set(Array.isArray(server.targets) ? server.targets : []);
 
           if (mode === "add") {
             if (native) {
               const sameConfig =
                 native.enabled !== false &&
-                transportSignature(native.transport) === transportSignature(server.transport);
-              if (sameConfig) {
+                transportSignature(native.transport) === transportSignature(effectiveTransport);
+              if (sameConfig && !legacyOwned) {
                 currentTargets.add(target.id);
                 server.targets = [...currentTargets];
                 server.enabled = true;
                 server.updatedAt = now;
                 continue;
               }
-              if (skipExisting) {
+              if (skipExisting && !sameConfig) {
                 skippedCount++;
                 continue;
               }
             }
-            upserts[server.name] = server;
+            upserts[nativeName] = effectiveServer;
+            upsertOwners.push({ nativeName, server });
+            if (legacyOwned && !removals.includes(server.name)) {
+              removals.push(server.name);
+            }
             currentTargets.add(target.id);
             server.targets = [...currentTargets];
             server.enabled = true;
@@ -957,6 +1039,9 @@ export function createHubController({
               native &&
               !(native.isBuiltin && (!native.builtinOwnerTargetId || native.builtinOwnerTargetId === target.id))
             ) {
+              if (!removals.includes(nativeName)) removals.push(nativeName);
+            }
+            if (legacyOwned && !removals.includes(server.name)) {
               removals.push(server.name);
             }
           }
@@ -977,9 +1062,9 @@ export function createHubController({
           }
           await writeTargetSafe(target, upserts, removals);
           for (const name of removals) clearManagedOwner(state, target.id, name);
-          for (const [name, srv] of Object.entries(upserts)) {
+          for (const { nativeName, server: srv } of upsertOwners) {
             await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, srv, target.id));
-            setManagedOwner(state, target.id, name, srv.id);
+            setManagedOwner(state, target.id, nativeName, srv.id);
           }
 
           updatedCount++;
@@ -1186,15 +1271,22 @@ export function createHubController({
                 ? [...new Set([...explicitAssign, ...presentIds])]
                 : [...new Set(presentIds)];
 
-          // 1. Check if this exact (name + transportSignature) is already in the hub
+          // 1. Check if this exact (name + transportSignature) — or sanitized/expanded equivalent — is already in the hub
           const exactIdx = state.servers.findIndex(
-            (s) => s.name === native.name && transportSignature(s.transport) === sig,
+            (s) =>
+              (s.name === native.name && transportSignature(s.transport) === sig) ||
+              (resolveTargetServerName(s.name, src) === native.name &&
+                transportSignature(resolveTransportForTarget(s.transport, src, home)) === sig),
           );
           if (exactIdx >= 0) {
             const existing = state.servers[exactIdx];
             existing.targets = [...new Set([...(existing.targets ?? []), ...presentIds])];
             existing.updatedAt = now;
-            for (const pid of presentIds) setManagedOwner(state, pid, native.name, existing.id);
+            for (const pid of presentIds) {
+              const pTarget = scanned.find((t) => t.id === pid);
+              const mappedKey = pTarget ? resolveTargetServerName(existing.name, pTarget) : native.name;
+              setManagedOwner(state, pid, mappedKey, existing.id);
+            }
             continue;
           }
 
@@ -1485,13 +1577,21 @@ export function createHubController({
       for (const desc of descriptors) {
         if (!selected.has(desc.id)) continue;
         try {
+          const descUpserts = {};
+          for (const srv of Object.values(upserts)) {
+            const nativeName = resolveTargetServerName(srv.name, desc);
+            descUpserts[nativeName] = {
+              ...srv,
+              transport: resolveTransportForTarget(srv.transport, desc, home),
+            };
+          }
           await backupTargetIfNeeded(desc, autoBackup, `${desc.name} (${path.basename(dir)})`);
-          await applyTargetMutations(desc, upserts, []);
+          await applyTargetMutations(desc, descUpserts, []);
           results.push({
             id: desc.id,
             configPath: desc.configPath,
             status: "updated",
-            count: Object.keys(upserts).length,
+            count: Object.keys(descUpserts).length,
           });
         } catch (err) {
           results.push({
@@ -1836,17 +1936,23 @@ export function createHubController({
         const ownerId = getManagedOwnerId(state, sourceTargetId, name);
         let srv = ownerId ? state.servers.find((s) => s.id === ownerId) : null;
         if (!srv && prevSig) {
-          srv = state.servers.find((s) => s.name === name && transportSignature(s.transport) === prevSig);
+          srv = state.servers.find(
+            (s) =>
+              resolveTargetServerName(s.name, sourceTarget) === name &&
+              transportSignature(resolveTransportForTarget(s.transport, sourceTarget, home)) === prevSig,
+          );
         }
         if (!srv) {
-          const sameName = state.servers.filter((s) => s.name === name);
+          const sameName = state.servers.filter(
+            (s) => resolveTargetServerName(s.name, sourceTarget) === name,
+          );
           if (sameName.length === 1) srv = sameName[0];
         }
         if (srv) {
           srv.transport = entry.transport;
           srv.enabled = entry.enabled !== false;
           srv.targets = [...new Set([...(srv.targets ?? []), sourceTargetId])];
-          srv.isLoopback = isCodexhostLoopbackServer(name, entry.transport);
+          srv.isLoopback = isCodexhostLoopbackServer(srv.name, entry.transport);
           srv.updatedAt = now;
         } else {
           srv = {
@@ -1872,14 +1978,20 @@ export function createHubController({
       // 1. Propagate additions
       if (cfg.syncAdditions) {
         for (const { name, entry } of added) {
-          if (mcpAllowSet && !mcpAllowSet.has(name)) continue;
+          const preOwnerId = getManagedOwnerId(state, sourceTargetId, name);
+          const preOwner = preOwnerId ? state.servers.find((s) => s.id === preOwnerId) : null;
+          if (mcpAllowSet && !mcpAllowSet.has(name) && !(preOwner && mcpAllowSet.has(preOwner.name))) continue;
           const hubSrv = findOrCreateHubServer(name, entry, null);
-          const log = planLog("add", name);
+          const log = planLog("add", hubSrv.name);
           for (const plan of plansByDestId.values()) {
+            const destName = resolveTargetServerName(hubSrv.name, plan.target);
             // Do not clobber an existing differently-configured same-name MCP on add
-            if (plan.nativeByName.has(name)) continue;
-            plan.upserts[name] = hubSrv;
-            plan.changes.push({ hubSrv, log });
+            if (plan.nativeByName.has(destName)) continue;
+            plan.upserts[destName] = {
+              ...hubSrv,
+              transport: resolveTransportForTarget(hubSrv.transport, plan.target, home),
+            };
+            plan.changes.push({ hubSrv, destName, log });
           }
         }
       }
@@ -1887,12 +1999,17 @@ export function createHubController({
       // 2. Propagate updates
       if (cfg.syncUpdates) {
         for (const { name, entry, prev } of updated) {
-          if (mcpAllowSet && !mcpAllowSet.has(name)) continue;
+          const preOwnerId = getManagedOwnerId(state, sourceTargetId, name);
+          const preOwner = preOwnerId ? state.servers.find((s) => s.id === preOwnerId) : null;
+          if (mcpAllowSet && !mcpAllowSet.has(name) && !(preOwner && mcpAllowSet.has(preOwner.name))) continue;
           const hubSrv = findOrCreateHubServer(name, entry, prev.sig);
-          const log = planLog("update", name, cfg.updateScope);
+          const log = planLog("update", hubSrv.name, cfg.updateScope);
           for (const [destId, plan] of plansByDestId) {
-            const destNative = plan.nativeByName.get(name);
-            const destOwnerId = getManagedOwnerId(state, destId, name);
+            const destName = resolveTargetServerName(hubSrv.name, plan.target);
+            const destTransport = resolveTransportForTarget(hubSrv.transport, plan.target, home);
+            const destSig = transportSignature(destTransport);
+            const destNative = plan.nativeByName.get(destName);
+            const destOwnerId = getManagedOwnerId(state, destId, destName);
             // Respect intentional same-name variant isolation
             if (destOwnerId && destOwnerId !== hubSrv.id) continue;
             if (cfg.updateScope === "existing-only") {
@@ -1902,12 +2019,12 @@ export function createHubController({
             if (
               destNative &&
               (destNative.enabled !== false) === (entry.enabled !== false) &&
-              transportSignature(destNative.transport) === entry.sig
+              transportSignature(destNative.transport) === destSig
             ) {
               continue;
             }
-            plan.upserts[name] = hubSrv;
-            plan.changes.push({ hubSrv, log });
+            plan.upserts[destName] = { ...hubSrv, transport: destTransport };
+            plan.changes.push({ hubSrv, destName, log });
           }
         }
       }
@@ -1915,20 +2032,25 @@ export function createHubController({
       // 3. Propagate removals (only when explicitly enabled by user)
       if (cfg.syncRemovals) {
         for (const { name, prev } of removed) {
-          if (mcpAllowSet && !mcpAllowSet.has(name)) continue;
           const ownerId = getManagedOwnerId(state, sourceTargetId, name);
           const hubSrv =
             (ownerId ? state.servers.find((s) => s.id === ownerId) : null) ||
-            state.servers.find((s) => s.name === name && transportSignature(s.transport) === prev.sig) ||
+            state.servers.find(
+              (s) =>
+                resolveTargetServerName(s.name, sourceTarget) === name &&
+                transportSignature(resolveTransportForTarget(s.transport, sourceTarget, home)) === prev.sig,
+            ) ||
             null;
+          if (mcpAllowSet && !mcpAllowSet.has(name) && !(hubSrv && mcpAllowSet.has(hubSrv.name))) continue;
           clearManagedOwner(state, sourceTargetId, name);
           if (hubSrv) {
             hubSrv.targets = (hubSrv.targets ?? []).filter((id) => id !== sourceTargetId);
             stateDirty = true;
           }
-          const log = planLog("remove", name);
+          const log = planLog("remove", hubSrv?.name || name);
           for (const [destId, plan] of plansByDestId) {
-            const destNative = plan.nativeByName.get(name);
+            const destName = resolveTargetServerName(hubSrv?.name || name, plan.target);
+            const destNative = plan.nativeByName.get(destName);
             if (!destNative) continue;
             if (
               destNative.isBuiltin &&
@@ -1936,10 +2058,10 @@ export function createHubController({
             ) {
               continue;
             }
-            const destOwnerId = getManagedOwnerId(state, destId, name);
+            const destOwnerId = getManagedOwnerId(state, destId, destName);
             if (hubSrv && destOwnerId && destOwnerId !== hubSrv.id) continue;
-            plan.removals.push(name);
-            plan.changes.push({ hubSrv, log });
+            plan.removals.push(destName);
+            plan.changes.push({ hubSrv, destName, log });
           }
         }
       }
@@ -1953,15 +2075,14 @@ export function createHubController({
           // Skip failing target without stopping other targets
           continue;
         }
-        for (const { hubSrv, log } of changes) {
-          const name = log.mcpName;
+        for (const { hubSrv, destName, log } of changes) {
           if (log.action === "remove") {
-            clearManagedOwner(state, destId, name);
+            clearManagedOwner(state, destId, destName);
             if (hubSrv) {
               hubSrv.targets = (hubSrv.targets ?? []).filter((id) => id !== destId);
             }
           } else {
-            setManagedOwner(state, destId, name, hubSrv.id);
+            setManagedOwner(state, destId, destName, hubSrv.id);
             hubSrv.targets = [...new Set([...(hubSrv.targets ?? []), destId])];
           }
           log.destNames.push(target.shortName || target.name);
@@ -2085,16 +2206,21 @@ export function createHubController({
           const tg = targetsById.get(targetId);
           const scan = scanById.get(targetId);
           if (!tg || !scan || !scan.enabled || !scan.exists || scan.error) continue;
-          const native = scan.nativeServers.find((ns) => ns.name === updatedSrv.name);
+          const nativeName = resolveTargetServerName(updatedSrv.name, tg);
+          const native = scan.nativeServers.find((ns) => ns.name === nativeName);
           if (!native) continue; // Only rotate already-synced AIs; never push to unapplied targets
-          const ownerId = getManagedOwnerId(state, targetId, updatedSrv.name);
+          const ownerId = getManagedOwnerId(state, targetId, nativeName);
           const nativeAuth = getAuthHeaderValue(native.transport?.headers);
           const nativeMatchesPrev = Boolean(previousAccessToken && nativeAuth.endsWith(` ${previousAccessToken}`));
           if (ownerId && ownerId !== updatedSrv.id && !nativeMatchesPrev) continue;
           if (!ownerId && !nativeMatchesPrev) continue;
           try {
-            await writeTargetSafe(tg, { [updatedSrv.name]: updatedSrv }, []);
-            setManagedOwner(state, targetId, updatedSrv.name, updatedSrv.id);
+            const effectiveSrv = {
+              ...updatedSrv,
+              transport: resolveTransportForTarget(updatedSrv.transport, tg, home),
+            };
+            await writeTargetSafe(tg, { [nativeName]: effectiveSrv }, []);
+            setManagedOwner(state, targetId, nativeName, updatedSrv.id);
             updatedTargets++;
           } catch {
             // Keep rotating remaining targets
@@ -2177,11 +2303,11 @@ export function createHubController({
   async function oauthStart({ id }) {
     const { oauthEnabled, settings } = await readFeatureFlags();
     if (!oauthEnabled) {
-      throw new Error("Built-in OAuth is disabled in extension settings");
+      throw new OAuthError("OAUTH_DISABLED", "Built-in OAuth is disabled in extension settings");
     }
     const state = await store.load();
     const server = state.servers.find((s) => s.id === id);
-    if (!server) throw new Error("Server not found");
+    if (!server) throw new OAuthError("OAUTH_SERVER_NOT_FOUND", "Server not found");
     return oauth.startLogin(server, Math.max(5000, settings.httpProbeTimeoutMs ?? 4000));
   }
 
@@ -2203,11 +2329,11 @@ export function createHubController({
   async function oauthRefresh({ id }) {
     const { oauthEnabled, settings } = await readFeatureFlags();
     if (!oauthEnabled) {
-      throw new Error("Built-in OAuth is disabled in extension settings");
+      throw new OAuthError("OAUTH_DISABLED", "Built-in OAuth is disabled in extension settings");
     }
     const state = await store.load();
     const server = state.servers.find((s) => s.id === id);
-    if (!server?.transport?.url) throw new Error("Server not found");
+    if (!server?.transport?.url) throw new OAuthError("OAUTH_SERVER_NOT_FOUND", "Server not found");
     const details = await oauth.refreshTokenWithDetails(
       server.transport.url,
       Math.max(5000, settings.httpProbeTimeoutMs ?? 4000),
@@ -2253,14 +2379,17 @@ export function createHubController({
     return serialize(async () => {
       const { oauthEnabled, settings } = await readFeatureFlags();
       if (!oauthEnabled) {
-        throw new Error("Built-in OAuth is disabled in extension settings");
+        throw new OAuthError("OAUTH_DISABLED", "Built-in OAuth is disabled in extension settings");
       }
       const state = await store.load();
       const idx = state.servers.findIndex((s) => s.id === id);
-      if (idx === -1) throw new Error("Server not found");
+      if (idx === -1) throw new OAuthError("OAUTH_SERVER_NOT_FOUND", "Server not found");
       const server = state.servers[idx];
       if (!server.transport?.url || (server.transport.type !== "http" && server.transport.type !== "sse")) {
-        throw new Error("OAuth Header sync is only supported for HTTP or SSE MCP servers");
+        throw new OAuthError(
+          "OAUTH_UNSUPPORTED_TRANSPORT",
+          "OAuth Header sync is only supported for HTTP or SSE MCP servers",
+        );
       }
       const token = await oauth.getValidAccessToken(
         server.transport.url,
@@ -2268,7 +2397,7 @@ export function createHubController({
         server.id,
       );
       if (!token?.accessToken) {
-        throw new Error("No valid OAuth token found — please log in again");
+        throw new OAuthError("OAUTH_NO_TOKEN", "No valid OAuth token found — please log in again");
       }
       const nextHeaders = { ...(server.transport.headers ?? {}) };
       for (const k of Object.keys(nextHeaders)) {
@@ -2381,13 +2510,30 @@ export async function activate(ctx) {
   ctx.handle("servers/batch-targets", (params) => controller.batchUpdateTargets(params ?? {}));
   ctx.handle("servers/import-json", (params) => controller.importJson(params ?? {}));
   ctx.handle("servers/import-from-target", (params) => controller.importFromTarget(params ?? {}));
+  // Wrap OAuth RPC handlers so expected business errors (e.g. non-DCR servers like GitHub)
+  // are returned as structured `{ ok: false, code, error, meta }` payloads instead of being
+  // masked into CodexHost's generic "Extension backend could not complete the call" IPC error.
+  const wrapOAuthRpc = (fn) => async (params) => {
+    try {
+      const res = await fn(params ?? {});
+      return res && typeof res === "object" && !Array.isArray(res) ? { ok: true, ...res } : res;
+    } catch (err) {
+      return {
+        ok: false,
+        code: typeof err?.code === "string" && err.code ? err.code : "OAUTH_ERROR",
+        error: err instanceof Error ? err.message : String(err),
+        ...(err?.meta && typeof err.meta === "object" ? { meta: err.meta } : {}),
+      };
+    }
+  };
+
   ctx.handle("servers/probe", (params) => controller.probeServer(params ?? {}));
-  ctx.handle("oauth/start", (params) => controller.oauthStart(params ?? {}));
+  ctx.handle("oauth/start", wrapOAuthRpc((params) => controller.oauthStart(params)));
   ctx.handle("oauth/status", (params) => controller.oauthStatus(params ?? {}));
   ctx.handle("oauth/cancel", (params) => controller.oauthCancel(params ?? {}));
-  ctx.handle("oauth/refresh", (params) => controller.oauthRefresh(params ?? {}));
+  ctx.handle("oauth/refresh", wrapOAuthRpc((params) => controller.oauthRefresh(params)));
   ctx.handle("oauth/logout", (params) => controller.oauthLogout(params ?? {}));
-  ctx.handle("oauth/apply-header", (params) => controller.oauthApplyHeader(params ?? {}));
+  ctx.handle("oauth/apply-header", wrapOAuthRpc((params) => controller.oauthApplyHeader(params)));
   ctx.handle("oauth/probe-auth-hints", () => controller.probeUncheckedAuthHints());
   ctx.handle("sync/preview", (params) => controller.previewSync(params ?? {}));
   ctx.handle("sync/apply", (params) => controller.applySync(params ?? {}));

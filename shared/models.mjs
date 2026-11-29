@@ -62,7 +62,10 @@ export function normalizeTransport(raw) {
       rawType === "streamable_http" ||
       rawType === "streamable-http")
   ) {
-    const type = rawType === "sse" ? "sse" : "http";
+    const type =
+      rawType === "sse" || ((!rawType || rawType === "remote") && isLikelySseUrl(urlCandidate))
+        ? "sse"
+        : "http";
     const headers = cleanStringMap(raw.headers ?? raw.http_headers);
     const result = { type, url: urlCandidate };
     if (Object.keys(headers).length > 0) result.headers = headers;
@@ -112,6 +115,143 @@ export function normalizeServerName(name) {
     throw new Error("Server name must not contain backslashes or line breaks");
   }
   return trimmed;
+}
+
+const STRICT_SERVER_NAME_RE = /^[A-Za-z0-9_-]+$/;
+const VSCODE_INPUT_PLACEHOLDER_RE = /\$\{input:[^}]+\}/g;
+
+/**
+ * Detect legacy SSE endpoint URLs whose path ends with `/sse` (e.g. `https://mcp.notion.com/sse`).
+ */
+export function isLikelySseUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? "").trim());
+    return /\/sse\/?$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sanitize an MCP server name (e.g. VS Code Gallery `microsoft/playwright-mcp` or
+ * `io.github.upstash/context7`) for strict AI targets that only allow `[A-Za-z0-9_-]`.
+ */
+export function sanitizeServerNameForStrictTarget(name) {
+  const raw = String(name ?? "").trim();
+  if (STRICT_SERVER_NAME_RE.test(raw)) return raw;
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 100);
+  return cleaned || "mcp-server";
+}
+
+/**
+ * Resolve the native key name written into a specific AI target config.
+ * Preserves original namespaced IDs on VS Code and permissive targets, while mapping
+ * invalid characters to `-` for strict targets (`namePolicy: "strict-id"`).
+ */
+export function resolveTargetServerName(name, target) {
+  const trimmed = String(name ?? "").trim();
+  if (!trimmed) return "";
+  if (target?.namePolicy === "strict-id") {
+    return sanitizeServerNameForStrictTarget(trimmed);
+  }
+  return trimmed;
+}
+
+/**
+ * Expand VS Code's `${userHome}` placeholder into an actual home directory path.
+ * Preserves forward-slash style when the surrounding path uses `/` (e.g. `${userHome}/.ssh-mcp/...`).
+ */
+export function expandVscodeUserHome(value, homeDir) {
+  const str = String(value ?? "");
+  if (!homeDir || !str.includes("${userHome}")) return str;
+  const posixHome = String(homeDir).replaceAll("\\", "/").replace(/\/+$/, "");
+  const nativeHome = String(homeDir).replace(/[\\/]+$/, "");
+  return str.replace(/\$\{userHome\}([\\/]?)/g, (_match, sep) => {
+    if (sep === "/") return `${posixHome}/`;
+    if (sep === "\\") return `${nativeHome}\\`;
+    return str.includes("/") && !str.includes("\\") ? posixHome : nativeHome;
+  });
+}
+
+/**
+ * Produce the effective transport written to / compared against a specific AI target:
+ *  - Expands VS Code `${userHome}` when syncing to non-VS Code targets.
+ *  - Drops Codex-only `bearerTokenEnvVar` when comparing against non-Codex targets.
+ */
+export function resolveTransportForTarget(transport, target, homeDir) {
+  if (!transport || typeof transport !== "object") return transport;
+  const isVscode = target?.format === "vscode-json";
+  const isCodexToml = target?.format === "codex-toml";
+  const expandStr = isVscode || !homeDir ? (s) => s : (s) => expandVscodeUserHome(s, homeDir);
+  const expandMap = (obj) => {
+    if (!obj || typeof obj !== "object") return undefined;
+    const out = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(obj)) {
+      const next = expandStr(v);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : obj;
+  };
+
+  if (transport.type === "stdio") {
+    const command = expandStr(transport.command);
+    const args = Array.isArray(transport.args) ? transport.args.map(expandStr) : [];
+    const env = expandMap(transport.env);
+    const cwd = transport.cwd ? expandStr(transport.cwd) : undefined;
+    const result = { type: "stdio", command, args };
+    if (env && Object.keys(env).length > 0) result.env = env;
+    if (cwd) result.cwd = cwd;
+    return result;
+  }
+
+  const url = expandStr(transport.url);
+  const headers = expandMap(transport.headers);
+  const isDshYaml = target?.format === "dsh-cordis-yaml";
+  const allowSseInfer = !isVscode && !isDshYaml && target?.supportsSse !== false;
+  const resolvedType =
+    transport.type === "sse" || (allowSseInfer && isLikelySseUrl(url)) ? "sse" : "http";
+  const result = {
+    type: resolvedType,
+    url,
+  };
+  if (headers && Object.keys(headers).length > 0) result.headers = headers;
+  if (isCodexToml && transport.bearerTokenEnvVar) {
+    result.bearerTokenEnvVar = transport.bearerTokenEnvVar;
+  }
+  return result;
+}
+
+/**
+ * Detect VS Code interactive `${input:...}` placeholders in a transport definition.
+ */
+export function detectVscodeInputPlaceholders(transport) {
+  if (!transport || typeof transport !== "object") return [];
+  const found = new Set();
+  const scan = (val) => {
+    if (typeof val !== "string" || !val.includes("${input:")) return;
+    for (const m of val.matchAll(VSCODE_INPUT_PLACEHOLDER_RE)) {
+      found.add(m[0]);
+    }
+  };
+  if (transport.type === "stdio") {
+    scan(transport.command);
+    if (Array.isArray(transport.args)) transport.args.forEach(scan);
+    scan(transport.cwd);
+    if (transport.env && typeof transport.env === "object") {
+      Object.values(transport.env).forEach(scan);
+    }
+  } else {
+    scan(transport.url);
+    if (transport.headers && typeof transport.headers === "object") {
+      Object.values(transport.headers).forEach(scan);
+    }
+  }
+  return [...found];
 }
 
 /**

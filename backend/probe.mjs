@@ -5,7 +5,9 @@
 
 import { readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { expandVscodeUserHome } from "../shared/models.mjs";
 
 const MAX_DISCOVERED_TOOLS = 60;
 const MAX_TOOL_DESC_LEN = 240;
@@ -101,7 +103,8 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
   const clamped = Math.max(1000, Math.min(7000, Number(timeoutMs) || 4000));
 
   if (t.type === "stdio") {
-    const cmd = String(t.command ?? "").trim();
+    const homeDir = os.homedir();
+    const cmd = expandVscodeUserHome(String(t.command ?? "").trim(), homeDir);
     if (!cmd) {
       return { ok: false, kind: "stdio", error: "Missing command" };
     }
@@ -118,7 +121,9 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
       }
     }
 
-    const argPaths = (Array.isArray(t.args) ? t.args : []).filter((a) => isLocalAbsolutePath(a));
+    const argPaths = (Array.isArray(t.args) ? t.args : [])
+      .map((a) => expandVscodeUserHome(a, homeDir))
+      .filter((a) => isLocalAbsolutePath(a));
     for (const argPath of argPaths) {
       try {
         await access(argPath);
@@ -167,25 +172,55 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
       params: INIT_PARAMS,
     });
 
-    const response = await fetch(t.url, {
+    let response = await fetch(t.url, {
       method: t.type === "sse" ? "GET" : "POST",
       headers,
       body: t.type === "sse" ? undefined : initPayload,
       signal: controller.signal,
     });
+    let effectiveKind = t.type;
+
+    // Many configs mark legacy SSE endpoints (e.g. `https://mcp.notion.com/sse`) as `type: "http"`.
+    // When POST returns 404/405, fall back to a GET SSE handshake before reporting failure.
+    if (
+      t.type !== "sse" &&
+      (response.status === 404 || response.status === 405) &&
+      Date.now() - startedAt < clamped - 300
+    ) {
+      response.body?.cancel?.().catch(() => {});
+      try {
+        const getHeaders = { ...headers };
+        delete getHeaders["Content-Type"];
+        getHeaders.Accept = "text/event-stream, application/json";
+        const getResp = await fetch(t.url, {
+          method: "GET",
+          headers: getHeaders,
+          signal: controller.signal,
+        });
+        if (getResp.ok || getResp.status === 401 || getResp.status === 403) {
+          response = getResp;
+          effectiveKind = "sse";
+        } else {
+          getResp.body?.cancel?.().catch(() => {});
+        }
+      } catch {
+        // Keep original POST response if GET fallback fails
+      }
+    }
 
     if (response.status === 401 || response.status === 403) {
+      response.body?.cancel?.().catch(() => {});
       return {
         ok: true,
         needsAuth: true,
-        kind: t.type,
+        kind: effectiveKind,
         status: response.status,
       };
     }
 
     if (response.ok || response.status === 405 || response.status === 406) {
       let toolsInfo = null;
-      if (t.type !== "sse" && response.ok && Date.now() - startedAt < clamped - 300) {
+      if (effectiveKind !== "sse" && response.ok && Date.now() - startedAt < clamped - 300) {
         try {
           const sessionId = response.headers.get("mcp-session-id");
           await response.text().catch(() => "");
@@ -212,12 +247,14 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
         } catch {
           // Keep reachability success even if server doesn't support stateless tools/list
         }
+      } else {
+        response.body?.cancel?.().catch(() => {});
       }
 
       return {
         ok: true,
         needsAuth: false,
-        kind: t.type,
+        kind: effectiveKind,
         status: response.status,
         ...(toolsInfo
           ? { toolCount: toolsInfo.toolCount, toolNames: toolsInfo.toolNames, tools: toolsInfo.tools }
@@ -225,9 +262,10 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
       };
     }
 
+    response.body?.cancel?.().catch(() => {});
     return {
       ok: false,
-      kind: t.type,
+      kind: effectiveKind,
       status: response.status,
       error: `HTTP ${response.status} ${response.statusText || ""}`.trim(),
     };

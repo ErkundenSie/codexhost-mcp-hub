@@ -2,7 +2,11 @@
  * Modal dialogs renderer: Quick Config (2-step batch-apply), Unified Add MCP, Edit Server, and confirmations.
  */
 
-import { transportSignature } from "../shared/models.mjs";
+import {
+  resolveTargetServerName,
+  resolveTransportForTarget,
+  transportSignature,
+} from "../shared/models.mjs";
 import { el, formatTransportPreview, parseKvLines, svgEl } from "./dom.mjs";
 
 function makeWizardBoltIcon() {
@@ -256,14 +260,16 @@ function renderBatchPreviewRows(ctx, m, managed) {
     const removes = [];
 
     for (const s of selectedServers) {
-      const native = nativeByName.get(s.name);
+      const nativeName = resolveTargetServerName(s.name, tg);
+      const effectiveTransport = resolveTransportForTarget(s.transport, tg, state.overview?.homeDir);
+      const native = nativeByName.get(nativeName);
       if (m.mode === "add") {
         if (!native) {
           adds.push(s.name);
         } else {
           const same =
             native.enabled !== false &&
-            transportSignature(native.transport) === transportSignature(s.transport);
+            transportSignature(native.transport) === transportSignature(effectiveTransport);
           if (!same) {
             if (m.skipExisting) skips.push(s.name);
             else overwrites.push(s.name);
@@ -682,6 +688,10 @@ export function renderModal(ctx) {
           className: "mh-btn mh-btn-primary",
           text: t("btnSave"),
           onClick: async () => {
+            if (m.transportType !== "stdio" && /[=\s]/.test(m.bearerTokenEnvVar.trim())) {
+              showToast(t("errInvalidBearerEnv"), true);
+              return;
+            }
             try {
               state.overview = await api.backend.invoke("servers/save", {
                 name: m.name,
@@ -921,6 +931,10 @@ export function renderModal(ctx) {
         className: "mh-btn mh-btn-primary",
         text: isOAuthClone ? t("cloneOAuthSubmitBtn") : t("btnSave"),
         onClick: async () => {
+          if (!isOAuthClone && m.transportType !== "stdio" && /[=\s]/.test(m.bearerTokenEnvVar.trim())) {
+            showToast(t("errInvalidBearerEnv"), true);
+            return;
+          }
           try {
             const prevIds = new Set((state.overview?.servers ?? []).map((s) => s.id));
             const transport = isOAuthClone
@@ -957,6 +971,30 @@ export function renderModal(ctx) {
           } catch (err) {
             showToast(err instanceof Error ? err.message : String(err), true);
           }
+        },
+      }),
+    ];
+  } else if (m.type === "oauth-no-dcr") {
+    title = t("oauthNoDcrTitle", { name: m.serverName });
+    body = [
+      el("p", {
+        className: "mh-desc",
+        text: t("oauthNoDcrDesc", { origin: m.authOrigin || m.server?.transport?.url || "" }),
+      }),
+      el("ul", { className: "mh-confirm-list" }, [
+        el("li", { text: t("oauthNoDcrHint1") }),
+        el("li", { text: t("oauthNoDcrHint2") }),
+      ]),
+    ];
+    footer = [
+      el("button", { className: "mh-btn", text: t("btnClose"), onClick: close }),
+      el("button", {
+        className: "mh-btn mh-btn-primary",
+        text: t("oauthNoDcrEditBtn"),
+        onClick: () => {
+          const targetServer = m.server;
+          state.modal = null;
+          ctx.openServerEditor(targetServer);
         },
       }),
     ];

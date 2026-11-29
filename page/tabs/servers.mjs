@@ -598,6 +598,13 @@ export function renderServersTab(ctx) {
                     })
                   : null,
                 !server.enabled ? el("span", { className: "mh-tag", text: t("badgeDisabled") }) : null,
+                Array.isArray(server.vscodeInputVars) && server.vscodeInputVars.length > 0
+                  ? el("span", {
+                      className: "mh-tag mh-tag-warn",
+                      title: t("vscodeVarsTip", { vars: server.vscodeInputVars.join(", ") }),
+                      text: t("badgeVscodeVars"),
+                    })
+                  : null,
                 server.isLoopback
                   ? el("span", {
                       className: "mh-tag mh-tag-danger",
@@ -812,11 +819,15 @@ export function renderServersTab(ctx) {
                       : status === "pending-remove"
                         ? "-"
                         : "";
+              const mappedName = server.targetNativeNames?.[tg.id];
+              const tipParts = [];
+              if (siblingOwner) tipParts.push(t("variantSiblingTileTip", { owner: siblingOwner }));
+              if (mappedName) tipParts.push(t("tileMappedNameTip", { mapped: mappedName }));
               return el(
                 "button",
                 {
                   className: `mh-ai-tile ${cls}`,
-                  title: siblingOwner ? t("variantSiblingTileTip", { owner: siblingOwner }) : undefined,
+                  title: tipParts.length > 0 ? tipParts.join(" · ") : undefined,
                   onClick: async () => {
                     let next;
                     if (!server.enabled) {

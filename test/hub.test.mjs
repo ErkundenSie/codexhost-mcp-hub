@@ -3722,3 +3722,342 @@ test("v2.5.7: OAuthManager serializes concurrent token mutations and never resur
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v2.5.8: strict targets auto-sanitize slash/dot MCP names, migrate legacy invalid keys, expand VS Code ${userHome}, detect ${input:...}, and keep bidirectional auto-sync", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-v258-compat-"));
+  const fakeHome = path.join(tmpRoot, "home");
+  const dataDir = path.join(tmpRoot, "data");
+  const projectDir = path.join(tmpRoot, "proj");
+  const vscodeFile = path.join(fakeHome, "AppData", "Roaming", "Code", "User", "mcp.json");
+  const piFile = path.join(fakeHome, ".pi", "agent", "mcp.json");
+  const ompFile = path.join(fakeHome, ".omp", "agent", "mcp.json");
+  const cursorFile = path.join(fakeHome, ".cursor", "mcp.json");
+  const codexFile = path.join(fakeHome, ".codex", "config.toml");
+
+  for (const f of [vscodeFile, piFile, ompFile, cursorFile, codexFile]) {
+    await mkdir(path.dirname(f), { recursive: true });
+  }
+  await mkdir(projectDir, { recursive: true });
+
+  await writeFile(
+    vscodeFile,
+    JSON.stringify(
+      {
+        servers: {
+          "microsoft/playwright-mcp": {
+            type: "stdio",
+            command: "npx",
+            args: ["@playwright/mcp@latest"],
+            gallery: "https://api.mcp.github.com",
+            version: "0.0.1",
+          },
+          "io.github.upstash/context7": {
+            type: "http",
+            url: "https://mcp.context7.com/mcp",
+            headers: { Authorization: "Bearer ${input:ctx7_key}" },
+            gallery: "https://api.mcp.github.com",
+            version: "4.4.2",
+          },
+          "ssh-mcp-server": {
+            type: "stdio",
+            command: "node",
+            args: [
+              "${userHome}/.ssh-mcp/build/index.js",
+              "--config-file",
+              "${userHome}/.ssh-mcp/servers.json",
+            ],
+          },
+          "makenotion/notion-mcp-server": {
+            type: "http",
+            url: "https://mcp.notion.com/sse",
+            gallery: "https://api.mcp.github.com",
+            version: "1.0.0",
+          },
+        },
+        inputs: [{ id: "ctx7_key", type: "promptString", password: true }],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  // Seed Pi with a legacy invalid slash key already present from older versions
+  await writeFile(
+    piFile,
+    JSON.stringify(
+      {
+        mcpServers: {
+          "microsoft/playwright-mcp": { command: "npx", args: ["@playwright/mcp@latest"] },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  await writeFile(ompFile, JSON.stringify({ mcpServers: {} }, null, 2), "utf8");
+  await writeFile(cursorFile, JSON.stringify({ mcpServers: {} }, null, 2), "utf8");
+  await writeFile(codexFile, '# Codex\nmodel = "o3"\n', "utf8");
+
+  const hub = createHubController({
+    dataDir,
+    readSettings: async () => ({ autoBackup: true, excludeBuiltinMcp: true, enableAutoSync: false }),
+    home: fakeHome,
+    platform: "win32",
+  });
+
+  try {
+    const imp = await hub.importFromTarget({ sourceTargetId: "vscode" });
+    const pw = imp.overview.servers.find((s) => s.name === "microsoft/playwright-mcp");
+    const c7 = imp.overview.servers.find((s) => s.name === "io.github.upstash/context7");
+    const ssh = imp.overview.servers.find((s) => s.name === "ssh-mcp-server");
+    const notion = imp.overview.servers.find((s) => s.name === "makenotion/notion-mcp-server");
+    assert.ok(pw && c7 && ssh && notion);
+    assert.equal(pw.targetNativeNames.pi, "microsoft-playwright-mcp");
+    assert.equal(pw.targetNativeNames.codex, "microsoft-playwright-mcp");
+    assert.equal(pw.targetNativeNames.vscode, undefined);
+    assert.deepEqual(c7.vscodeInputVars, ["${input:ctx7_key}"]);
+    assert.deepEqual(pw.vscodeInputVars, []);
+
+    // Simulate legacy state where Pi owned the invalid slash key
+    const rawState = JSON.parse(await readFile(path.join(dataDir, "hub-state.json"), "utf8"));
+    rawState.managedKeysByTarget.pi = ["microsoft/playwright-mcp"];
+    rawState.managedOwnersByTarget.pi = { "microsoft/playwright-mcp": pw.id };
+    await writeFile(path.join(dataDir, "hub-state.json"), JSON.stringify(rawState, null, 2), "utf8");
+
+    // Assign all 4 servers to vscode + strict targets (pi, omp, codex)
+    await hub.setServerTargets({ id: pw.id, targets: ["vscode", "pi", "omp", "codex"] });
+    await hub.setServerTargets({ id: c7.id, targets: ["vscode", "pi", "codex"] });
+    await hub.setServerTargets({ id: notion.id, targets: ["vscode", "cursor", "pi", "codex"] });
+    const staged = await hub.setServerTargets({ id: ssh.id, targets: ["vscode", "pi", "codex"] });
+    assert.equal(
+      staged.servers.find((s) => s.id === pw.id).targetStatuses.pi,
+      "pending-update",
+      "Legacy invalid slash key on Pi should show pending-update to trigger clean migration",
+    );
+
+    const applied = await hub.applySync();
+    assert.equal(applied.errorCount, 0);
+
+    // Pi & OMP receive sanitized names, expanded ${userHome}, and legacy slash key removed
+    const piAfter = JSON.parse(await readFile(piFile, "utf8"));
+    assert.equal(piAfter.mcpServers["microsoft/playwright-mcp"], undefined, "Legacy invalid key must be removed");
+    assert.ok(piAfter.mcpServers["microsoft-playwright-mcp"]);
+    assert.ok(piAfter.mcpServers["io-github-upstash-context7"]);
+    assert.equal(
+      piAfter.mcpServers["makenotion-notion-mcp-server"].type,
+      "http",
+      "Pi does not support legacy SSE transport, so http-typed URLs must not be rewritten to sse on Pi",
+    );
+    const cursorAfter = JSON.parse(await readFile(cursorFile, "utf8"));
+    assert.equal(
+      cursorAfter.mcpServers["makenotion/notion-mcp-server"].type,
+      "sse",
+      "SSE-capable targets like Cursor infer type: sse for /sse endpoints",
+    );
+    const expectedHomePosix = fakeHome.replaceAll("\\", "/");
+    assert.equal(piAfter.mcpServers["ssh-mcp-server"].args[0], `${expectedHomePosix}/.ssh-mcp/build/index.js`);
+    assert.equal(piAfter.mcpServers["ssh-mcp-server"].args[2], `${expectedHomePosix}/.ssh-mcp/servers.json`);
+
+    const ompAfter = JSON.parse(await readFile(ompFile, "utf8"));
+    assert.ok(ompAfter.mcpServers["microsoft-playwright-mcp"]);
+
+    // Codex TOML uses sanitized names & expanded ${userHome}
+    const codexAfter = parseCodexMcpServers(await readFile(codexFile, "utf8"));
+    assert.ok(codexAfter["microsoft-playwright-mcp"]);
+    assert.ok(codexAfter["io-github-upstash-context7"]);
+    assert.equal(codexAfter["microsoft/playwright-mcp"], undefined);
+    assert.equal(codexAfter["ssh-mcp-server"].transport.args[0], `${expectedHomePosix}/.ssh-mcp/build/index.js`);
+
+    // VS Code preserves original namespaced IDs, gallery/version metadata, and ${userHome}
+    const vsAfter = JSON.parse(await readFile(vscodeFile, "utf8"));
+    assert.ok(vsAfter.servers["microsoft/playwright-mcp"]);
+    assert.equal(vsAfter.servers["microsoft/playwright-mcp"].gallery, "https://api.mcp.github.com");
+    assert.equal(vsAfter.servers["makenotion/notion-mcp-server"].type, "http");
+    assert.equal(vsAfter.servers["ssh-mcp-server"].args[0], "${userHome}/.ssh-mcp/build/index.js");
+
+    // Overview after sync has 0 pending changes and 0 duplicate importable entries
+    const ovClean = await hub.buildOverview();
+    assert.equal(ovClean.summary.pendingChanges, 0);
+    assert.equal(ovClean.summary.newImportableCount, 0);
+    assert.equal(ovClean.servers.find((s) => s.id === pw.id).targetStatuses.pi, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === notion.id).targetStatuses.cursor, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === notion.id).targetStatuses.pi, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === notion.id).targetStatuses.codex, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === notion.id).targetStatuses.vscode, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === ssh.id).targetStatuses.pi, "synced");
+    assert.equal(ovClean.servers.find((s) => s.id === ssh.id).targetStatuses.vscode, "synced");
+
+    // Project-level sync sanitizes project-codex / project-mcp-json / project-opencode while preserving project-vscode
+    await hub.syncProject({
+      projectDir,
+      formatIds: ["project-codex", "project-mcp-json", "project-opencode", "project-vscode"],
+    });
+    const projCodex = parseCodexMcpServers(await readFile(path.join(projectDir, ".codex", "config.toml"), "utf8"));
+    assert.ok(projCodex["microsoft-playwright-mcp"]);
+    assert.equal(projCodex["ssh-mcp-server"].transport.args[0], `${expectedHomePosix}/.ssh-mcp/build/index.js`);
+    const projClaude = JSON.parse(await readFile(path.join(projectDir, ".mcp.json"), "utf8"));
+    assert.ok(projClaude.mcpServers["microsoft-playwright-mcp"]);
+    assert.equal(projClaude.mcpServers["microsoft/playwright-mcp"], undefined);
+    const projOpenCode = JSON.parse(await readFile(path.join(projectDir, "opencode.json"), "utf8"));
+    assert.ok(projOpenCode.mcp["microsoft-playwright-mcp"]);
+    assert.equal(projOpenCode.mcp["microsoft/playwright-mcp"], undefined);
+    const projVs = JSON.parse(await readFile(path.join(projectDir, ".vscode", "mcp.json"), "utf8"));
+    assert.ok(projVs.servers["microsoft/playwright-mcp"]);
+    assert.equal(projVs.servers["ssh-mcp-server"].args[0], "${userHome}/.ssh-mcp/build/index.js");
+
+    // Bidirectional Auto-Sync: editing sanitized key in Pi updates canonical key in VS Code without duplication
+    const autoHub = createHubController({
+      dataDir,
+      readSettings: async () => ({ autoBackup: false, excludeBuiltinMcp: true, enableAutoSync: true }),
+      home: fakeHome,
+      platform: "win32",
+    });
+    try {
+      await autoHub.initAutoSync();
+      await autoHub.setAutoSyncConfig({ enabled: true, mode: "bidirectional", updateScope: "existing-only" });
+      const editedPi = JSON.parse(await readFile(piFile, "utf8"));
+      editedPi.mcpServers["microsoft-playwright-mcp"].args = ["@playwright/mcp@0.2.0"];
+      await writeFile(piFile, JSON.stringify(editedPi, null, 2), "utf8");
+      const propRes = await autoHub.handleWatchedTargetChange("pi");
+      assert.ok(propRes.propagated >= 1);
+
+      const vsPropagated = JSON.parse(await readFile(vscodeFile, "utf8"));
+      assert.deepEqual(vsPropagated.servers["microsoft/playwright-mcp"].args, ["@playwright/mcp@0.2.0"]);
+      assert.equal(vsPropagated.servers["microsoft-playwright-mcp"], undefined, "VS Code must keep canonical key");
+      const codexPropagated = parseCodexMcpServers(await readFile(codexFile, "utf8"));
+      assert.deepEqual(codexPropagated["microsoft-playwright-mcp"].transport.args, ["@playwright/mcp@0.2.0"]);
+    } finally {
+      autoHub.dispose();
+    }
+  } finally {
+    hub.dispose();
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("v2.5.8: activate() returns structured OAuth errors (OAUTH_NO_DCR / OAUTH_NO_REFRESH_TOKEN / OAUTH_NO_TOKEN) instead of throwing across IPC", async () => {
+  // Mock an OAuth server like GitHub that exposes RFC 9728 / RFC 8414 metadata WITHOUT registration_endpoint
+  let baseUrl = "";
+  const mockServer = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/mcp") {
+      res.writeHead(401, {
+        "WWW-Authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`,
+      });
+      res.end("Unauthorized");
+      return;
+    }
+    if (u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          resource: `${baseUrl}/mcp`,
+          authorization_servers: [`${baseUrl}/login/oauth`],
+          scopes_supported: ["repo"],
+        }),
+      );
+      return;
+    }
+    if (u.pathname === "/.well-known/oauth-authorization-server/login/oauth") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: `${baseUrl}/login/oauth`,
+          authorization_endpoint: `${baseUrl}/login/oauth/authorize`,
+          token_endpoint: `${baseUrl}/login/oauth/access_token`,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const port = await listenSafePort(mockServer);
+  baseUrl = `http://127.0.0.1:${port}`;
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-v258-oauth-"));
+  const dataDir = path.join(tmpRoot, "data");
+
+  const handlers = new Map();
+  const dispose = await activate({
+    extensionId: "mcp-sync-hub",
+    extensionDir: rootDir,
+    dataDir,
+    readSettings: async () => ({ enableAutoSync: false, enableBuiltinOAuth: true }),
+    handle: (method, fn) => handlers.set(method, fn),
+  });
+
+  try {
+    const ov = await handlers.get("servers/save")({
+      name: "github-like",
+      enabled: true,
+      transport: { type: "http", url: `${baseUrl}/mcp` },
+      targets: [],
+    });
+    const srv = ov.servers.find((s) => s.name === "github-like");
+    assert.ok(srv);
+
+    // 1. Non-DCR OAuth server returns structured { ok: false, code: "OAUTH_NO_DCR" } without throwing
+    const startRes = await handlers.get("oauth/start")({ id: srv.id });
+    assert.equal(startRes.ok, false);
+    assert.equal(startRes.code, "OAUTH_NO_DCR");
+    assert.match(startRes.error, /Dynamic Client Registration/i);
+    assert.equal(startRes.meta?.authOrigin, baseUrl);
+
+    // 2. Refresh without token returns structured OAUTH_NO_REFRESH_TOKEN
+    const refreshRes = await handlers.get("oauth/refresh")({ id: srv.id });
+    assert.equal(refreshRes.ok, false);
+    assert.equal(refreshRes.code, "OAUTH_NO_REFRESH_TOKEN");
+
+    // 3. Apply header without token returns structured OAUTH_NO_TOKEN
+    const headerRes = await handlers.get("oauth/apply-header")({ id: srv.id });
+    assert.equal(headerRes.ok, false);
+    assert.equal(headerRes.code, "OAUTH_NO_TOKEN");
+
+    // 4. probeMcpServer expands ${userHome} when validating local stdio args
+    const probeRes = await probeMcpServer({
+      transport: {
+        type: "stdio",
+        command: "node",
+        args: ["${userHome}/__definitely_missing_mcp_hub_script__.js"],
+      },
+    });
+    assert.equal(probeRes.ok, false);
+    assert.match(probeRes.error, /Referenced file not found/i);
+    assert.equal(probeRes.error.includes("${userHome}"), false, "${userHome} should be expanded in probe check");
+
+    // 5. probeMcpServer falls back to GET SSE when an HTTP-typed `/sse` endpoint rejects POST with 404
+    const sseOnlyServer = http.createServer((req, res) => {
+      if (req.url === "/sse" && req.method === "POST") {
+        res.writeHead(404);
+        res.end("Not Found");
+        return;
+      }
+      if (req.url === "/sse" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("event: endpoint\ndata: /messages\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const ssePort = await listenSafePort(sseOnlyServer);
+    try {
+      const sseFallback = await probeMcpServer({
+        transport: { type: "http", url: `http://127.0.0.1:${ssePort}/sse` },
+      });
+      assert.equal(sseFallback.ok, true);
+      assert.equal(sseFallback.needsAuth, false);
+      assert.equal(sseFallback.kind, "sse");
+      assert.equal(sseFallback.status, 200);
+    } finally {
+      sseOnlyServer.close();
+    }
+  } finally {
+    dispose();
+    mockServer.close();
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
