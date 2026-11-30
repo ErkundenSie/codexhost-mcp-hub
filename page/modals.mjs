@@ -605,13 +605,35 @@ export function renderModal(ctx) {
     );
 
     if (m.mode === "json") {
+      const communityUrl = String(state.locale ?? "").toLowerCase().startsWith("zh")
+        ? "https://mcp.so/zh"
+        : "https://mcp.so/";
       body = [
         el("div", { className: "mh-form-grid" }, [
+          el("div", { className: "mh-mcp-discovery" }, [
+            el("div", { className: "mh-mcp-discovery-links" }, [
+              el("span", { text: t("mcpDiscoveryPrompt") }),
+              el("a", {
+                href: "https://registry.modelcontextprotocol.io/",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                text: `${t("mcpDiscoveryOfficial")} ↗`,
+              }),
+              el("span", { className: "mh-mcp-discovery-divider", "aria-hidden": "true", text: "|" }),
+              el("a", {
+                href: communityUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                text: `${t("mcpDiscoveryCommunity")} ↗`,
+              }),
+            ]),
+            el("div", { className: "mh-mcp-discovery-hint", text: t("mcpDiscoveryHint") }),
+          ]),
           el("div", { className: "mh-field" }, [
             el("label", { text: t("fieldJsonPaste") }),
             el("textarea", {
               className: "mh-textarea",
-              style: "min-height:175px",
+              style: "min-height:140px",
               placeholder:
                 '{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\\\Projects"]\n    }\n  }\n}',
               value: m.jsonText,

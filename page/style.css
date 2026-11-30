@@ -1626,6 +1626,48 @@
   gap: 8px;
 }
 
+.mh-mcp-discovery {
+  padding: 10px 12px;
+  border: 1px solid var(--mh-soft-border);
+  border-radius: var(--mh-radius-sm);
+  background: var(--mh-blue-bg);
+  color: var(--cx-page-text-muted, #64748b);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.mh-mcp-discovery-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.mh-mcp-discovery-links a {
+  color: var(--mh-blue);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.mh-mcp-discovery-links a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.mh-mcp-discovery-links a:focus-visible {
+  outline: 2px solid var(--mh-blue);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.mh-mcp-discovery-divider {
+  opacity: 0.5;
+}
+
+.mh-mcp-discovery-hint {
+  margin-top: 3px;
+}
+
 .mh-batch-preview {
   margin-top: 12px;
   padding: 10px 12px;
