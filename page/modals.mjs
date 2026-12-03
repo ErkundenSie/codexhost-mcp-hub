@@ -3,11 +3,12 @@
  */
 
 import {
+  parseMcpJsonInput,
   resolveTargetServerName,
   resolveTransportForTarget,
   transportSignature,
 } from "../shared/models.mjs";
-import { el, formatTransportPreview, parseKvLines, svgEl } from "./dom.mjs";
+import { el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor } from "./dom.mjs";
 
 function makeWizardBoltIcon() {
   return svgEl(
@@ -56,187 +57,46 @@ function renderServerFormFields(ctx, m, targetSetKey) {
   const { t, render, managedTargets } = ctx;
   const managed = managedTargets();
   const targetsSet = m[targetSetKey];
-
+  const field = (key, label, multiline = false, placeholder = "") => el("label", { className: "mh-field" }, [
+    el("span", { text: t(label) }), el(multiline ? "textarea" : "input", {
+      className: multiline ? "mh-textarea" : "mh-input", value: m[key] || "", placeholder,
+      "data-keep-focus": `server-field-${key}`, onInput: e => { m[key] = e.target.value; },
+    }),
+  ]);
   return el("div", { className: "mh-form-grid" }, [
-    el("div", { className: "mh-field-row" }, [
-      el("div", { className: "mh-field" }, [
-        el("label", { text: t("fieldName") }),
-        el("input", {
-          className: "mh-input",
-          value: m.name,
-          onInput: (e) => {
-            m.name = e.target.value;
-          },
-        }),
-      ]),
-      el("div", { className: "mh-field" }, [
-        el("label", { text: t("fieldTransport") }),
-        el(
-          "select",
-          {
-            className: "mh-select",
-            value: m.transportType,
-            onChange: (e) => {
-              m.transportType = e.target.value;
-              render();
-            },
-          },
-          [
-            el("option", { value: "stdio", text: "stdio (command + args)" }),
-            el("option", { value: "http", text: "HTTP / Streamable HTTP" }),
-            el("option", { value: "sse", text: "SSE" }),
-          ],
-        ),
-      ]),
+    m.type === "edit-server" ? el("div", { className: "mh-editor-identity" }, [
+      el("span", { className: "mh-avatar is-blue", text: m.name.charAt(0).toUpperCase() }),
+      el("div", {}, [el("strong", { text: m.name }), el("small", { text: m.transportType === "stdio" ? "stdio" : "HTTP / Streamable HTTP" })]),
+    ]) : null,
+    field("name", "fieldName"),
+    field("alias", "fieldAlias"),
+    field("description", "fieldDesc"),
+    el("label", { className: "mh-field" }, [el("span", { text: t("fieldTransport") }),
+      el("select", { className: "mh-select", value: m.transportType,
+        onChange: e => { m.transportType = e.target.value; render(); } },
+        [el("option", { value: "stdio", text: "stdio" }), el("option", { value: "http", text: "HTTP / Streamable HTTP" }), el("option", { value: "sse", text: "SSE" })]),
     ]),
-    el("div", { className: "mh-field-row" }, [
-      el("div", { className: "mh-field" }, [
-        el("label", { text: t("fieldAlias") }),
-        el("input", {
-          className: "mh-input",
-          placeholder: "Codex / Pi / ...",
-          value: m.alias || "",
-          onInput: (e) => {
-            m.alias = e.target.value;
-          },
-        }),
-      ]),
-      el("div", { className: "mh-field" }, [
-        el("label", { text: t("fieldDesc") }),
-        el("input", {
-          className: "mh-input",
-          value: m.description,
-          onInput: (e) => {
-            m.description = e.target.value;
-          },
-        }),
-      ]),
+    ...(m.transportType === "stdio" ? [field("command", "fieldCommand"), field("argsText", "fieldArgs", true)] : [field("url", "fieldUrl")]),
+    el("details", { className: "mh-advanced", open: m.advancedOpen,
+      onToggle: e => { m.advancedOpen = e.target.open; } }, [
+      el("summary", {}, [icon("shield", 16), el("span", { text: t("advancedAuth") }), icon("chevron")]),
+      el("div", { className: "mh-form-grid" }, m.transportType === "stdio"
+        ? [field("envText", "fieldEnv", true, "API_KEY=xxx"), field("cwd", "fieldCwd")]
+        : [field("headersText", "fieldHeaders", true, "Authorization: Bearer xxx"), field("bearerTokenEnvVar", "fieldBearerEnv")]),
     ]),
-    ...(m.transportType === "stdio"
-      ? [
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldCommand") }),
-            el("input", {
-              className: "mh-input",
-              placeholder: "npx / uvx / node / C:\\path\\to\\server.exe",
-              value: m.command,
-              onInput: (e) => {
-                m.command = e.target.value;
-              },
-            }),
-          ]),
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldArgs") }),
-            el("textarea", {
-              className: "mh-textarea",
-              placeholder: "-y\n@modelcontextprotocol/server-filesystem\nD:\\Projects",
-              value: m.argsText,
-              onInput: (e) => {
-                m.argsText = e.target.value;
-              },
-            }),
-          ]),
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldEnv") }),
-            el("textarea", {
-              className: "mh-textarea",
-              placeholder: "API_KEY=xxx",
-              value: m.envText,
-              onInput: (e) => {
-                m.envText = e.target.value;
-              },
-            }),
-          ]),
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldCwd") }),
-            el("input", {
-              className: "mh-input",
-              value: m.cwd,
-              onInput: (e) => {
-                m.cwd = e.target.value;
-              },
-            }),
-          ]),
-        ]
-      : [
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldUrl") }),
-            el("input", {
-              className: "mh-input",
-              placeholder: "https://example.com/mcp",
-              value: m.url,
-              onInput: (e) => {
-                m.url = e.target.value;
-              },
-            }),
-          ]),
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldHeaders") }),
-            el("textarea", {
-              className: "mh-textarea",
-              placeholder: "Authorization: Bearer xxx",
-              value: m.headersText,
-              onInput: (e) => {
-                m.headersText = e.target.value;
-              },
-            }),
-          ]),
-          el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldBearerEnv") }),
-            el("input", {
-              className: "mh-input",
-              placeholder: "MY_MCP_TOKEN",
-              value: m.bearerTokenEnvVar,
-              onInput: (e) => {
-                m.bearerTokenEnvVar = e.target.value;
-              },
-            }),
-          ]),
-        ]),
     el("div", { className: "mh-field" }, [
-      el("div", { className: "mh-ai-panel-head", style: "margin-bottom:4px" }, [
-        el("label", { text: t("fieldTargets") }),
-        el("div", { className: "mh-actions" }, [
-          el("button", {
-            className: "mh-btn-link",
-            text: t("btnSelectAll"),
-            onClick: () => {
-              m[targetSetKey] = new Set(managed.map((x) => x.id));
-              render();
-            },
-          }),
-          el("button", {
-            className: "mh-btn-link",
-            text: t("btnSelectNone"),
-            onClick: () => {
-              m[targetSetKey] = new Set();
-              render();
-            },
-          }),
+      el("div", { className: "mh-ai-panel-head" }, [el("strong", { text: t("fieldTargets") }),
+        el("div", { className: "mh-actions" }, [el("small", { text: t("selectedTargetCount", { count: targetsSet.size, total: managed.length }) }),
+          el("button", { className: "mh-btn-link", text: t("btnSelectAll"), onClick: () => { m[targetSetKey] = new Set(managed.map(x => x.id)); render(); } }),
+          el("button", { className: "mh-btn-link", text: t("btnSelectNone"), onClick: () => { m[targetSetKey] = new Set(); render(); } }),
         ]),
       ]),
-      el(
-        "div",
-        { className: "mh-ai-grid", style: "grid-template-columns: repeat(3, minmax(0, 1fr))" },
-        managed.map((tg) => {
-          const selected = targetsSet.has(tg.id);
-          return el(
-            "button",
-            {
-              className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`,
-              onClick: () => {
-                if (selected) targetsSet.delete(tg.id);
-                else targetsSet.add(tg.id);
-                render();
-              },
-            },
-            [
-              el("span", { text: tg.shortName || tg.name }),
-              el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" }),
-            ],
-          );
-        }),
-      ),
+      el("div", { className: "mh-ai-grid" }, managed.map(tg => {
+        const selected = targetsSet.has(tg.id);
+        return el("button", { className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`, "aria-pressed": String(selected),
+          onClick: () => { selected ? targetsSet.delete(tg.id) : targetsSet.add(tg.id); render(); } },
+          [el("span", { text: tg.shortName || tg.name }), el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" })]);
+      })),
     ]),
   ]);
 }
@@ -326,13 +186,25 @@ function renderBatchPreviewRows(ctx, m, managed) {
   return rows;
 }
 
+function isConfigSyncConflict(result) {
+  return result?.status === "conflict" || result?.code === "CONFIG_CONFLICT" ||
+    /conflict|changed|modified|修改/i.test(result?.error || "");
+}
+
+function syncResultBadge(t, result, selected, changeCount) {
+  const ok = result?.status === "updated";
+  const conflict = isConfigSyncConflict(result);
+  return el("span", { className: `mh-tag ${ok ? "mh-tag-ok" : result ? conflict ? "mh-tag-warn" : "mh-tag-danger" : ""}`,
+    text: ok ? t("resultSynced", { count: result.changeCount ?? result.changes?.length ?? changeCount }) : conflict ? t("resultConflict") : result?.error || (selected ? t("resultSkipped") : t("resultUnselected")) });
+}
+
 export function renderModal(ctx) {
   const { state, api, t, render, showToast, managedTargets } = ctx;
   const m = state.modal;
   if (!m) return null;
 
   const close = () => {
-    if (m.busy) return;
+    if (m.busy || state.syncing) return;
     state.modal = null;
     render();
   };
@@ -368,6 +240,11 @@ export function renderModal(ctx) {
       title = m.fromWizard ? t("wizardTitle") : t("modalBatchStep1Title");
       const selectedSet = new Set(m.ids);
       body = [
+        el("input", { className: "mh-input", type: "search", value: m.search || "", placeholder: t("searchPlaceholder"), "data-keep-focus": "wizard-search",
+          onCompositionstart: () => { m.composing = true; },
+          onCompositionend: e => { m.composing = false; m.search = e.target.value; render(); },
+          onInput: e => { m.search = e.target.value; if (!m.composing) render(); } }),
+
         el("div", { className: "mh-ai-panel-head", style: "margin-bottom:10px" }, [
           el("span", { text: t("modalBatchStep1Hint") }),
           el("div", { className: "mh-actions" }, [
@@ -389,33 +266,10 @@ export function renderModal(ctx) {
             }),
           ]),
         ]),
-        el("div", { className: "mh-ai-panel-head", style: "margin-bottom:10px" }, [
-          el("span", { text: t("batchModeLabel") }),
-          el("div", { className: "mh-mode-seg" }, [
-            el("button", {
-              className: isAdd ? "is-active" : "",
-              text: t("batchAddBtn"),
-              onClick: () => {
-                m.mode = "add";
-                m.skipExisting = true;
-                render();
-              },
-            }),
-            el("button", {
-              className: !isAdd ? "is-active-danger" : "",
-              text: t("batchRemoveBtn"),
-              onClick: () => {
-                m.mode = "remove";
-                m.skipExisting = false;
-                render();
-              },
-            }),
-          ]),
-        ]),
         el(
           "div",
           { className: "mh-list", style: "gap:8px" },
-          allServers.map((s) => {
+          allServers.filter(s => !m.search || `${s.name} ${s.alias || ""}`.toLowerCase().includes(m.search.toLowerCase())).map((s) => {
             const picked = selectedSet.has(s.id);
             const togglePick = () => {
               if (picked) m.ids = m.ids.filter((id) => id !== s.id);
@@ -468,11 +322,36 @@ export function renderModal(ctx) {
         }),
       ];
     } else {
-      title = isAdd
-        ? t("modalBatchAddTitle", { count: m.ids.length })
-        : t("modalBatchRemoveTitle", { count: m.ids.length });
+      title = t("wizardTitle");
 
       body = [
+        el("div", { className: "mh-wizard-summary", text: m.ids.map(id => {
+          const s = allServers.find(x => x.id === id); return s ? `${s.name}${s.alias ? " · " + s.alias : ""}` : id;
+        }).join(" · ") }),
+        el("div", { className: "mh-ai-panel-head", style: "margin-bottom:10px" }, [
+
+          el("div", { className: "mh-mode-seg" }, [
+            el("button", {
+              className: isAdd ? "is-active" : "",
+              text: t("modeAddAi"),
+              onClick: () => {
+                m.mode = "add";
+                m.skipExisting = true;
+                render();
+              },
+            }),
+            el("button", {
+              className: !isAdd ? "is-active-danger" : "",
+              text: t("modeRemoveAi"),
+              onClick: () => {
+                m.mode = "remove";
+                m.skipExisting = false;
+                render();
+              },
+            }),
+          ]),
+        ]),
+        !isAdd ? el("div", { className: "mh-notice mh-text-warn", text: t("removeWarning") }) : null,
         el("div", { className: "mh-ai-panel-head", style: "margin-bottom:8px" }, [
           el("span", { text: isAdd ? t("batchAddHint") : t("batchRemoveHint") }),
           el("div", { className: "mh-actions" }, [
@@ -550,7 +429,7 @@ export function renderModal(ctx) {
         el("button", {
           className: `mh-btn ${isAdd ? "mh-btn-apply" : "mh-btn-danger"}`,
           disabled: state.syncing || m.targets.size === 0,
-          text: state.syncing ? t("btnSyncing") : t("btnApplyNow"),
+          text: state.syncing ? t("btnSyncing") : isAdd ? t("btnApplyNow") : t("removeShort"),
           onClick: async () => {
             state.syncing = true;
             render();
@@ -591,7 +470,8 @@ export function renderModal(ctx) {
       { className: "mh-modal-tabs" },
       [
         ["json", t("addTabJson")],
-        ["form", t("addTabForm")],
+        ["form", "stdio"],
+        ["http", "HTTP / SSE"],
         ["import", t("addTabImport")],
       ].map(([id, label]) =>
         el("button", {
@@ -599,6 +479,8 @@ export function renderModal(ctx) {
           text: label,
           onClick: () => {
             m.mode = id;
+            if (id === "form") m.transportType = "stdio";
+            if (id === "http" && m.transportType === "stdio") m.transportType = "http";
             render();
           },
         }),
@@ -609,42 +491,41 @@ export function renderModal(ctx) {
       const communityUrl = String(state.locale ?? "").toLowerCase().startsWith("zh")
         ? "https://mcp.so/zh"
         : "https://mcp.so/";
+      const jsonPreview = el("div", { className: "mh-json-preview", "aria-live": "polite" });
+      const updateJsonPreview = text => {
+        if (!text.trim()) { jsonPreview.textContent = ""; return; }
+        try {
+          const entries = parseMcpJsonInput(text);
+          jsonPreview.textContent = t("identifiedMcps", { count: entries.length, names: entries.map(entry => entry.name).join(" · ") });
+        } catch (err) { jsonPreview.textContent = err.message; }
+      };
+      updateJsonPreview(m.jsonText);
       body = [
         el("div", { className: "mh-form-grid" }, [
           el("div", { className: "mh-mcp-discovery" }, [
-            el("div", { className: "mh-mcp-discovery-links" }, [
-              el("span", { text: t("mcpDiscoveryPrompt") }),
-              el("a", {
-                href: "https://registry.modelcontextprotocol.io/",
-                target: "_blank",
-                rel: "noopener noreferrer",
-                text: `${t("mcpDiscoveryOfficial")} ↗`,
-              }),
-              el("span", { className: "mh-mcp-discovery-divider", "aria-hidden": "true", text: "|" }),
-              el("a", {
-                href: communityUrl,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                text: `${t("mcpDiscoveryCommunity")} ↗`,
-              }),
+            el("div", {}, [el("strong", { text: t("mcpDiscoveryPrompt") }), el("small", { text: t("mcpDiscoveryHint") })]),
+            el("div", { className: "mh-actions" }, [
+              el("a", { className: "mh-btn mh-btn-sm", href: "https://registry.modelcontextprotocol.io/", target: "_blank", rel: "noopener noreferrer", text: `${t("mcpDiscoveryOfficial")} ↗` }),
+              el("a", { className: "mh-btn mh-btn-sm", href: communityUrl, target: "_blank", rel: "noopener noreferrer", text: `${t("mcpDiscoveryCommunity")} ↗` }),
             ]),
-            el("div", { className: "mh-mcp-discovery-hint", text: t("mcpDiscoveryHint") }),
           ]),
           el("div", { className: "mh-field" }, [
             el("label", { text: t("fieldJsonPaste") }),
-            el("textarea", {
-              className: "mh-textarea",
-              style: "min-height:140px",
+            codeEditor({
+              "data-keep-focus": "add-json",
+              "aria-label": t("fieldJsonPaste"),
               placeholder:
                 '{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\\\Projects"]\n    }\n  }\n}',
               value: m.jsonText,
               onInput: (e) => {
                 m.jsonText = e.target.value;
+                updateJsonPreview(m.jsonText);
               },
             }),
           ]),
+          jsonPreview,
           el("div", { className: "mh-field" }, [
-            el("label", { text: t("fieldTargets") }),
+            el("div", { className: "mh-ai-panel-head" }, [el("label", { text: t("fieldTargets") }), el("small", { text: t("selectedTargetCount", { count: m.jsonTargets.size, total: managed.length }) })]),
             el(
               "div",
               { className: "mh-ai-grid", style: "grid-template-columns: repeat(3, minmax(0, 1fr))" },
@@ -684,7 +565,7 @@ export function renderModal(ctx) {
         el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
         el("button", {
           className: "mh-btn mh-btn-primary",
-          text: t("btnSave"),
+          text: t("importAction"),
           onClick: async () => {
             try {
               const res = await api.backend.invoke("servers/import-json", {
@@ -703,7 +584,7 @@ export function renderModal(ctx) {
           },
         }),
       ];
-    } else if (m.mode === "form") {
+    } else if (m.mode === "form" || m.mode === "http") {
       body = [renderServerFormFields(ctx, m, "formTargets")];
       footer = [
         el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
@@ -997,6 +878,29 @@ export function renderModal(ctx) {
         },
       }),
     ];
+  } else if (m.type === "test-result") {
+    const server = (state.overview?.servers || []).find(s => s.id === m.serverId);
+    const probe = state.probes[m.serverId];
+    title = t("testResultTitle");
+    body = [el("p", { className: "mh-desc", text: `${server?.name || ""} / ${server?.transport?.type || ""}` }),
+      el("span", { className: `mh-status-pill ${probe?.ok ? "is-ok" : "is-danger"}`, text: probe?.ok ? t("statusConnected") : t("statusFailed") }),
+      el("p", { className: "mh-desc", text: probe?.error || `${probe?.status ? "HTTP " + probe.status + " · " : ""}${t("toolCount", { count: probe?.toolCount ?? probe?.tools?.length ?? 0 })}` }),
+      el("h3", { text: t("availableTools") }),
+      ...(probe?.tools || []).map(tool => el("div", { className: "mh-tool-card" }, [el("strong", { text: tool.name }), el("p", { text: tool.description || "" })])),
+    ];
+    footer = [el("button", { className: "mh-btn", text: t("btnClose"), onClick: close }),
+      el("button", { className: "mh-btn mh-btn-primary", text: t("testAgain"), disabled: state.probingIds.has(m.serverId), onClick: () => server && void ctx.probeServer(server) })];
+  } else if (m.type === "oauth-accounts") {
+    const server = (state.overview?.servers || []).find(s => s.id === m.serverId);
+    title = t("manageOAuth");
+    body = [el("p", { text: `${server?.name || ""} · ${server?.alias || t("variantDefaultLabel")}` }),
+      el("div", { className: "mh-actions" }, [
+        el("button", { className: "mh-btn", text: t("oauthMenuLogin"), onClick: () => server && ctx.openOAuthConfirmModal(server) }),
+        server?.oauth?.hasRefreshToken ? el("button", { className: "mh-btn", text: t("oauthMenuRefresh"), disabled: state.oauthBusyIds.has(m.serverId), onClick: () => void ctx.refreshOAuthToken(server) }) : null,
+        server?.oauth?.authenticated ? el("button", { className: "mh-btn mh-btn-danger", text: t("oauthMenuLogout"), disabled: state.oauthBusyIds.has(m.serverId), onClick: () => void ctx.logoutOAuth(server) }) : null,
+        server ? el("button", { className: "mh-btn", text: t("addVariant"), onClick: () => ctx.openCloneServerModal(server) }) : null,
+      ])];
+    footer = [el("button", { className: "mh-btn", text: t("btnClose"), onClick: close })];
   } else if (m.type === "oauth-no-dcr") {
     title = t("oauthNoDcrTitle", { name: m.serverName });
     body = [
@@ -1145,8 +1049,8 @@ export function renderModal(ctx) {
     ];
   } else if (m.type === "edit-config") {
     const fmtLabel =
-      m.format === "codex-toml" ? "TOML" : m.format?.endsWith("-yaml") ? "YAML" : "JSON";
-    title = `${t("targetEditConfig")} · ${m.targetName || m.targetId} · ${fmtLabel}`;
+      m.format === "codex-toml" ? "TOML" : m.format?.endsWith("-yaml") ? "YAML" : /vscode|zed|jsonc/.test(m.format || "") ? "JSONC" : "JSON";
+    title = t("nativeEditorTitle");
     const editError = (res) => res.code === "CONFIG_CONFLICT" ? t("configEditConflict")
       : res.code === "CONFIG_PROTECTED" ? t("configEditProtected") : res.error;
     const saveButton = el("button", {
@@ -1154,7 +1058,7 @@ export function renderModal(ctx) {
       text: m.busy ? t("configEditSaving") : t("btnSave"),
       disabled: m.busy || m.draft === m.rawText,
       onClick: async () => {
-        if (m.busy) return;
+        if (m.busy || state.syncing) return;
         m.busy = true;
         m.error = null;
         render();
@@ -1184,11 +1088,11 @@ export function renderModal(ctx) {
       el("div", { className: "mh-path-readonly", style: "margin-top:0;margin-bottom:10px" }, [
         el("span", { className: "mh-path-readonly-text", title: m.configPath, text: m.configPath }),
       ]),
-      el("p", { className: "mh-desc", text: t("configEditHint") }),
+      el("div", { className: "mh-ai-panel-head" }, [el("strong", { text: t("fullConfig") }), el("span", { className: "mh-tag", text: fmtLabel })]),
       m.error ? el("div", { className: "mh-probe-bar is-err", style: "margin:0 0 10px", text: m.error }) : null,
       !m.exists ? el("p", { className: "mh-desc", text: t("targetConfigEmpty") }) : null,
-      el("textarea", {
-        className: "mh-textarea mh-config-editor", value: m.draft, disabled: m.busy,
+      codeEditor({
+        value: m.draft, disabled: m.busy,
         spellcheck: "false", wrap: "off", "aria-label": t("targetEditConfig"),
         "data-keep-focus": `config-editor-${m.targetId}`,
         onInput: (event) => {
@@ -1196,6 +1100,7 @@ export function renderModal(ctx) {
           saveButton.disabled = m.busy || m.draft === m.rawText;
         },
       }),
+      el("div", { className: "mh-notice" }, [icon("shield", 16), el("div", {}, [el("span", { text: t("saveSyncNotice") }), el("small", { text: t("configEditHint") })])]),
     ];
     footer = [
       el("button", {
@@ -1214,30 +1119,43 @@ export function renderModal(ctx) {
       saveButton,
     ];
   } else if (m.type === "confirm-config-sync") {
-    title = t("configEditSyncTitle");
+    const results = m.results ?? [];
+    title = m.finished ? t("configEditSyncResultTitle") : t("configEditSyncTitle");
     body = [
-      el("div", { className: "mh-hint-box", text: t("configEditSyncLead", { name: m.sourceName, count: m.changes.length }) }),
+      el("div", { className: "mh-hint-box", text: m.finished
+        ? t("configEditSyncResultLead", {
+            synced: results.filter(result => result.status === "updated").length,
+            conflicts: results.filter(isConfigSyncConflict).length,
+            failed: results.filter(result => result.status === "error" && !isConfigSyncConflict(result)).length,
+          })
+        : t("configEditSyncLead", { name: m.sourceName, count: m.changes.length }) }),
       el("div", { className: "mh-chips mh-config-sync-changes" }, m.changes.map((change) =>
         el("span", { className: "mh-tag", text: `${change.action === "add" ? t("configEditAdd")
           : change.action === "remove" ? t("configEditRemove") : t("configEditUpdate")} · ${change.name}` }))),
       el("p", { className: "mh-desc", text: t("configEditSyncHint") }),
       !m.targets.some((tg) => tg.changeCount > 0)
         ? el("p", { className: "mh-desc", text: t("configEditNoTargets") }) : null,
-      el("div", { className: "mh-config-sync-targets" }, m.targets.map((tg) =>
-        el("button", {
-          className: `mh-ai-tile mh-config-sync-target ${m.selected.has(tg.id) ? "is-selected-solid" : ""}`,
+      el("div", { className: "mh-config-sync-targets" }, m.targets.map((tg) => {
+        const result = results.find(result => result.targetId === tg.id || result.id === tg.id);
+        const selected = m.selected.has(tg.id);
+        const succeeded = result?.status === "updated";
+        return el("button", {
+          className: `mh-ai-tile mh-config-sync-target ${selected ? "is-selected-solid" : ""} ${m.finished ? (result || selected ? "is-result" : "is-unselected") : ""}`,
           type: "button",
-          "aria-pressed": String(m.selected.has(tg.id)),
+          "aria-pressed": String(m.finished ? succeeded : selected),
           disabled: m.busy || !tg.changeCount || m.finished,
           title: `${tg.name} · ${tg.error || t("configEditTargetCount", { count: tg.changeCount, skipped: tg.skippedCount })}`,
           onClick: () => {
+            if (m.finished || m.busy || !tg.changeCount) return;
             if (m.selected.has(tg.id)) m.selected.delete(tg.id);
             else m.selected.add(tg.id);
             render();
           },
         }, [el("span", {}, [el("span", { className: "mh-config-sync-name", text: tg.name }),
-          el("small", { className: "mh-config-sync-count", text: t("configEditTargetCount", { count: tg.changeCount, skipped: tg.skippedCount }) })]),
-          el("span", { className: "mh-tile-mark", text: m.selected.has(tg.id) ? "✓" : "" })]))),
+          el("small", { className: "mh-config-sync-count", text: t("configEditTargetCount", { count: tg.changeCount, skipped: tg.skippedCount }) }),
+          m.finished ? syncResultBadge(t, result, selected, tg.changeCount) : null]),
+          el("span", { className: "mh-tile-mark", text: (m.finished ? succeeded : selected) ? "✓" : "" })]);
+      })),
       m.error ? el("div", { className: "mh-probe-bar is-err", text: m.error }) : null,
       ...(m.results ?? []).filter((r) => r.status === "error").map((r) =>
         el("p", { className: "mh-probe-bar is-err", text: `${r.targetName}: ${r.error}` })),
@@ -1249,7 +1167,7 @@ export function renderModal(ctx) {
         text: m.busy ? t("configEditSyncing") : t("configEditConfirmSync", { count: m.selected.size }),
         disabled: m.busy || !m.selected.size || !m.syncToken,
         onClick: async () => {
-          if (m.busy) return;
+          if (m.busy || state.syncing) return;
           m.busy = true;
           m.error = null;
           render();
@@ -1299,20 +1217,26 @@ export function renderModal(ctx) {
   return el(
     "div",
     {
-      className: "mh-modal-backdrop",
+      className: `mh-modal-backdrop ${m.type === "edit-server" || m.type === "test-result" ? "is-drawer" : ""}`,
       onClick: (e) => {
-        if (e.target === e.currentTarget) close();
+        if (e.target === e.currentTarget && m.type !== "edit-server" && m.type !== "test-result") close();
       },
     },
     [
-      el("div", { className: "mh-modal" }, [
+      el("div", { className: `mh-modal mh-modal-${m.type}`, role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: "-1" }, [
         el("div", { className: "mh-modal-head" }, [
-          el("span", { className: "mh-modal-title-wrap" }, [titleIcon, el("span", { text: title })]),
-          el("button", { className: "mh-btn mh-btn-sm", text: "✕", disabled: m.busy, onClick: close }),
+          el("div", { className: "mh-modal-heading" }, [
+            el("span", { className: "mh-modal-title-wrap", id: "mh-dialog-title" }, [titleIcon, el("span", { text: title })]),
+            el("p", { className: "mh-desc", text: m.type === "edit-server" ? t("editServerSubtitle") : m.type === "batch-apply" ? t("wizardSubtitle") : m.type === "add-unified" ? t("addSubtitle") : m.type === "edit-config" ? `${m.targetName || m.targetId} · ${t("backupBeforeWrite")}` : "" }),
+          ]),
+          el("button", { className: "mh-btn mh-btn-sm", text: "×", "aria-label": t("btnClose"), disabled: m.busy || state.syncing, onClick: close }),
         ]),
         modalTabs,
-        el("div", { className: "mh-modal-body" }, body),
-        el("div", { className: "mh-modal-foot" }, footer),
+        el("div", { className: "mh-modal-body", "data-scroll-region": `${m.type}-${m.step || ""}` }, body),
+        el("div", { className: `mh-modal-foot ${(m.type === "confirm-config-sync" && !m.finished) || m.type === "edit-config" || (m.type === "batch-apply" && m.fromWizard && m.step === 2) ? "has-leading-action" : ""}` }, [
+          m.type === "edit-server" ? el("span", { className: "mh-footer-note" }, [icon("shield"), el("span", { text: t("backupBeforeWrite") })]) : null,
+          ...footer,
+        ]),
       ]),
     ],
   );

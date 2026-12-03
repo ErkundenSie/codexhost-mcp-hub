@@ -520,7 +520,7 @@ test("builtin vendor MCPs like Codex node_repl are excluded on import and protec
     assert.ok(codexAfter.node_repl, "node_repl must remain intact in Codex config.toml");
     assert.equal(cursorAfter.mcpServers.node_repl, undefined, "node_repl should be cleaned from Cursor");
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -648,7 +648,7 @@ test("v1.1.0 as-is import produces 0 pending changes, scopes managed targets to 
     assert.equal(batchRemove.overview.servers.find((s) => s.id === ssh.id).targets.includes("pi"), false);
     assert.equal(batchRemove.overview.servers.find((s) => s.id === notion.id).targets.includes("pi"), false);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -756,7 +756,7 @@ test("v2.0.0 applySingleServer, revertSingleServer, and batchApplyTargets with s
     assert.equal(cursorAfterRm.mcpServers["ssh-mcp"], undefined);
     assert.ok(cursorAfterRm.mcpServers.keep_native);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -869,7 +869,7 @@ test("v2.1.0 imports all same-name MCP config variants with automatic aliases an
       "Superseded empty same-name variant should be auto-removed",
     );
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1108,7 +1108,7 @@ test("end-to-end HubController: scan, import, sync across Codex/Claude/AGY/OpenC
     assert.equal(typeof dispose, "function");
     await dispose();
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1232,7 +1232,7 @@ test("v2.3.0 regression checks: unique same-ms backups, custom target owner clea
     assert.equal(rawState.managedKeysByTarget[customTarget.id], undefined);
     assert.equal(rawState.managedOwnersByTarget[customTarget.id], undefined);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1404,7 +1404,7 @@ test("v2.4.0 auto-sync: existing-only scope, selected MCP filter, primary mode, 
     assert.ok(piAfterWipe.mcpServers.figma, "Mass-wipe guard must protect peer AIs");
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1472,7 +1472,7 @@ test("McpFileWatcher: real fs.watch debounce coalescing, atomic rename saves, se
   } finally {
     watcher.dispose();
     assert.equal(watcher.dirWatchers.size, 0);
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1606,7 +1606,7 @@ test("auto-sync advanced branches & regressions: single removal, broadcast scope
     assert.equal(restored.restored.targetId, "copilot");
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1628,7 +1628,7 @@ async function createTemporaryHub(t, settings = {}) {
   });
   t.after(async () => {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const targets = new Map(getBuiltinTargets(home, platform).map((target) => [
     target.id, { ...target, configPath: target.defaultPath },
@@ -1997,7 +1997,10 @@ test("i18n dictionaries have 1:1 zh-CN/en key parity and all frontend t() calls 
     }
   }
   assert.deepEqual(unknownKeys, [], `Undefined i18n keys referenced in page/: ${unknownKeys.join(", ")}`);
-  const unusedKeys = [...zhKeys].filter((k) => !referencedKeys.has(k));
+  // Labels also live in data-driven field, status, filter and table-column arrays.
+  const allPageSource = (await Promise.all(pageFiles.map((rel) => readFile(path.join(rootDir, rel), "utf8")))).join("\n");
+  const unusedKeys = [...zhKeys].filter((k) => !referencedKeys.has(k) &&
+    !allPageSource.includes(`"${k}"`) && !allPageSource.includes(`'${k}'`));
   assert.deepEqual(unusedKeys, [], `Unused dead i18n keys left in shared/i18n.mjs: ${unusedKeys.join(", ")}`);
 });
 
@@ -2136,7 +2139,7 @@ test("v2.5.0: copilot-json format (type:local + tools preservation), persistent 
     assert.ok(probeMissingArg.error.includes("Referenced file not found"));
   } finally {
     hub1.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2305,7 +2308,7 @@ test("v2.5.4: enableAutoSync and enableBuiltinOAuth plugin settings default ON a
     assert.equal(ovOffAgain.autoSync.watchingCount, 0);
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2530,7 +2533,7 @@ test("v2.5.4: built-in MCP OAuth 2.1 PKCE login, tool probe with Bearer token, r
   } finally {
     hub.dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2680,7 +2683,7 @@ test("v2.5.4: OAuth background auto-refresh rotates due tokens, updates synced A
   } finally {
     hub.dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2921,7 +2924,7 @@ test("v2.5.4: multi-account per-card OAuth isolation (AI A = Account A, AI B/C =
   } finally {
     hub.dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3059,7 +3062,7 @@ test("v2.5.4: persistent one-time auth-hint discovery detects 401 vs 200 once an
   } finally {
     hub1.dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3244,7 +3247,7 @@ test("v2.5.4: OAuth hardening — SSE GET discovery, invalid state rejection, du
   } finally {
     hub.dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3567,7 +3570,7 @@ test("v2.5.5: DeepSeek Desktop & Web end-to-end discovery, cross-AI sync (YAML <
     assert.ok(webRestored.includes("# DeepSeek Web config"));
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3806,7 +3809,7 @@ test("v2.5.6: 100% CodexHost Harness coverage — ZCode (mcp.servers), Oh My Pi 
     assert.equal((await readFile(hermesFile, "utf8")).includes("shared_cloud"), false);
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -3916,7 +3919,7 @@ test("v2.5.6: VS Code User mcp.json (JSONC with comments & trailing commas, serv
     assert.ok(vsProjItem && vsProjItem.exists && vsProjItem.servers.length === 3);
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -4242,7 +4245,7 @@ test("v2.5.8: strict targets auto-sanitize slash/dot MCP names, migrate legacy i
     }
   } finally {
     hub.dispose();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -4368,6 +4371,161 @@ test("v2.5.8: activate() returns structured OAuth errors (OAUTH_NO_DCR / OAUTH_N
   } finally {
     dispose();
     mockServer.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+// Figma revision: real native renderer transitions, no browser/runtime packages.
+test("Figma MCP table groups variants, filters real attention states, and opens batch step 2", async (t) => {
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs'); installFixtureDom(t);
+  const {renderServersTab,connectionState}=await import('../page/tabs/servers.mjs');
+  const {createTranslator}=await import('../shared/i18n.mjs');
+  const translate=createTranslator('zh-CN');
+  const state={overview:{features:{oauthEnabled:true},servers:[
+    {id:'a',name:'Notion',enabled:true,transport:{type:'http'},targetStatuses:{ai:'synced'}},
+    {id:'b',name:'Notion',alias:'work',enabled:true,transport:{type:'http'},targetStatuses:{}},
+    {id:'c',name:'GitHub',enabled:true,transport:{type:'http'},oauthAuthHint:{needsAuth:true},targetStatuses:{}},
+  ]},selectedServerIds:new Set(),expandedGroups:new Set(),statusFilter:'all',transportFilter:'all',search:'',probes:{},probingIds:new Set(),applyingServerIds:new Set(),oauthPendingById:{}};
+  let tree;const ctx={state,t:translate,managedTargets:()=>[{id:'ai'}],render:()=>{tree=renderServersTab(ctx);},openUnifiedAddModal:()=>{},openServerEditor:()=>{},openCloneServerModal:()=>{},api:{backend:{invoke:async()=>{}}}};
+  ctx.render();assert.equal(tree.querySelectorAll('.mh-server-row').length,2);
+  assert.equal(tree.querySelector('.mh-table-foot').textContent,'共 2 项 MCP');
+  assert.equal(findButton(tree,'新增')!==undefined,true);
+  const collapsed=tree.querySelector('.mh-variant-expand');
+  assert.equal(collapsed.textContent,'2 份配置');assert.ok(collapsed.querySelector('svg'));
+  assert.equal(collapsed.getAttribute('aria-expanded'),'false');
+  await tree.querySelector('.mh-variant-expand').fire('click');
+  assert.equal(tree.querySelector('.mh-variant-expand').getAttribute('aria-expanded'),'true');
+  assert.equal(tree.querySelectorAll('.is-child').length,2);
+  await tree.querySelector('.mh-status-filter').children[1].fire('click');
+  assert.equal(tree.querySelectorAll('.mh-server-row').length,1);
+  assert.ok(findButton(tree,'登录'));
+  assert.equal(connectionState({enabled:false},{ok:false},true).key,'statusDisabled');
+  assert.equal(connectionState({enabled:true,transport:{type:'stdio'}},{ok:true},true).key,'statusPathOk');
+  const checkbox=tree.querySelector('.mh-cell-check').querySelector('input');checkbox.checked=true;await checkbox.fire('change');
+  await findButton(tree,'批量移除').fire('click');assert.equal(state.modal.step,2);assert.equal(state.modal.mode,'remove');assert.deepEqual(state.modal.ids,['c']);
+  state.search='missing';ctx.render();assert.ok(findButton(tree,'清除搜索'));
+  await findButton(tree,'清除搜索').fire('click');assert.equal(state.search,'');assert.equal(state.statusFilter,'all');
+});
+
+test("Figma quick configuration keeps action mode in step 2 and sends the selected remove transaction", async (t) => {
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const calls=[];const overview={servers:[{id:'mcp',name:'Jina',transport:{type:'http',url:'https://example.com'}}]};
+  const state={overview,syncing:false,selectedServerIds:new Set(['mcp']),modal:{type:'batch-apply',step:1,fromWizard:true,mode:'add',ids:['mcp'],targets:new Set(),skipExisting:true}};
+  let tree;const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex',nativeServers:[]}],showToast:()=>{},render:()=>{tree=renderModal(ctx);},api:{backend:{invoke:async(method,args)=>{calls.push({method,args});return {overview,updatedCount:1,errorCount:0};}}}};
+  ctx.render();assert.equal(tree.querySelectorAll('.mh-mode-seg').length,0);assert.equal(tree.querySelector('.mh-modal-foot').children.length,2);
+  await findButton(tree,'下一步').fire('click');assert.equal(state.modal.step,2);assert.ok(tree.querySelector('.mh-mode-seg'));
+  await findButton(tree,'从 AI 移除').fire('click');assert.equal(state.modal.mode,'remove');assert.ok(findButton(tree,'移除'));
+  await tree.querySelector('.mh-ai-tile').fire('click');await findButton(tree,'移除').fire('click');
+  assert.equal(calls[0].method,'servers/batch-apply');assert.deepEqual(calls[0].args,{ids:['mcp'],targetIds:['ai'],mode:'remove',skipExisting:false});assert.equal(state.modal,null);
+});
+
+test("Figma editor drawer ignores backdrop clicks and JSON import has four methods and live parsing", async(t)=>{
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const fields={name:'Jina',alias:'',description:'',transportType:'http',url:'https://example.com',headersText:'',bearerTokenEnvVar:'',targets:new Set(),envText:'',argsText:'',cwd:'',command:''};
+  const state={overview:{servers:[]},modal:{type:'edit-server',...fields},syncing:false};let tree;
+  const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex'}],render:()=>{tree=renderModal(ctx);}};
+  ctx.render();assert.ok(tree.classList.contains('is-drawer'));assert.equal(tree.querySelector('[role="dialog"]').getAttribute('aria-modal'),'true');
+  await tree.fire('click');assert.equal(state.modal.type,'edit-server');
+  state.modal={type:'add-unified',mode:'json',...fields,jsonText:'',jsonTargets:new Set(),formTargets:new Set(),importSelected:new Set()};ctx.render();
+  assert.equal(tree.querySelector('.mh-modal-tabs').children.length,4);
+  const input=tree.querySelector('.mh-code-input');input.value='{"mcpServers":{"jina":{"url":"https://example.com"}}}';await input.fire('input');
+  assert.equal(state.modal.jsonText,input.value);assert.match(tree.querySelector('.mh-json-preview').textContent,/已识别 1 项：jina/);
+  assert.equal(tree.querySelector('.mh-code-gutter').textContent,'1');
+  await findButton(tree,'HTTP / SSE').fire('click');assert.equal(state.modal.mode,'http');assert.equal(state.modal.transportType,'http');
+});
+
+test("Figma native editor aligns gutter updates and shows actual partial-sync result badges",async(t)=>{
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const state={syncing:false,modal:{type:'edit-config',targetId:'vscode',targetName:'VS Code',format:'vscode-json',rawText:'{}',draft:'{}',exists:true}};let tree;
+  const ctx={state,t:createTranslator('zh-CN'),render:()=>{tree=renderModal(ctx);}};ctx.render();
+  const input=tree.querySelector('.mh-code-input');input.value='{\n  "servers": {}\n}';await input.fire('input');assert.equal(tree.querySelector('.mh-code-gutter').textContent,'1\n2\n3');assert.equal(findButton(tree,'保存').disabled,false);
+  state.modal={type:'confirm-config-sync',sourceName:'VS Code',changes:[{name:'jina',action:'update'}],selected:new Set(['a','b']),targets:[{id:'a',name:'Codex',changeCount:2,skippedCount:0},{id:'b',name:'Cursor',changeCount:2,skippedCount:0},{id:'c',name:'Pi',changeCount:1,skippedCount:0}],finished:true,results:[{targetId:'a',status:'updated'},{targetId:'b',status:'error',error:'Configuration changed since confirmation'}]};ctx.render();
+  assert.match(tree.textContent,/已同步 · 2 项变更/);assert.match(tree.textContent,/冲突跳过 · 外部已修改/);assert.match(tree.textContent,/未选中/);
+  assert.equal(tree.querySelector('.mh-modal-title-wrap').textContent,'同步结果');
+  assert.equal(tree.querySelector('.mh-hint-box').textContent,'已同步 1 个 AI，冲突跳过 1 个，失败 0 个。');
+  const [success,conflict,unselected]=tree.querySelectorAll('.mh-config-sync-target');
+  assert.equal(success.disabled,true);assert.ok(success.classList.contains('is-result'));
+  assert.ok(conflict.classList.contains('is-result'));assert.ok(unselected.classList.contains('is-unselected'));
+  assert.equal(success.querySelector('.mh-tile-mark').textContent,'✓');
+  assert.equal(conflict.querySelector('.mh-tile-mark').textContent,'');
+  assert.equal(conflict.getAttribute('aria-pressed'),'false');
+  await conflict.fire('click');assert.deepEqual([...state.modal.selected],['a','b'],'finished cards must stay read-only');
+  const footer=tree.querySelector('.mh-modal-foot');assert.equal(footer.children.length,1);
+  assert.equal(footer.children[0].textContent,'关闭');assert.equal(footer.classList.contains('has-leading-action'),false);
+  state.modal.targets.push({id:'d',name:'Claude Code',changeCount:1,skippedCount:0});state.modal.selected.add('d');
+  state.modal.results.push({targetId:'d',status:'error',error:'Permission denied'});
+  ctx.t=createTranslator('en');ctx.render();
+  assert.equal(tree.querySelector('.mh-modal-title-wrap').textContent,'Sync results');
+  assert.equal(tree.querySelector('.mh-hint-box').textContent,'Synced 1 AIs; 1 skipped due to conflicts; 1 failed.');
+  assert.equal(tree.querySelectorAll('.mh-config-sync-target')[3].querySelector('.mh-tile-mark').textContent,'');
+  state.modal.finished=false;ctx.render();assert.ok(tree.querySelector('.mh-modal-foot').classList.contains('has-leading-action'));
+  assert.match(tree.querySelector('.mh-hint-box').textContent,/Sync these/);
+});
+
+test("Figma AI split has no ambiguous client switch and formats JSONC correctly; logs use the existing clear API",async(t)=>{
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderTargetsTab,targetFormat}=await import('../page/tabs/targets.mjs');const {renderAutoSyncTab}=await import('../page/tabs/autosync.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const targets=[{id:'vscode',name:'VS Code',enabled:true,detected:true,format:'vscode-json',nativeServers:[],configPath:'C:/config.json',nativeCount:0}];
+  const state={overview:{targets,servers:[],features:{},autoSyncLogs:[{action:'update',status:'synced',mcpName:'jina',destNames:[]}]}};const calls=[];
+  const ctx={state,t:createTranslator('zh-CN'),sortedTargets:()=>targets,managedTargets:()=>targets,render:()=>{},showToast:()=>{},api:{backend:{invoke:async(method)=>{calls.push(method);return {};}}}};
+  const clients=renderTargetsTab(ctx);assert.ok(clients.classList.contains('mh-targets-split'));assert.equal(clients.querySelectorAll('[role="switch"]').length,0);assert.equal(targetFormat(targets[0]),'JSONC');
+  const sync=renderAutoSyncTab(ctx);assert.match(sync.textContent,/语法损坏/);await findButton(sync,'清空日志').fire('click');assert.deepEqual(calls,['autosync/clear-logs']);assert.deepEqual(state.overview.autoSyncLogs,[]);
+  const removeAction=sync.querySelectorAll('.mh-as-action-row')[2];
+  assert.equal(removeAction.querySelector('.mh-as-action-title').textContent,'联动移除');
+  const warning=removeAction.querySelector('.mh-as-action-desc');assert.equal(warning.textContent,'谨慎开启');assert.ok(warning.classList.contains('is-warning'));
+  assert.equal(removeAction.querySelectorAll('.mh-as-badge-warn').length,0);
+  ctx.t=createTranslator('en');assert.equal(renderAutoSyncTab(ctx).querySelectorAll('.mh-as-action-row')[2].querySelector('.mh-as-action-desc').textContent,'Enable with care');
+});
+
+test("Figma bilingual buttons and option labels never end in parenthesized counts; CSS retains native responsive tokens",async()=>{
+  for(const dict of Object.values(MESSAGES))for(const [key,value] of Object.entries(dict))if(/^(btn|tab|importAction|configEditConfirmSync|configEditOnlyCurrent|autoSyncMcpAll|autoSyncMcpSelected|targetsShowUninstalled|targetsHideUninstalled)/.test(key))assert.doesNotMatch(value,/[（(]\s*(?:\d+|\{count\})\s*[)）]\s*$/,key);
+  const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');assert.match(css,/--mh-bg:\s*#111113/);assert.match(css,/@media\s*\(max-width:\s*768px\)/);assert.match(css,/width:\s*496px/);assert.match(css,/width:\s*176px/);assert.match(css,/height:\s*74px/);
+  assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-result:disabled\s*\{\s*opacity:1\s*\}/);
+  assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-unselected:disabled\s*\{\s*opacity:\.48\s*\}/);
+  assert.match(css,/\.mh-discover-pill\s*\{[^}]*text-align:center/);
+  assert.match(css,/\.mh-detail-path\s*\{[^}]*overflow-wrap:anywhere;\s*word-break:normal;/);
+  assert.match(css,/\.mh-variant-expand\[aria-expanded="true"\] > svg\s*\{\s*transform:rotate\(180deg\)/);
+});
+
+test("English table actions use compact labels and a shared guarded Actions track", async(t)=>{
+  const {installFixtureDom,findButton,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderServersTab}=await import('../page/tabs/servers.mjs');
+  const {createTranslator}=await import('../shared/i18n.mjs');
+  for(const [key,value] of Object.entries({btnApplyNow:'Apply',oauthBtnLogin:'Sign in',btnTesting:'Testing…',btnEdit:'Edit',btnTest:'Test',addShort:'Add'}))assert.equal(MESSAGES.en[key],value,key);
+  const state={overview:{features:{oauthEnabled:true},servers:[
+    {id:'apply',name:'Jina',enabled:true,transport:{type:'http'},targetStatuses:{ai:'pending-update'}},
+    {id:'login',name:'GitHub',enabled:true,transport:{type:'http'},oauthAuthHint:{needsAuth:true}},
+    {id:'test',name:'Filesystem',enabled:true,transport:{type:'stdio'}},
+  ]},selectedServerIds:new Set(),expandedGroups:new Set(),statusFilter:'all',transportFilter:'all',search:'',probes:{},probingIds:new Set(['test']),applyingServerIds:new Set(),oauthPendingById:{}};
+  const tree=renderServersTab({state,t:createTranslator('en'),managedTargets:()=>[{id:'ai'}]});
+  assert.ok(findButton(tree,'Apply'));assert.ok(findButton(tree,'Sign in'));assert.ok(findButton(tree,'Testing…'));
+  assert.equal(findButton(tree,'Apply Now'),undefined);
+  const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');
+  assert.match(css,/\.mh-root:lang\(en\)\s*\{[^}]*--mh-actions-width:220px;[^}]*--mh-actions-gap:12px/);
+  assert.match(css,/\.mh-server-row,\.mh-table-head\s*\{[^}]*60px var\(--mh-actions-width\)/);
+  assert.match(css,/\.mh-cell-actions\s*\{[^}]*padding-inline-start:var\(--mh-actions-gap\);[^}]*flex-wrap:wrap;/);
+  assert.match(css,/\.mh-table-head>div:nth-last-child\(2\)\s*\{\s*text-align:center/);
+  assert.match(css,/\.mh-table-head>div:last-child\s*\{\s*text-align:right/);
+  let changeLocale;
+  const controller=new AbortController(),root=new FixtureElement('root');
+  const unmount=await mount(root,{locale:'en',signal:controller.signal,onLocaleChange:fn=>{changeLocale=fn;return()=>{};},onColorSchemeChange:()=>()=>{},backend:{invoke:async()=>({servers:[],targets:[]})}});
+  try{assert.equal(root.children[0].getAttribute('lang'),'en');changeLocale('zh-CN');assert.equal(root.children[0].getAttribute('lang'),'zh-CN');}
+  finally{controller.abort();unmount();}
+});
+
+test("AI detail paths prefer directory-boundary soft breaks without changing copied text",async(t)=>{
+  const {installFixtureDom}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {pathText,el}=await import('../page/dom.mjs');
+  const {renderTargetsTab}=await import('../page/tabs/targets.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  for(const value of ['C:/Users/Demo/AppData/Roaming/mcp_config.json',String.raw`C:\Users\Demo\配置\mcp_config.json`]){
+    const path=el('div',{},pathText(value));assert.equal(path.textContent,value);
+    assert.equal(path.querySelectorAll('wbr').length,(value.match(/[/\\]/g)||[]).length);
+    assert.ok(path.children.some(node=>node.textContent==='mcp_config.json'),'the filename stays a single text node');
+  }
+  const target={id:'ai',name:'AI',nativeServers:[],configPath:'C:/Users/Demo/AppData/Roaming/mcp_config.json'};
+  const tree=renderTargetsTab({state:{overview:{}},t:createTranslator('en'),sortedTargets:()=>[target]});
+  const path=tree.querySelector('.mh-detail-path');assert.equal(path.textContent,target.configPath);assert.equal(path.getAttribute('title'),target.configPath);assert.ok(path.querySelector('wbr'));
 });

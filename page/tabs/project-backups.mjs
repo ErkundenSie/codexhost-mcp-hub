@@ -144,14 +144,17 @@ export function renderProjectAndBackupsTab(ctx) {
         el("h3", { text: t("sectionBackupsTitle") }),
         el("p", { text: t("backupsHint") }),
       ]),
-      el("span", { className: "mh-tag mh-tag-mono", text: `${state.backups.length}` }),
+      el("button", { className: "mh-btn", text: t("refreshBackups"), onClick: async () => {
+        try { const res = await api.backend.invoke("backups/list"); state.backups = res.backups || []; render(); }
+        catch (err) { showToast(err.message || String(err), true); }
+      } }),
     ]),
     state.backups.length === 0
       ? el("div", { className: "mh-backup-empty", text: t("backupsEmpty") })
       : el(
           "div",
           { className: "mh-backup-rows" },
-          state.backups.map((b) =>
+          [...state.backups].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).map((b) =>
             el("div", { className: "mh-backup-row" }, [
               el("div", { className: "mh-backup-info" }, [
                 el("div", { className: "mh-backup-meta" }, [

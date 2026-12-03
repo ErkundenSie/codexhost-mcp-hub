@@ -7,7 +7,7 @@
 
 import { createTranslator } from "../shared/i18n.mjs";
 import { toStandardMcpJson } from "../shared/models.mjs";
-import { el, formatKvLines, svgEl } from "./dom.mjs";
+import { el, formatKvLines, svgEl, icon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderAutoSyncTab } from "./tabs/autosync.mjs";
 import { renderProjectAndBackupsTab } from "./tabs/project-backups.mjs";
@@ -21,6 +21,10 @@ export async function mount(root, api) {
     tab: "servers",
     search: "",
     searchComposing: false,
+    statusFilter: "all",
+    transportFilter: "all",
+    expandedGroups: new Set(),
+    selectedTargetId: null,
     selectedServerIds: new Set(),
     openMoreId: null,
     showUninstalledTargets: false,
@@ -50,6 +54,7 @@ export async function mount(root, api) {
 
   const rootEl = el("div", {
     className: `mh-root ${state.colorScheme === "dark" ? "is-dark" : ""}`,
+    lang: state.locale,
   });
   root.replaceChildren(rootEl);
 
@@ -69,6 +74,17 @@ export async function mount(root, api) {
   window.addEventListener(
     "keydown",
     (e) => {
+      if (e.key === "Tab" && state.modal) {
+        const dialog = rootEl.querySelector('[role="dialog"]');
+        const controls = dialog ? [...dialog.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary")].filter(node => node.getClientRects().length) : [];
+        const active = root.activeElement || document.activeElement;
+        const first = controls[0], last = controls.at(-1);
+        if (controls.length && (e.shiftKey ? active === first || !dialog.contains(active) : active === last || !dialog.contains(active))) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+        return;
+      }
       if (e.key !== "Escape") return;
       if (state.modal && !state.syncing && !state.modal.busy) {
         state.modal = null;
@@ -255,6 +271,7 @@ export async function mount(root, api) {
 
   const unsubLocale = api.onLocaleChange((next) => {
     state.locale = next;
+    rootEl.setAttribute("lang", next);
     translate = createTranslator(next);
     render();
   });
@@ -441,6 +458,7 @@ export async function mount(root, api) {
       state.probes[server.id] = res;
       if (Array.isArray(res?.tools) && res.tools.length > 0) {
         state.expandedToolIds.add(server.id);
+        state.modal = { type: "test-result", serverId: server.id };
       }
     } catch (err) {
       state.probes[server.id] = {
@@ -691,15 +709,18 @@ export async function mount(root, api) {
     const serverCount = (state.overview?.servers ?? []).length;
     const addLabel = t("btnAddUnified").replace(/^\+\s*/, "");
     return el("div", { className: "mh-header" }, [
-      el("div", { className: "mh-title-wrap" }, [
-        el("h1", { text: t("appTitle") }),
-        el("p", { className: "mh-subtitle", text: t("appSubtitle") }),
+      el("div", { className: "mh-brand" }, [
+        el("span", { className: "mh-logo" }, [icon("code", 21)]),
+        el("div", { className: "mh-title-wrap" }, [
+          el("h1", { text: t("appTitle") }),
+          el("p", { className: "mh-subtitle", text: t("appSubtitle") }),
+        ]),
       ]),
-      el("div", { className: "mh-actions" }, [
+      el("div", { className: "mh-actions mh-header-actions" }, state.tab === "servers" ? [
         el(
           "button",
           {
-            className: "mh-btn mh-btn-primary",
+            className: "mh-btn",
             disabled: state.loading || serverCount === 0,
             onClick: () => openBatchWizard(),
           },
@@ -708,35 +729,38 @@ export async function mount(root, api) {
         el(
           "button",
           {
-            className: "mh-btn mh-btn-soft",
+            className: "mh-btn mh-btn-primary",
             onClick: () => openUnifiedAddModal("json"),
           },
           [makePlusIcon(), el("span", { text: addLabel })],
         ),
-      ]),
+      ] : state.tab === "targets" ? [el("button", {
+        className: "mh-btn mh-btn-primary", text: t("btnAddCustomTargetShort"),
+        onClick: () => { state.showCustomTargetForm = !state.showCustomTargetForm; render(); },
+      })] : []),
     ]);
   }
 
   function renderTabs() {
-    const serverCount = (state.overview?.servers ?? []).length;
-    const managedCount = managedTargets().length;
     const autoSyncFeatureOn = state.overview?.features?.autoSyncEnabled !== false;
     const autoSyncOn = autoSyncFeatureOn && Boolean(state.overview?.autoSync?.enabled);
     const tabs = [
-      ["servers", t("tabServers"), serverCount, false],
-      ["targets", t("tabTargets"), managedCount, false],
-      ["autosync", t("tabAutoSync"), null, autoSyncOn],
-      ["project-backups", t("tabProjectBackups"), null, false],
+      ["servers", t("tabServers"), false],
+      ["targets", t("tabTargets"), false],
+      ["autosync", t("tabAutoSync"), autoSyncOn],
+      ["project-backups", t("tabProjectBackups"), false],
     ];
     return el("div", { className: "mh-nav-bar" }, [
       el(
         "div",
         { className: "mh-seg-tabs", role: "tablist" },
-        tabs.map(([id, label, count, showLiveDot]) =>
+        tabs.map(([id, label, showLiveDot]) =>
           el(
             "button",
             {
               className: `mh-seg-tab ${state.tab === id ? "is-active" : ""}`,
+              role: "tab",
+              "aria-selected": String(state.tab === id),
               onClick: () => {
                 state.tab = id;
                 if (id === "project-backups") void refreshBackups();
@@ -744,9 +768,8 @@ export async function mount(root, api) {
               },
             },
             [
-              showLiveDot ? el("span", { className: "mh-live-dot" }) : null,
+              id === "autosync" ? el("span", { className: `mh-live-dot ${showLiveDot ? "" : "is-off"}` }) : null,
               el("span", { text: label }),
-              count !== null ? el("span", { className: "mh-seg-count", text: String(count) }) : null,
             ],
           ),
         ),
@@ -788,6 +811,8 @@ export async function mount(root, api) {
       key,
       start: typeof active.selectionStart === "number" ? active.selectionStart : null,
       end: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+      scrollTop: active.scrollTop || 0,
+      scrollLeft: active.scrollLeft || 0,
     };
   }
 
@@ -798,6 +823,9 @@ export async function mount(root, api) {
     );
     if (!target) return;
     target.focus({ preventScroll: true });
+    target.scrollTop = focusInfo.scrollTop;
+    target.scrollLeft = focusInfo.scrollLeft;
+    target.dispatchEvent?.(new Event("scroll"));
     if (focusInfo.start !== null && focusInfo.end !== null && typeof target.setSelectionRange === "function") {
       try {
         target.setSelectionRange(focusInfo.start, focusInfo.end);
@@ -807,9 +835,13 @@ export async function mount(root, api) {
     }
   }
 
+  let lastRenderedModal = null;
   function render() {
     if (api.signal.aborted) return;
     const focusInfo = captureFocusState();
+    const scrollInfo = lastRenderedModal === state.modal
+      ? [...rootEl.querySelectorAll("[data-scroll-region]")].map(node => ({ key: node.getAttribute("data-scroll-region"), top: node.scrollTop }))
+      : [];
 
     let bodyContent;
     if (state.tab === "servers") bodyContent = renderServersTab(ctx);
@@ -824,10 +856,21 @@ export async function mount(root, api) {
     ]);
 
     const modalEl = renderModal(ctx);
+    if (modalEl) shell.setAttribute("inert", "");
     rootEl.replaceChildren(...(modalEl ? [shell, modalEl] : [shell]));
+    lastRenderedModal = state.modal;
+    for (const node of rootEl.querySelectorAll("[data-scroll-region]")) {
+      const previous = scrollInfo.find(item => item.key === node.getAttribute("data-scroll-region"));
+      if (previous) node.scrollTop = previous.top;
+    }
     toastContainer = null;
     renderToasts();
     restoreFocusState(focusInfo);
+    // On open or a step transition, place focus inside the dialog without stealing
+    // a preserved editor/search caret on subsequent renders.
+    if (modalEl && (!focusInfo || !(root.activeElement || document.activeElement)?.isConnected)) {
+      modalEl.querySelector('[role="dialog"]')?.focus({ preventScroll: true });
+    }
   }
 
   // Zero-I/O revision heartbeat so background auto-sync updates reflect automatically in UI

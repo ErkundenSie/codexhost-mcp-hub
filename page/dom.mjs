@@ -84,3 +84,48 @@ export function formatDate(iso) {
     return iso;
   }
 }
+
+/** Soft directory-boundary breaks preserve the literal path and text selection. */
+export function pathText(value) {
+  const parts = String(value ?? "").split(/([/\\])/);
+  const nodes = [];
+  for (const part of parts) {
+    if (!part) continue;
+    nodes.push(document.createTextNode(part));
+    if (part === "/" || part === "\\") nodes.push(el("wbr"));
+  }
+  return nodes;
+}
+
+/** Small inline SVG set; no icon font, network request or runtime dependency. */
+export function icon(name, size = 14) {
+  const paths = {
+    code: ["m8 5-7 7 7 7", "m16 5 7 7-7 7", "m14 3-4 18"],
+    search: ["m21 21-5-5", "M19 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"],
+    shield: ["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z", "m8 12 3 3 5-6"],
+    copy: ["M9 9h12v12H9z", "M5 15H3V3h12v2"],
+    plus: ["M12 4v16", "M4 12h16"],
+    key: ["M15 7a5 5 0 1 1-10 0 5 5 0 0 1 10 0", "m12 11 9 9", "m16 15 3-3", "m19 18 3-3"],
+    trash: ["M3 6h18", "M9 6V3h6v3", "m5 6 1 15h12l1-15", "M10 10v7", "M14 10v7"],
+    chevron: ["m9 5 7 7-7 7"],
+    chevronDown: ["m6 9 6 6 6-6"],
+    test: ["m8 4 12 8-12 8Z"],
+  };
+  return svgEl("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none",
+    stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round",
+    "stroke-linejoin": "round", "aria-hidden": "true" },
+    (paths[name] || paths.code).map(d => svgEl("path", { d })));
+}
+
+/** One scroll owner and identical metrics keep gutter and unwrapped text baselines aligned. */
+export function codeEditor(attrs = {}) {
+  const { onInput, ...rest } = attrs;
+  const gutter = el("pre", { className: "mh-code-gutter", "aria-hidden": "true" });
+  const update = value => { gutter.textContent = Array.from({ length: String(value || "").split("\n").length }, (_, i) => i + 1).join("\n"); };
+  update(attrs.value);
+  const input = el("textarea", { ...rest, className: "mh-code-input", spellcheck: "false", wrap: "off",
+    onInput: e => { update(e.target.value); onInput?.(e); },
+    onScroll: e => { gutter.scrollTop = e.target.scrollTop; },
+  });
+  return el("div", { className: "mh-code-editor" }, [gutter, input]);
+}

@@ -1,867 +1,175 @@
-/**
- * "MCP List" tab renderer: search toolbar (IME & focus safe), batch bar, and 2-tier MCP cards.
- */
+/** Compact MCP table, responsive cards, real connection state and account hierarchy. */
+import { el, formatTransportPreview, icon } from "../dom.mjs";
 
-import { el, formatTransportPreview, svgEl } from "../dom.mjs";
-
-function makeSearchIcon() {
-  return svgEl(
-    "svg",
-    {
-      width: 13,
-      height: 13,
-      viewBox: "0 0 24 24",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 2,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    },
-    [svgEl("circle", { cx: 11, cy: 11, r: 8 }), svgEl("path", { d: "m21 21-4.3-4.3" })],
-  );
+export function computeServerCardChanges(server, managed) {
+  const result = { synced: [], adds: [], overwrites: [], removes: [] };
+  const keys = { synced: "synced", "pending-add": "adds", "pending-update": "overwrites", "pending-remove": "removes" };
+  for (const target of managed) {
+    const key = keys[server.targetStatuses?.[target.id]];
+    if (key) result[key].push(target);
+  }
+  result.hasChanges = result.adds.length + result.overwrites.length + result.removes.length > 0;
+  return result;
 }
 
-function computeServerCardChanges(server, managed) {
-  const synced = [];
-  const adds = [];
-  const overwrites = [];
-  const removes = [];
-  for (const tg of managed) {
-    const st = server.targetStatuses?.[tg.id] || "off";
-    if (st === "synced") synced.push(tg);
-    else if (st === "pending-add") adds.push(tg);
-    else if (st === "pending-update") overwrites.push(tg);
-    else if (st === "pending-remove") removes.push(tg);
-  }
-  return {
-    synced,
-    adds,
-    overwrites,
-    removes,
-    hasChanges: adds.length + overwrites.length + removes.length > 0,
-  };
-}
-
-function formatExpiryTime(ts) {
-  if (!ts) return "";
-  try {
-    return new Date(ts).toLocaleString();
-  } catch {
-    return "";
-  }
+export function connectionState(server, probe, oauthEnabled) {
+  if (server.enabled === false) return { key: "statusDisabled", tone: "muted" };
+  if (probe?.needsAuth || server.oauth?.expired || (oauthEnabled && !server.oauth?.authenticated && server.oauthAuthHint?.needsAuth))
+    return { key: "statusLogin", tone: "warn" };
+  if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
+  if (probe?.ok || server.oauth?.authenticated)
+    return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
+  return { key: "statusUntested", tone: "muted" };
 }
 
 export function renderServersTab(ctx) {
-  const {
-    state,
-    api,
-    t,
-    render,
-    showToast,
-    managedTargets,
-    openUnifiedAddModal,
-    openServerEditor,
-    openCloneServerModal,
-    applySingleServer,
-    revertSingleServer,
-    probeServer,
-    startOAuthLogin,
-    openOAuthConfirmModal,
-    cancelOAuthLogin,
-    refreshOAuthToken,
-    logoutOAuth,
-    copyOAuthLink,
-    copyServerJson,
-  } = ctx;
-  const oauthFeatureOn = Boolean(state.overview?.features?.oauthEnabled);
-
-  const allServers = state.overview?.servers ?? [];
-  const existingIds = new Set(allServers.map((s) => s.id));
-  for (const id of [...state.selectedServerIds]) {
-    if (!existingIds.has(id)) state.selectedServerIds.delete(id);
-  }
-
-  const newImportableCount = state.overview?.summary?.newImportableCount ?? 0;
+  const { state, api, t, render, showToast, managedTargets, openUnifiedAddModal,
+    openServerEditor, openCloneServerModal, applySingleServer, revertSingleServer, probeServer,
+    openOAuthConfirmModal, cancelOAuthLogin, refreshOAuthToken, logoutOAuth, copyOAuthLink, copyServerJson } = ctx;
+  const all = state.overview?.servers ?? [];
+  const managed = managedTargets();
+  const oauthEnabled = Boolean(state.overview?.features?.oauthEnabled);
+  const groups = new Map();
+  for (const s of all) { if (!groups.has(s.name)) groups.set(s.name, []); groups.get(s.name).push(s); }
+  const ids = new Set(all.map(s => s.id));
+  for (const id of state.selectedServerIds) if (!ids.has(id)) state.selectedServerIds.delete(id);
+  const needsAttention = s => ["warn", "danger"].includes(connectionState(s, state.probes[s.id], oauthEnabled).tone);
+  const attentionCount = [...groups.values()].filter(v => v.some(needsAttention)).length;
   const q = state.search.trim().toLowerCase();
-  const filtered = allServers.filter((s) => {
-    if (!q) return true;
-    const hay = `${s.name} ${s.alias ?? ""} ${s.description ?? ""} ${formatTransportPreview(s.transport)}`.toLowerCase();
-    return hay.includes(q);
-  });
+  const visible = [...groups.values()].filter(v => v.some(s =>
+    (!q || `${s.name} ${s.alias || ""} ${s.description || ""} ${formatTransportPreview(s.transport)}`.toLowerCase().includes(q)) &&
+    (state.transportFilter === "all" || s.transport?.type === state.transportFilter) &&
+    (state.statusFilter !== "attention" || needsAttention(s))));
+  const filtered = visible.flat();
+  const count = state.overview?.summary?.newImportableCount ?? 0;
+  const toggleIds = (servers, on) => { for (const s of servers) on ? state.selectedServerIds.add(s.id) : state.selectedServerIds.delete(s.id); render(); };
+  const checkbox = (servers, label) => {
+    const selected = servers.filter(s => state.selectedServerIds.has(s.id)).length;
+    const input = el("input", { type: "checkbox", "aria-label": label,
+      checked: selected > 0 && selected === servers.length,
+      onChange: e => toggleIds(servers, e.target.checked) });
+    input.indeterminate = selected > 0 && selected < servers.length;
+    return input;
+  };
+  const toolbar = el("div", { className: "mh-toolbar" }, [
+    el("div", { className: "mh-status-filter", role: "group", "aria-label": t("filterStatus") },
+      [["all", "filterAll", groups.size], ["attention", "filterAttention", attentionCount]].map(([id, key, n]) =>
+        el("button", { className: state.statusFilter === id ? "is-active" : "", "aria-pressed": String(state.statusFilter === id),
+          onClick: () => { state.statusFilter = id; render(); } }, [el("span", { text: t(key) }), el("span", { className: `mh-filter-count ${id === "attention" ? "is-warn" : ""}`, text: n })]))),
+    count > 0 && !q ? el("span", { className: "mh-toolbar-divider" }) : null,
+    count > 0 && !q ? el("button", { className: "mh-discover-pill", text: t("discoverImport", { count }), onClick: () => openUnifiedAddModal("import") }) : null,
+    el("div", { className: "mh-search-wrap" }, [icon("search", 16),
+      el("input", { className: "mh-input mh-search", type: "search", "data-keep-focus": "server-search",
+        placeholder: t("searchPlaceholder"), "aria-label": t("searchPlaceholder"), value: state.search,
+        onCompositionstart: () => { state.searchComposing = true; },
+        onCompositionend: e => { state.searchComposing = false; state.search = e.target.value; render(); },
+        onInput: e => { state.search = e.target.value; if (!state.searchComposing) render(); } })]),
+    el("select", { className: "mh-select mh-type-filter", "aria-label": t("filterType"), value: state.transportFilter,
+      onChange: e => { state.transportFilter = e.target.value; render(); } },
+      [["all", t("filterType")], ["http", "HTTP"], ["sse", "SSE"], ["stdio", "stdio"]].map(([value, text]) => el("option", { value, text }))),
+  ]);
+  const selected = all.filter(s => state.selectedServerIds.has(s.id));
+  const openBatch = mode => {
+    state.modal = { type: "batch-apply", step: 2, fromWizard: false, mode, ids: selected.map(s => s.id), targets: new Set(), skipExisting: mode === "add" };
+    render();
+  };
+  const batchBar = selected.length ? el("div", { className: "mh-batch-bar" }, [
+    el("strong", { text: t("batchSelectedLabel", { count: selected.length, names: selected.slice(0, 3).map(s => s.alias ? `${s.name} · ${s.alias}` : s.name).join("、") + (selected.length > 3 ? "…" : "") }) }),
+    el("div", { className: "mh-actions" }, [
+      el("button", { className: "mh-btn mh-btn-primary", text: t("batchAddBtn"), onClick: () => openBatch("add") }),
+      el("button", { className: "mh-btn", text: t("batchRemoveBtn"), onClick: () => openBatch("remove") }),
+      el("button", { className: "mh-btn", text: t("batchClearSelection"), onClick: () => { state.selectedServerIds.clear(); render(); } }),
+    ])]) : null;
 
-  const discoverBanner =
-    newImportableCount > 0
-      ? el("div", { className: "mh-discover-banner" }, [
-          el("span", { text: t("newDiscoverBanner", { count: newImportableCount }) }),
-          el("button", {
-            className: "mh-btn mh-btn-sm mh-btn-primary",
-            text: t("newDiscoverAction"),
-            onClick: () => openUnifiedAddModal("import"),
-          }),
-        ])
-      : null;
-
-  if (allServers.length === 0) {
-    return el("div", {}, [
-      discoverBanner,
-      el("div", { className: "mh-empty" }, [
-        el("h3", { text: t("emptyServersTitle") }),
-        el("p", { text: t("emptyServersDesc") }),
-        el("div", { className: "mh-actions", style: "justify-content:center" }, [
-          newImportableCount > 0
-            ? el("button", {
-                className: "mh-btn mh-btn-primary",
-                text: t("newDiscoverAction"),
-                onClick: () => openUnifiedAddModal("import"),
-              })
-            : null,
-          el("button", {
-            className: newImportableCount > 0 ? "mh-btn" : "mh-btn mh-btn-primary",
-            text: t("btnAddUnified"),
-            onClick: () => openUnifiedAddModal("json"),
-          }),
-        ]),
+  function moreMenu(s) {
+    const open = state.openMoreId === s.id;
+    const item = (key, glyph, action, danger = false) => el("button", { className: `mh-more-item ${danger ? "is-danger" : ""}`, role: "menuitem",
+      onClick: () => { state.openMoreId = null; action(); } }, [icon(glyph), el("span", { text: t(key) })]);
+    const isUrl = s.transport?.type !== "stdio";
+    const menu = open ? el("div", { className: "mh-more-menu", role: "menu", "aria-label": t("moreActions") }, [
+      item("testConnection", "test", () => void probeServer(s)),
+      item("btnCopyJson", "copy", () => { void copyServerJson(s); render(); }),
+      item("addVariant", "plus", () => openCloneServerModal(s)),
+      oauthEnabled && isUrl ? item("manageOAuth", "key", () => {
+        state.modal = { type: "oauth-accounts", serverId: s.id }; render();
+      }) : null,
+      computeServerCardChanges(s, managed).hasChanges ? item("btnRevert", "copy", () => void revertSingleServer(s)) : null,
+      el("div", { className: "mh-more-sep", role: "separator" }),
+      item("deleteConfig", "trash", () => { state.modal = { type: "confirm-delete", server: s }; render(); }, true),
+    ]) : null;
+    const trigger = el("button", { className: `mh-btn mh-more-trigger ${open ? "is-active" : ""}`, text: "···", "aria-label": `${t("moreActions")} · ${s.name}`,
+      "aria-expanded": String(open), "aria-haspopup": "menu", onClick: e => { e.stopPropagation(); state.openMoreId = open ? null : s.id; render(); } });
+    if (menu) window.requestAnimationFrame?.(() => {
+      if (!menu.isConnected) return;
+      const rect = trigger.getBoundingClientRect();
+      const height = menu.getBoundingClientRect().height;
+      menu.style.position = "fixed";
+      menu.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+      menu.style.top = `${rect.bottom + 6 + height > window.innerHeight ? Math.max(8, rect.top - height - 6) : rect.bottom + 6}px`;
+    });
+    return el("div", { className: "mh-more-wrap" }, [trigger, menu]);
+  }
+  function statusPill(s) {
+    const st = connectionState(s, state.probes[s.id], oauthEnabled);
+    return el("span", { className: `mh-status-pill is-${st.tone}` }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
+  }
+  function row(s, variants = null, child = false) {
+    const grouped = variants?.length > 1;
+    const changes = computeServerCardChanges(s, managed);
+    const pending = state.oauthPendingById[s.id];
+    const login = connectionState(s, state.probes[s.id], oauthEnabled).key === "statusLogin" && oauthEnabled;
+    const expanded = state.expandedGroups.has(s.name);
+    const effective = grouped ? new Set(variants.flatMap(v => managed.filter(tg => v.targetStatuses?.[tg.id] === "synced").map(tg => tg.id))).size : changes.synced.length;
+    const countText = changes.hasChanges && !grouped ? t("effectiveCount", { count: effective }) : effective ? t("syncedAiCount", { count: effective }) : "—";
+    const button = (text, onClick, cls = "", disabled = false) => el("button", { className: `mh-btn mh-btn-sm ${cls}`, text, onClick, disabled });
+    return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${grouped ? "is-group" : ""} ${state.selectedServerIds.has(s.id) ? "is-checked" : ""}`, role: "row" }, [
+      el("div", { className: "mh-cell-check", role: "cell" }, [checkbox(grouped ? variants : [s], s.alias || s.name)]),
+      el("div", { className: "mh-cell-name", role: "cell" }, [
+        !child ? el("span", { className: `mh-avatar ${s.name.toLowerCase().includes("jina") ? "is-blue" : ""}`, text: s.name.toLowerCase().includes("ssh") ? ">" : s.name.charAt(0).toUpperCase() }) : null,
+        el("div", { className: "mh-service-title" }, [el("div", { className: "mh-service-name" }, [
+          el("strong", { text: child ? s.alias || t("variantDefaultLabel") : s.name }),
+          grouped ? el("button", { className: "mh-variant-expand", "aria-expanded": String(expanded),
+            onClick: () => { expanded ? state.expandedGroups.delete(s.name) : state.expandedGroups.add(s.name); render(); } },
+            [el("span", { text: t("variantConfigCountBadge", { count: variants.length }) }), icon("chevronDown")]) : null,
+        ]), el("div", { className: "mh-service-desc", title: formatTransportPreview(s.transport), text: grouped ? t("groupDescription") : s.description || formatTransportPreview(s.transport) }),
+        s.isLoopback ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeLoopback"), title: t("loopbackTip") }) : null,
+        s.isBuiltin ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeBuiltinCard", { vendor: s.builtinVendor || "Vendor" }) }) : null,
+        s.vscodeInputVars?.length ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeVscodeVars"), title: t("vscodeVarsTip", { vars: s.vscodeInputVars.join(", ") }) }) : null,
+        ])]),
+      el("div", { className: "mh-cell-transport", role: "cell", text: s.transport?.type === "stdio" ? "stdio" : s.transport?.type?.toUpperCase() || "HTTP" }),
+      el("div", { className: "mh-cell-status", role: "cell" }, [statusPill(s)]),
+      el("div", { className: "mh-cell-sync", role: "cell" }, [el("span", { text: countText }),
+        ...(!grouped ? [["overwrites", "pendingUpdate", "warn"], ["adds", "pendingAdd", "ok"], ["removes", "pendingRemove", "danger"]].filter(([key]) => changes[key].length).map(([key, label, tone]) => el("small", { className: `mh-text-${tone}`, text: t(label, { count: changes[key].length }) })) : []),
+        child && effective ? el("small", { text: changes.synced.map(tg => tg.shortName || tg.name).join("、") }) : null,
       ]),
+      el("div", { className: "mh-cell-toggle", role: "cell" }, [!grouped ? el("button", { className: `mh-toggle-btn ${s.enabled !== false ? "is-on" : ""}`, role: "switch", "aria-label": `${t("enableServer")} · ${s.name}`, "aria-checked": String(s.enabled !== false),
+        onClick: async () => { try { state.overview = await api.backend.invoke("servers/toggle", { id: s.id, enabled: s.enabled === false }); render(); } catch (e) { showToast(String(e.message || e), true); } } }, [el("span", { className: "mh-toggle-thumb" })]) : null]),
+      el("div", { className: "mh-cell-actions", role: "cell" }, [
+        grouped ? button(t("manageConfigs"), () => { expanded ? state.expandedGroups.delete(s.name) : state.expandedGroups.add(s.name); render(); }, "mh-mobile-only") : null,
+        grouped ? button(t("addShort"), () => openCloneServerModal(s)) : button(
+          login ? t("oauthBtnLogin") : pending ? t("oauthBtnWaiting") : changes.hasChanges ? t("btnApplyNow") : state.probingIds.has(s.id) ? t("btnTesting") : t("btnTest"),
+          () => login ? openOAuthConfirmModal(s) : changes.hasChanges ? void applySingleServer(s) : void probeServer(s),
+          login ? "mh-btn-warning" : "", state.probingIds.has(s.id) || state.applyingServerIds.has(s.id) || Boolean(pending)),
+        !grouped ? button(t("btnEdit"), () => openServerEditor(s)) : null,
+        moreMenu(s),
+      ]),
+      pending ? el("div", { className: "mh-oauth-wait-bar" }, [el("span", { text: t("oauthWaitTitle", { sec: Math.max(0, Math.ceil((pending.expiresAt - Date.now()) / 1000)) }) }),
+        el("a", { className: "mh-btn mh-btn-sm", href: pending.authUrl, target: "_blank", rel: "noopener noreferrer", text: t("oauthWaitReopen") }),
+        button(t("oauthWaitCopy"), () => void copyOAuthLink(pending.authUrl)), button(t("btnCancel"), () => void cancelOAuthLogin(s))]) : null,
+      state.probes[s.id]?.error ? el("div", { className: "mh-row-error", text: state.probes[s.id].error }) : null,
     ]);
   }
-
-  const selectedInFiltered = filtered.filter((s) => state.selectedServerIds.has(s.id)).length;
-  const allFilteredSelected = filtered.length > 0 && selectedInFiltered === filtered.length;
-
-  const toolbar = el("div", { className: "mh-toolbar" }, [
-    el("div", { className: "mh-toolbar-left" }, [
-      el("label", { className: "mh-switch" }, [
-        el("input", {
-          type: "checkbox",
-          checked: allFilteredSelected,
-          onChange: (e) => {
-            if (e.target.checked) {
-              for (const s of filtered) state.selectedServerIds.add(s.id);
-            } else {
-              for (const s of filtered) state.selectedServerIds.delete(s.id);
-            }
-            render();
-          },
-        }),
-        t("batchSelectAll", { selected: selectedInFiltered, total: filtered.length }),
-      ]),
-      el("div", { className: "mh-search-wrap" }, [
-        el("span", { className: "mh-search-icon" }, [makeSearchIcon()]),
-        el("input", {
-          className: "mh-input mh-search",
-          type: "search",
-          "data-keep-focus": "server-search",
-          placeholder: t("searchPlaceholder"),
-          value: state.search,
-          onCompositionstart: () => {
-            state.searchComposing = true;
-          },
-          onCompositionend: (e) => {
-            state.searchComposing = false;
-            state.search = e.target.value;
-            render();
-          },
-          onInput: (e) => {
-            state.search = e.target.value;
-            if (!state.searchComposing) render();
-          },
-        }),
-      ]),
-    ]),
-    el("div", { className: "mh-legend" }, [
-      el("span", { className: "mh-legend-item" }, [
-        el("span", { className: "mh-legend-swatch is-synced" }),
-        t("legendSynced"),
-      ]),
-      el("span", { className: "mh-legend-item" }, [
-        el("span", { className: "mh-legend-swatch is-pending-write" }),
-        t("legendPendingWrite"),
-      ]),
-      el("span", { className: "mh-legend-item" }, [
-        el("span", { className: "mh-legend-swatch is-overwrite" }),
-        t("legendOverwrite"),
-      ]),
-      el("span", { className: "mh-legend-item" }, [
-        el("span", { className: "mh-legend-swatch is-pending-remove" }),
-        t("legendPendingRemove"),
-      ]),
-      el("span", { className: "mh-legend-item" }, [
-        el("span", { className: "mh-legend-swatch is-off" }),
-        t("legendOff"),
-      ]),
-    ]),
-  ]);
-
-  const selectedServers = allServers.filter((s) => state.selectedServerIds.has(s.id));
-  const batchBar =
-    selectedServers.length > 0
-      ? el("div", { className: "mh-batch-bar" }, [
-          el("span", {
-            className: "mh-batch-bar-label",
-            text: t("batchSelectedLabel", {
-              count: selectedServers.length,
-              names:
-                selectedServers
-                  .slice(0, 3)
-                  .map((s) => (s.alias ? `${s.name}(${s.alias})` : s.name))
-                  .join(", ") + (selectedServers.length > 3 ? "…" : ""),
-            }),
-          }),
-          el("div", { className: "mh-actions" }, [
-            el("button", {
-              className: "mh-btn mh-btn-sm mh-btn-primary",
-              text: t("batchAddBtn"),
-              onClick: () => {
-                state.modal = {
-                  type: "batch-apply",
-                  step: 2,
-                  fromWizard: false,
-                  mode: "add",
-                  ids: selectedServers.map((s) => s.id),
-                  targets: new Set(),
-                  skipExisting: true,
-                };
-                render();
-              },
-            }),
-            el("button", {
-              className: "mh-btn mh-btn-sm mh-btn-danger",
-              text: t("batchRemoveBtn"),
-              onClick: () => {
-                state.modal = {
-                  type: "batch-apply",
-                  step: 2,
-                  fromWizard: false,
-                  mode: "remove",
-                  ids: selectedServers.map((s) => s.id),
-                  targets: new Set(),
-                  skipExisting: false,
-                };
-                render();
-              },
-            }),
-            el("button", {
-              className: "mh-btn mh-btn-sm",
-              text: t("batchClearSelection"),
-              onClick: () => {
-                state.selectedServerIds.clear();
-                render();
-              },
-            }),
-          ]),
-        ])
-      : null;
-
-  const managed = managedTargets();
-  const groupedEntries = [];
-  const groupIndexByName = new Map();
-  for (const s of filtered) {
-    const existingIdx = groupIndexByName.get(s.name);
-    if (existingIdx !== undefined) {
-      groupedEntries[existingIdx].variants.push(s);
-    } else {
-      groupIndexByName.set(s.name, groupedEntries.length);
-      groupedEntries.push({ name: s.name, variants: [s] });
-    }
-  }
-
-  const cards = groupedEntries.map(({ name: groupName, variants }) => {
-    const isGrouped = variants.length > 1;
-    const savedActiveId = state.activeVariantByName?.[groupName];
-    const server = (savedActiveId && variants.find((v) => v.id === savedActiveId)) || variants[0];
-    const probe = state.probes[server.id];
-    const isProbing = state.probingIds.has(server.id);
-    const isApplying = state.applyingServerIds.has(server.id);
-    const isChecked = state.selectedServerIds.has(server.id);
-    const moreOpen = state.openMoreId === server.id;
-    const changes = computeServerCardChanges(server, managed);
-    const isUrlTransport = server.transport?.type === "http" || server.transport?.type === "sse";
-    const groupHasAccountMode = Boolean(
-      oauthFeatureOn && variants.some((v) => v.transport?.type === "http" || v.transport?.type === "sse"),
-    );
-    const isAccountMode = Boolean(oauthFeatureOn && isUrlTransport);
-    const oauthState = oauthFeatureOn && isUrlTransport ? server.oauth : null;
-    const oauthPending = oauthFeatureOn && isUrlTransport ? state.oauthPendingById[server.id] : null;
-    const isOAuthStarting = oauthFeatureOn && state.oauthStartingIds.has(server.id);
-    const isOAuthBusy = oauthFeatureOn && state.oauthBusyIds.has(server.id);
-    const hintNeedsAuth = Boolean(
-      oauthFeatureOn && isUrlTransport && !oauthState?.authenticated && server.oauthAuthHint?.needsAuth,
-    );
-    const oauthNeedsLogin = Boolean(
-      oauthFeatureOn && isUrlTransport && (probe?.needsAuth || oauthState?.expired || hintNeedsAuth),
-    );
-    const transportBadge =
-      server.transport?.type === "stdio"
-        ? t("badgeStdio")
-        : server.transport?.type === "sse"
-          ? t("badgeSse")
-          : t("badgeHttp");
-
-    // Map each AI target owned by a sibling variant so tiles can show subtle visual distinction
-    const siblingOwnerByTarget = new Map();
-    if (isGrouped) {
-      for (const other of variants) {
-        if (other.id === server.id) continue;
-        const otherLabel = other.alias || t("variantDefaultLabel");
-        for (const tg of managed) {
-          if (other.targetStatuses?.[tg.id] === "synced" && !siblingOwnerByTarget.has(tg.id)) {
-            siblingOwnerByTarget.set(tg.id, otherLabel);
-          }
-        }
-      }
-    }
-
-    let oauthInlineEl = null;
-    if (oauthState?.authenticated && !oauthState.expired) {
-      const tip = oauthState.expiresAt
-        ? server.oauthHeaderManaged && oauthState.hasRefreshToken
-          ? t("oauthBadgeTipAutoSync", { time: formatExpiryTime(oauthState.expiresAt) })
-          : oauthState.hasRefreshToken
-            ? t("oauthBadgeTipAutoRefresh", { time: formatExpiryTime(oauthState.expiresAt) })
-            : t("oauthBadgeTipExpires", { time: formatExpiryTime(oauthState.expiresAt) })
-        : t("oauthBadgeTipValid");
-      oauthInlineEl = el("span", { className: "mh-oauth-inline is-ok", title: tip }, [
-        el("span", { className: "mh-dot is-ok" }),
-        el("span", { text: t("oauthInlineAuthed") }),
-      ]);
-    } else if (oauthFeatureOn && isUrlTransport && (isOAuthStarting || oauthPending || oauthNeedsLogin)) {
-      oauthInlineEl = el("button", {
-        className: "mh-btn mh-btn-sm mh-btn-soft",
-        disabled: isOAuthStarting || Boolean(oauthPending),
-        text: isOAuthStarting
-          ? t("oauthBtnStarting")
-          : oauthPending
-            ? t("oauthBtnWaiting")
-            : t("oauthBtnLogin"),
-        onClick: () => openOAuthConfirmModal(server),
-      });
-    }
-
-    let variantStripEl = null;
-    if (isGrouped) {
-      const activeLabel = server.alias || t("variantDefaultLabel");
-      const activeSyncedNames = changes.synced.map((x) => x.shortName || x.name);
-      const summaryText =
-        activeSyncedNames.length > 0
-          ? t("variantViewingSummary", {
-              alias: activeLabel,
-              ais:
-                activeSyncedNames.slice(0, 3).join("、") +
-                (activeSyncedNames.length > 3 ? ` +${activeSyncedNames.length - 3}` : ""),
-            })
-          : t("variantViewingNone", { alias: activeLabel });
-
-      variantStripEl = el("div", { className: "mh-variant-strip" }, [
-        el("div", { className: "mh-variant-tabs", role: "tablist" }, [
-          ...variants.map((v) => {
-            const vActive = v.id === server.id;
-            const vLabel = v.alias || t("variantDefaultLabel");
-            const vChanges = computeServerCardChanges(v, managed);
-            const vIsUrl = v.transport?.type === "http" || v.transport?.type === "sse";
-            const vOAuth = oauthFeatureOn && vIsUrl ? v.oauth : null;
-            const vProbe = state.probes[v.id];
-            let dotCls = null;
-            if (oauthFeatureOn && vIsUrl) {
-              if (vOAuth?.authenticated && !vOAuth.expired) dotCls = "is-ok";
-              else if (vOAuth?.expired || vProbe?.needsAuth || v.oauthAuthHint?.needsAuth) dotCls = "is-warn";
-              else dotCls = "is-off";
-            }
-            return el(
-              "button",
-              {
-                className: `mh-variant-tab ${vActive ? "is-active" : ""}`,
-                role: "tab",
-                "aria-selected": String(vActive),
-                onClick: () => {
-                  state.activeVariantByName[groupName] = v.id;
-                  state.openMoreId = null;
-                  render();
-                },
-              },
-              [
-                dotCls ? el("span", { className: `mh-dot ${dotCls}` }) : null,
-                el("span", { text: vLabel }),
-                vChanges.hasChanges ? el("span", { className: "mh-variant-pending-dot" }) : null,
-              ],
-            );
-          }),
-          el("button", {
-            className: "mh-variant-tab is-add",
-            text: groupHasAccountMode ? t("variantAddAccountBtn") : t("variantAddConfigBtn"),
-            onClick: () => openCloneServerModal(server),
-          }),
-        ]),
-        el("span", { className: "mh-variant-meta", title: summaryText, text: summaryText }),
-      ]);
-    }
-
-    let oauthWaitEl = null;
-    if (oauthPending && oauthPending.status === "pending") {
-      const remainingSec = Math.max(0, Math.ceil((oauthPending.expiresAt - Date.now()) / 1000));
-      oauthWaitEl = el("div", { className: "mh-oauth-wait-bar" }, [
-        el("span", {
-          className: "mh-oauth-wait-text",
-          text: t("oauthWaitTitle", { sec: remainingSec }),
-        }),
-        el("div", { className: "mh-actions" }, [
-          el("a", {
-            className: "mh-btn mh-btn-sm mh-btn-soft",
-            href: oauthPending.authUrl,
-            target: "_blank",
-            rel: "noopener noreferrer",
-            text: t("oauthWaitReopen"),
-          }),
-          el("button", {
-            className: "mh-btn mh-btn-sm",
-            text: t("oauthWaitCopy"),
-            onClick: () => copyOAuthLink(oauthPending.authUrl),
-          }),
-          el("button", {
-            className: "mh-btn mh-btn-sm",
-            text: t("btnCancel"),
-            onClick: () => cancelOAuthLogin(server),
-          }),
-        ]),
-      ]);
-    }
-
-    let probeEl = null;
-    if (probe) {
-      const hasTools = typeof probe.toolCount === "number";
-      const isAuthWarn = Boolean(probe.ok && probe.needsAuth);
-      let text;
-      if (probe.kind === "stdio") {
-        text = probe.ok
-          ? hasTools
-            ? t("probeStdioOkTools", { count: probe.toolCount })
-            : probe.warn
-              ? t("probeStdioWarn", { detail: probe.detail })
-              : t("probeStdioOk", { detail: probe.detail })
-          : t("probeFail", { error: probe.error });
-      } else if (isAuthWarn) {
-        text = t("probeAuth", { status: probe.status });
-      } else if (probe.ok) {
-        text = hasTools
-          ? t("probeOkTools", { status: probe.status, count: probe.toolCount })
-          : t("probeOk", { status: probe.status });
-        if (probe.usedOAuth) {
-          text += t("probeUsedOAuthSuffix");
-        }
-      } else {
-        text = t("probeFail", { error: probe.error });
-      }
-      const toolsList = Array.isArray(probe.tools) ? probe.tools : [];
-      const toolsExpanded = state.expandedToolIds.has(server.id);
-      const toolPreview =
-        !toolsExpanded && hasTools && Array.isArray(probe.toolNames) && probe.toolNames.length > 0
-          ? `${probe.toolNames.join(", ")}${probe.toolCount > probe.toolNames.length ? " …" : ""}`
-          : "";
-      const barTone = isAuthWarn ? "is-auth" : probe.ok ? "is-ok" : "is-err";
-      probeEl = el("div", { className: `mh-probe-bar ${barTone}` }, [
-        el("div", { className: "mh-probe-head" }, [
-          el("span", { text }),
-          isAuthWarn && isUrlTransport && !oauthFeatureOn
-            ? el("span", { className: "mh-probe-hint", text: t("probeAuthEnableHint") })
-            : null,
-          toolsList.length > 0
-            ? el("button", {
-                className: "mh-btn-link",
-                text: toolsExpanded
-                  ? t("probeToolsHide")
-                  : t("probeToolsShow", { count: probe.toolCount ?? toolsList.length }),
-                onClick: () => {
-                  if (toolsExpanded) state.expandedToolIds.delete(server.id);
-                  else state.expandedToolIds.add(server.id);
-                  render();
-                },
-              })
-            : null,
-        ]),
-        toolPreview ? el("div", { className: "mh-probe-tools", text: toolPreview }) : null,
-        toolsExpanded && toolsList.length > 0
-          ? el(
-              "div",
-              { className: "mh-tools-list" },
-              toolsList.map((tool) =>
-                el("div", { className: "mh-tool-row" }, [
-                  el("span", { className: "mh-tool-name", title: tool.name, text: tool.name }),
-                  el("span", {
-                    className: "mh-tool-desc",
-                    title: tool.description || t("probeToolNoDesc"),
-                    text: tool.description || t("probeToolNoDesc"),
-                  }),
-                ]),
-              ),
-            )
-          : null,
-      ]);
-    }
-
-    const statParts = [t("cardStatSynced", { count: changes.synced.length })];
-    if (isGrouped && siblingOwnerByTarget.size > 0) {
-      statParts.push(t("cardStatSiblingUsed", { count: siblingOwnerByTarget.size }));
-    }
-    if (changes.adds.length) statParts.push(t("cardStatAdd", { count: changes.adds.length }));
-    if (changes.overwrites.length) statParts.push(t("cardStatOverwrite", { count: changes.overwrites.length }));
-    if (changes.removes.length) statParts.push(t("cardStatRemove", { count: changes.removes.length }));
-
-    const applySummaryNodes = [];
-    if (changes.adds.length) {
-      applySummaryNodes.push(
-        el("span", {
-          text: t("cardApplyAdd", {
-            names: changes.adds.map((x) => `+ ${x.shortName || x.name}`).join("、"),
-          }),
-        }),
-      );
-    }
-    if (changes.overwrites.length) {
-      applySummaryNodes.push(
-        el("span", {
-          className: "mh-warn-text",
-          text: t("cardApplyOverwrite", {
-            names: changes.overwrites.map((x) => `~ ${x.shortName || x.name}`).join("、"),
-          }),
-        }),
-      );
-    }
-    if (changes.removes.length) {
-      applySummaryNodes.push(
-        el("span", {
-          className: "mh-danger-text",
-          text: t("cardApplyRemove", {
-            names: changes.removes.map((x) => `- ${x.shortName || x.name}`).join("、"),
-          }),
-        }),
-      );
-    }
-    applySummaryNodes.push(el("span", { style: "opacity:0.75", text: t("cardApplyAutoBackup") }));
-
-    const applyBar = changes.hasChanges
-      ? el("div", { className: "mh-card-apply-bar" }, [
-          el("div", { className: "mh-apply-summary" }, applySummaryNodes),
-          el("div", { className: "mh-actions" }, [
-            el("button", {
-              className: "mh-btn mh-btn-sm",
-              disabled: isApplying,
-              text: t("btnRevert"),
-              onClick: () => revertSingleServer(server),
-            }),
-            el("button", {
-              className: "mh-btn mh-btn-sm mh-btn-apply",
-              disabled: isApplying,
-              text: isApplying ? t("btnSyncing") : t("btnApplyNow"),
-              onClick: () => applySingleServer(server),
-            }),
-          ]),
-        ])
-      : null;
-
-    const preview = formatTransportPreview(server.transport);
-
-    return el(
-      "div",
-      {
-        className: `mh-card ${server.enabled ? "" : "is-disabled"} ${isChecked ? "is-checked" : ""} ${changes.hasChanges ? "has-apply-bar" : ""} ${isGrouped ? "has-variant-strip" : ""}`,
-      },
-      [
-        el("div", { className: "mh-card-top" }, [
-          el("div", { className: "mh-card-info" }, [
-            el("label", { className: "mh-switch" }, [
-              el("input", {
-                type: "checkbox",
-                checked: isChecked,
-                onChange: (e) => {
-                  if (e.target.checked) state.selectedServerIds.add(server.id);
-                  else state.selectedServerIds.delete(server.id);
-                  render();
-                },
-              }),
-            ]),
-            el("div", { className: "mh-card-title-col" }, [
-              el("div", { className: "mh-card-name-row" }, [
-                el("span", { className: "mh-card-name", text: server.name }),
-                !isGrouped && server.alias
-                  ? el("span", { className: "mh-tag mh-tag-alias", text: server.alias })
-                  : null,
-                el("span", {
-                  className: "mh-tag mh-tag-mono",
-                  text: transportBadge,
-                }),
-                isGrouped
-                  ? el("span", {
-                      className: "mh-tag-count-pill",
-                      text: groupHasAccountMode
-                        ? t("variantAccountCountBadge", { count: variants.length })
-                        : t("variantConfigCountBadge", { count: variants.length }),
-                    })
-                  : null,
-                !server.enabled ? el("span", { className: "mh-tag", text: t("badgeDisabled") }) : null,
-                Array.isArray(server.vscodeInputVars) && server.vscodeInputVars.length > 0
-                  ? el("span", {
-                      className: "mh-tag mh-tag-warn",
-                      title: t("vscodeVarsTip", { vars: server.vscodeInputVars.join(", ") }),
-                      text: t("badgeVscodeVars"),
-                    })
-                  : null,
-                server.isLoopback
-                  ? el("span", {
-                      className: "mh-tag mh-tag-danger",
-                      title: t("loopbackTip"),
-                      text: t("badgeLoopback"),
-                    })
-                  : null,
-                server.isBuiltin
-                  ? el("span", {
-                      className: "mh-tag mh-tag-danger",
-                      text: t("badgeBuiltinCard", { vendor: server.builtinVendor || "Vendor" }),
-                    })
-                  : null,
-              ]),
-              el("div", { className: "mh-cmd-inline mh-cmd-truncate", title: preview, text: preview }),
-            ]),
-          ]),
-          el("div", { className: "mh-card-actions" }, [
-            oauthInlineEl,
-            el("button", {
-              className: "mh-btn mh-btn-sm",
-              disabled: isProbing || Boolean(oauthPending),
-              text: isProbing ? t("btnTesting") : t("btnTest"),
-              onClick: () => probeServer(server),
-            }),
-            el("button", {
-              className: "mh-btn mh-btn-sm",
-              text: t("btnEdit"),
-              onClick: () => openServerEditor(server),
-            }),
-            el("div", { className: "mh-more-wrap" }, [
-              el("button", {
-                className: "mh-btn mh-btn-sm",
-                text: "⋯",
-                onClick: (e) => {
-                  e.stopPropagation();
-                  state.openMoreId = moreOpen ? null : server.id;
-                  render();
-                },
-              }),
-              moreOpen
-                ? el("div", { className: "mh-more-menu" }, [
-                    ...(oauthFeatureOn && isUrlTransport
-                      ? [
-                          ...(oauthState?.authenticated
-                            ? [
-                                oauthState.hasRefreshToken
-                                  ? el("button", {
-                                      className: "mh-more-item",
-                                      disabled: isOAuthBusy,
-                                      text: t("oauthMenuRefresh"),
-                                      onClick: () => {
-                                        state.openMoreId = null;
-                                        void refreshOAuthToken(server);
-                                        render();
-                                      },
-                                    })
-                                  : null,
-                                oauthState.expired
-                                  ? el("button", {
-                                      className: "mh-more-item",
-                                      disabled: isOAuthStarting || Boolean(oauthPending),
-                                      text: t("oauthMenuRelogin"),
-                                      onClick: () => {
-                                        state.openMoreId = null;
-                                        openOAuthConfirmModal(server);
-                                      },
-                                    })
-                                  : null,
-                                el("button", {
-                                  className: "mh-more-item",
-                                  disabled: isOAuthBusy,
-                                  text: t("oauthMenuLogout"),
-                                  onClick: () => {
-                                    state.openMoreId = null;
-                                    void logoutOAuth(server);
-                                    render();
-                                  },
-                                }),
-                                el("div", { className: "mh-more-sep" }),
-                              ]
-                            : !oauthNeedsLogin && !oauthPending && !isOAuthStarting
-                              ? [
-                                  el("button", {
-                                    className: "mh-more-item is-accent",
-                                    disabled: isOAuthStarting || Boolean(oauthPending),
-                                    text: t("oauthMenuLogin"),
-                                    onClick: () => {
-                                      state.openMoreId = null;
-                                      openOAuthConfirmModal(server);
-                                    },
-                                  }),
-                                  el("div", { className: "mh-more-sep" }),
-                                ]
-                              : []),
-                        ]
-                      : []),
-                    el("button", {
-                      className: "mh-more-item",
-                      text: isAccountMode ? t("btnCloneAccount") : t("btnCloneConfig"),
-                      onClick: () => {
-                        state.openMoreId = null;
-                        openCloneServerModal(server);
-                      },
-                    }),
-                    el("button", {
-                      className: "mh-more-item",
-                      text: t("btnCopyJson"),
-                      onClick: () => {
-                        state.openMoreId = null;
-                        void copyServerJson(server);
-                        render();
-                      },
-                    }),
-                    el("button", {
-                      className: "mh-more-item",
-                      text: server.enabled ? t("btnToggleDisable") : t("btnToggleEnable"),
-                      onClick: async () => {
-                        state.openMoreId = null;
-                        try {
-                          state.overview = await api.backend.invoke("servers/toggle", {
-                            id: server.id,
-                            enabled: !server.enabled,
-                          });
-                          render();
-                        } catch (err) {
-                          showToast(err instanceof Error ? err.message : String(err), true);
-                        }
-                      },
-                    }),
-                    el("button", {
-                      className: "mh-more-item is-danger",
-                      text: t("btnDelete"),
-                      onClick: () => {
-                        state.openMoreId = null;
-                        state.modal = { type: "confirm-delete", server };
-                        render();
-                      },
-                    }),
-                  ])
-                : null,
-            ]),
-          ]),
-        ]),
-        variantStripEl,
-        oauthWaitEl,
-        probeEl,
-        el("div", { className: "mh-card-ai-panel" }, [
-          el("div", { className: "mh-ai-panel-head" }, [
-            el("span", { text: `${t("cardDistHeader")}（${statParts.join(" · ")}）` }),
-            el("div", { className: "mh-actions" }, [
-              el("button", {
-                className: "mh-btn-link",
-                text: t("btnEnableAllAis"),
-                onClick: async () => {
-                  try {
-                    state.overview = await api.backend.invoke("servers/set-targets", {
-                      id: server.id,
-                      targets: managed.map((tg) => tg.id),
-                      autoEnable: true,
-                    });
-                    render();
-                  } catch (err) {
-                    showToast(err instanceof Error ? err.message : String(err), true);
-                  }
-                },
-              }),
-              el("button", {
-                className: "mh-btn-link",
-                text: t("btnDisableAllAis"),
-                onClick: async () => {
-                  try {
-                    state.overview = await api.backend.invoke("servers/set-targets", {
-                      id: server.id,
-                      targets: [],
-                      autoEnable: false,
-                    });
-                    render();
-                  } catch (err) {
-                    showToast(err instanceof Error ? err.message : String(err), true);
-                  }
-                },
-              }),
-            ]),
-          ]),
-          el(
-            "div",
-            { className: "mh-ai-grid" },
-            managed.map((tg) => {
-              const selected = server.enabled && (server.targets ?? []).includes(tg.id);
-              const status = server.targetStatuses?.[tg.id] || (selected ? "pending-add" : "off");
-              const siblingOwner = status === "off" ? siblingOwnerByTarget.get(tg.id) : null;
-              const cls =
-                status === "synced"
-                  ? "is-synced"
-                  : status === "pending-add"
-                    ? "is-pending-add"
-                    : status === "pending-update"
-                      ? "is-pending-update"
-                      : status === "pending-remove"
-                        ? "is-pending-remove"
-                        : siblingOwner
-                          ? "is-sibling-owned"
-                          : "";
-              const mark =
-                status === "synced"
-                  ? "✓"
-                  : status === "pending-add"
-                    ? "+"
-                    : status === "pending-update"
-                      ? t("tileOverwriteTag")
-                      : status === "pending-remove"
-                        ? "-"
-                        : "";
-              const mappedName = server.targetNativeNames?.[tg.id];
-              const tipParts = [];
-              if (siblingOwner) tipParts.push(t("variantSiblingTileTip", { owner: siblingOwner }));
-              if (mappedName) tipParts.push(t("tileMappedNameTip", { mapped: mappedName }));
-              return el(
-                "button",
-                {
-                  className: `mh-ai-tile ${cls}`,
-                  title: tipParts.length > 0 ? tipParts.join(" · ") : undefined,
-                  onClick: async () => {
-                    let next;
-                    if (!server.enabled) {
-                      const ownTargets = Array.isArray(server.targets) ? server.targets : [];
-                      next = [...new Set([...ownTargets, tg.id])];
-                    } else {
-                      next = selected
-                        ? (server.targets ?? []).filter((id) => id !== tg.id)
-                        : [...(server.targets ?? []), tg.id];
-                    }
-                    try {
-                      state.overview = await api.backend.invoke("servers/set-targets", {
-                        id: server.id,
-                        targets: next,
-                        autoEnable: true,
-                      });
-                      render();
-                    } catch (err) {
-                      showToast(err instanceof Error ? err.message : String(err), true);
-                    }
-                  },
-                },
-                [
-                  el("span", { text: tg.shortName || tg.name }),
-                  el("span", { className: "mh-tile-mark", text: mark }),
-                ],
-              );
-            }),
-          ),
-        ]),
-        applyBar,
-      ],
-    );
-  });
-
-  return el("div", {}, [discoverBanner, toolbar, batchBar, el("div", { className: "mh-list" }, cards)]);
+  const safety = el("div", { className: "mh-safety-note" }, [icon("shield"), el("span", { text: t("backupSafety") })]);
+  const empty = el("div", { className: "mh-empty" }, [icon("search", 26),
+    el("h3", { text: all.length ? t("noResultsTitle") : t("emptyServersTitle") }),
+    el("p", { text: all.length ? t("noResultsDesc") : t("emptyServersDesc") }),
+    el("div", { className: "mh-actions" }, [el("button", { className: `mh-btn ${all.length ? "" : "mh-btn-primary"}`, text: all.length ? t("clearSearch") : t("btnAddUnified"),
+      onClick: () => { if (all.length) { state.search = ""; state.statusFilter = "all"; state.transportFilter = "all"; render(); } else openUnifiedAddModal("json"); } }),
+      !all.length ? el("button", { className: "mh-btn", text: t("scanImport"), onClick: () => openUnifiedAddModal("import") }) : null])]);
+  return el("div", { className: "mh-servers" }, [toolbar, batchBar, visible.length ? el("div", { className: "mh-server-table", role: "table", "aria-label": t("tabServers") }, [
+    el("div", { className: "mh-table-head", role: "row" }, [el("div", { role: "columnheader" }, [checkbox(filtered, t("btnSelectAll"))]),
+      ...["columnService", "columnTransport", "columnStatus", "columnSynced", "columnEnabled", "columnActions"].map(key => el("div", { role: "columnheader", text: t(key) }))]),
+    ...visible.flatMap(v => [row(v[0], v), ...(v.length > 1 && state.expandedGroups.has(v[0].name) ? v.map(s => row(s, null, true)) : [])]),
+    el("div", { className: "mh-table-foot", text: t("totalMcps", { count: visible.length }) }),
+  ]) : state.loading ? el("div", { className: "mh-empty", role: "status", text: t("loading") }) : empty, safety]);
 }

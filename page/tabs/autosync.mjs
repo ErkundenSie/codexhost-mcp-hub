@@ -3,51 +3,7 @@
  * fluid AI pill chips + MCP filter scope card, and live activity logs.
  */
 
-import { el, svgEl } from "../dom.mjs";
-
-function makeSyncIcon() {
-  return svgEl(
-    "svg",
-    {
-      width: 19,
-      height: 19,
-      viewBox: "0 0 24 24",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 2,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    },
-    [
-      svgEl("path", { d: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" }),
-      svgEl("path", { d: "M3 3v5h5" }),
-      svgEl("path", { d: "M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" }),
-      svgEl("path", { d: "M16 16h5v5" }),
-    ],
-  );
-}
-
-function makeShieldIcon() {
-  return svgEl(
-    "svg",
-    {
-      width: 13,
-      height: 13,
-      viewBox: "0 0 24 24",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 2.2,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    },
-    [
-      svgEl("path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }),
-      svgEl("path", { d: "m9 12 2 2 4-4" }),
-    ],
-  );
-}
+import { el } from "../dom.mjs";
 
 function formatShortTime(iso) {
   if (!iso) return "";
@@ -83,6 +39,7 @@ export function renderAutoSyncTab(ctx) {
   const primaryTarget = managed.find((x) => x.id === cfg.primaryTargetId) || managed[0];
 
   async function patchConfig(patch) {
+    if (state.overview?.features?.autoSyncEnabled === false) return;
     try {
       state.overview = await api.backend.invoke("autosync/set-config", patch);
       render();
@@ -100,63 +57,16 @@ export function renderAutoSyncTab(ctx) {
         ? t("autoSyncStatusOnScoped", { mcps: selectedMcpSet.size, count: selectedTargetSet.size })
         : t("autoSyncStatusOn", { count: selectedTargetSet.size });
 
-  const modeSummary =
-    cfg.mode === "primary"
-      ? t("autoSyncSummaryPrimary", { name: primaryTarget?.shortName || primaryTarget?.name || "-" })
-      : t("autoSyncSummaryBi");
-  const scopeSummary =
-    cfg.updateScope === "all-selected" ? t("autoSyncSummaryAll") : t("autoSyncSummaryExisting");
-  const mcpSummary =
-    cfg.mcpScope === "selected"
-      ? t("autoSyncSummaryMcpScoped", { count: selectedMcpSet.size })
-      : t("autoSyncSummaryMcpAll", { count: uniqueMcpNames.length });
-
   // 1. Hero Status Card
   const heroCard = el("div", { className: "mh-as-card mh-as-hero" }, [
-    el("div", { className: "mh-as-hero-top" }, [
-      el("div", { className: "mh-as-hero-left" }, [
-        el("div", { className: `mh-as-hero-icon ${cfg.enabled ? "is-on" : ""}` }, [makeSyncIcon()]),
-        el("div", { className: "mh-as-hero-copy" }, [
-          el("div", { className: "mh-as-hero-title-row" }, [
-            el("h3", { text: t("autoSyncPanelTitle") }),
-            el("span", { className: `mh-status-pill ${cfg.enabled ? "is-on" : ""}` }, [
-              cfg.enabled ? el("span", { className: "mh-live-dot" }) : null,
-              el("span", { text: statusText }),
-            ]),
-          ]),
-          el("p", {
-            className: "mh-as-hero-desc",
-            text: featureDisabledBySetting ? t("autoSyncDisabledBySettingDesc") : t("autoSyncPanelDesc"),
-          }),
-        ]),
-      ]),
-      el(
-        "button",
-        {
-          className: `mh-toggle-btn mh-toggle-lg ${cfg.enabled && !featureDisabledBySetting ? "is-on" : ""}`,
-          role: "switch",
-          disabled: featureDisabledBySetting,
-          "aria-checked": String(Boolean(cfg.enabled && !featureDisabledBySetting)),
-          "aria-label": t("autoSyncPanelTitle"),
-          onClick: () => {
-            if (!featureDisabledBySetting) void patchConfig({ enabled: !cfg.enabled });
-          },
-        },
-        [el("span", { className: "mh-toggle-thumb" })],
-      ),
+    el("div", { className: "mh-as-hero-copy" }, [
+      el("h3", {}, [el("span", { className: `mh-live-dot ${cfg.enabled && !featureDisabledBySetting ? "" : "is-off"}` }), el("span", { text: statusText })]),
+      el("p", { text: featureDisabledBySetting ? t("autoSyncDisabledBySettingDesc") : t("autoSyncSafetyDescription") }),
     ]),
-    el("div", { className: "mh-as-hero-summary" }, [
-      el("div", { className: "mh-as-summary-pills" }, [
-        el("span", { className: "mh-as-meta-chip", text: modeSummary }),
-        el("span", { className: "mh-as-meta-sep", text: "·" }),
-        el("span", { className: "mh-as-meta-chip", text: scopeSummary }),
-        el("span", { className: "mh-as-meta-sep", text: "·" }),
-        el("span", { className: "mh-as-meta-chip", text: mcpSummary }),
-      ]),
-      el("div", { className: "mh-as-guard-inline" }, [
-        el("span", { className: "mh-as-guard-icon" }, [makeShieldIcon()]),
-        el("span", { text: t("autoSyncGuardStrip") }),
-      ]),
+    el("div", { className: "mh-as-enable" }, [el("span", { text: t("autoSyncEnable") }),
+      el("button", { className: `mh-toggle-btn ${cfg.enabled && !featureDisabledBySetting ? "is-on" : ""}`, role: "switch", disabled: featureDisabledBySetting,
+        "aria-checked": String(Boolean(cfg.enabled && !featureDisabledBySetting)), "aria-label": t("autoSyncEnable"),
+        onClick: () => void patchConfig({ enabled: !cfg.enabled }) }, [el("span", { className: "mh-toggle-thumb" })]),
     ]),
   ]);
 
@@ -258,7 +168,7 @@ export function renderAutoSyncTab(ctx) {
   ]);
 
   // 2B. Trigger Actions Card (Right of Bento)
-  function renderActionRow({ title, desc, warnBadge, checked, onToggle }) {
+  function renderActionRow({ title, desc, warnDescription = false, checked, onToggle }) {
     return el(
       "div",
       {
@@ -269,9 +179,8 @@ export function renderAutoSyncTab(ctx) {
         el("div", { className: "mh-as-action-info" }, [
           el("div", { className: "mh-as-action-title" }, [
             el("span", { text: title }),
-            warnBadge ? el("span", { className: "mh-as-badge-warn", text: warnBadge }) : null,
           ]),
-          el("div", { className: "mh-as-action-desc", text: desc }),
+          el("div", { className: `mh-as-action-desc ${warnDescription ? "is-warning" : ""}`, text: desc }),
         ]),
         el(
           "button",
@@ -312,20 +221,15 @@ export function renderAutoSyncTab(ctx) {
       renderActionRow({
         title: t("autoSyncRuleRemoveTitle"),
         desc: t("autoSyncRuleRemoveDesc"),
-        warnBadge: t("autoSyncRuleRemoveWarn"),
+        warnDescription: true,
         checked: cfg.syncRemovals,
         onToggle: () => patchConfig({ syncRemovals: !cfg.syncRemovals }),
       }),
     ]),
   ]);
 
-  const bentoGrid = el("div", { className: `mh-as-bento ${cfg.enabled ? "" : "is-paused"}` }, [
-    strategyCard,
-    actionsCard,
-  ]);
-
   // 3. Scope Card (AI Pill Chips + MCP Scope Filter)
-  const scopeCard = el("div", { className: `mh-as-card ${cfg.enabled ? "" : "is-paused"}` }, [
+  const scopeCard = el("div", { className: `mh-as-card ${cfg.enabled ? "" : "is-paused"}`, "aria-label": t("autoSyncScopeTitle") }, [
     el("div", { className: "mh-as-scope-section" }, [
       el("div", { className: "mh-as-scope-head" }, [
         el("div", { className: "mh-as-card-title" }, [
@@ -419,6 +323,10 @@ export function renderAutoSyncTab(ctx) {
     ]),
   ]);
 
+  const bentoGrid = el("fieldset", { className: "mh-as-bento", disabled: featureDisabledBySetting }, [
+    el("div", { className: "mh-as-strategy" }, [strategyCard, actionsCard]), scopeCard,
+  ]);
+
   // 4. Recent Activity Logs Card
   const logsCard = el("div", { className: "mh-as-card" }, [
     el("div", { className: "mh-as-card-head" }, [
@@ -428,10 +336,10 @@ export function renderAutoSyncTab(ctx) {
       ]),
       el("div", { className: "mh-actions" }, [
         el("span", { className: "mh-as-card-sub", text: t("autoSyncLogsDesc") }),
-        logs.length > 0
-          ? el("button", {
+        el("button", {
               className: "mh-btn-link",
-              text: t("btnSelectNone"),
+              text: t("clearLogs"),
+              disabled: logs.length === 0,
               onClick: async () => {
                 try {
                   await api.backend.invoke("autosync/clear-logs");
@@ -441,8 +349,7 @@ export function renderAutoSyncTab(ctx) {
                   showToast(err instanceof Error ? err.message : String(err), true);
                 }
               },
-            })
-          : null,
+            }),
       ]),
     ]),
     logs.length === 0
@@ -514,5 +421,5 @@ export function renderAutoSyncTab(ctx) {
         ),
   ]);
 
-  return el("div", { className: "mh-as-stack" }, [heroCard, bentoGrid, scopeCard, logsCard]);
+  return el("div", { className: "mh-as-stack" }, [heroCard, bentoGrid, logsCard]);
 }
