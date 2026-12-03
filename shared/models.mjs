@@ -176,9 +176,25 @@ export function expandVscodeUserHome(value, homeDir) {
   });
 }
 
+/** Keep user-profile-rooted file paths portable in VS Code's editor-managed MCP configuration. */
+export function toVscodeUserHomePath(value, homeDir) {
+  const raw = String(value ?? "");
+  if (!homeDir || raw.includes("${")) return raw;
+  const windowsHome = /^[a-z]:[\\/]/i.test(homeDir) || String(homeDir).includes("\\");
+  const normalize = (s) => windowsHome ? String(s).replaceAll("\\", "/") : String(s);
+  const root = normalize(homeDir).replace(/\/+$/, "");
+  const candidate = normalize(raw);
+  if (!root) return raw;
+  const prefix = candidate.slice(0, root.length);
+  const matches = windowsHome ? prefix.toLowerCase() === root.toLowerCase() : prefix === root;
+  const suffix = candidate.slice(root.length);
+  return matches && (!suffix || suffix.startsWith("/")) ? `\${userHome}${suffix}` : raw;
+}
+
 /**
  * Produce the effective transport written to / compared against a specific AI target:
  *  - Expands VS Code `${userHome}` when syncing to non-VS Code targets.
+ *  - Uses `${userHome}` for file paths under this machine's home when writing back to VS Code.
  *  - Drops Codex-only `bearerTokenEnvVar` when comparing against non-Codex targets.
  */
 export function resolveTransportForTarget(transport, target, homeDir) {
@@ -186,6 +202,7 @@ export function resolveTransportForTarget(transport, target, homeDir) {
   const isVscode = target?.format === "vscode-json";
   const isCodexToml = target?.format === "codex-toml";
   const expandStr = isVscode || !homeDir ? (s) => s : (s) => expandVscodeUserHome(s, homeDir);
+  const resolvePath = isVscode ? (s) => toVscodeUserHomePath(s, homeDir) : expandStr;
   const expandMap = (obj) => {
     if (!obj || typeof obj !== "object") return undefined;
     const out = {};
@@ -199,10 +216,10 @@ export function resolveTransportForTarget(transport, target, homeDir) {
   };
 
   if (transport.type === "stdio") {
-    const command = expandStr(transport.command);
-    const args = Array.isArray(transport.args) ? transport.args.map(expandStr) : [];
+    const command = resolvePath(transport.command);
+    const args = Array.isArray(transport.args) ? transport.args.map(resolvePath) : [];
     const env = expandMap(transport.env);
-    const cwd = transport.cwd ? expandStr(transport.cwd) : undefined;
+    const cwd = transport.cwd ? resolvePath(transport.cwd) : undefined;
     const result = { type: "stdio", command, args };
     if (env && Object.keys(env).length > 0) result.env = env;
     if (cwd) result.cwd = cwd;

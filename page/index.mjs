@@ -70,7 +70,7 @@ export async function mount(root, api) {
     "keydown",
     (e) => {
       if (e.key !== "Escape") return;
-      if (state.modal && !state.syncing) {
+      if (state.modal && !state.syncing && !state.modal.busy) {
         state.modal = null;
         render();
       } else if (state.openMoreId) {

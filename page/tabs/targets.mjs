@@ -18,6 +18,7 @@ export function renderTargetsTab(ctx) {
   const renderTargetRow = (tg) => {
     const isEditing = state.editingTargetPathId === tg.id;
     const isInstalled = tg.detected || tg.exists || tg.custom || tg.overridden;
+    const visibleServers = tg.nativeServers.filter((ns) => !ns.isBuiltin);
     const fmtLabel =
       tg.format === "codex-toml" ? "TOML" : tg.format?.endsWith("-yaml") ? "YAML" : "JSON";
     const pathInput = isEditing
@@ -43,11 +44,11 @@ export function renderTargetsTab(ctx) {
           }),
           el("button", {
             className: "mh-btn mh-btn-sm",
-            text: t("targetViewConfig"),
+            text: t("targetEditConfig"),
             onClick: async () => {
               try {
                 const raw = await api.backend.invoke("targets/read-raw", { targetId: tg.id });
-                state.modal = { type: "view-config", ...raw };
+                state.modal = { type: "edit-config", ...raw, draft: raw.rawText, error: null };
                 render();
               } catch (err) {
                 showToast(err instanceof Error ? err.message : String(err), true);
@@ -129,16 +130,14 @@ export function renderTargetsTab(ctx) {
               text: tg.overridden || tg.custom ? t("targetPathCustom") : t("targetPathDefault"),
             }),
           ]),
-      tg.nativeServers.length > 0
+      visibleServers.length > 0
         ? el(
             "div",
             { className: "mh-chips" },
-            tg.nativeServers.map((ns) =>
+            visibleServers.map((ns) =>
               el("span", {
-                className: `mh-tag ${ns.isBuiltin ? "" : ns.managed ? "mh-tag-ok" : ""}`,
-                text: ns.isBuiltin
-                  ? `${ns.name} (${t("badgeBuiltin", { vendor: ns.builtinVendor || "Vendor" })})`
-                  : `${ns.name}${ns.managed ? "" : ` (${t("badgeUnmanaged")})`}`,
+                className: `mh-tag ${ns.managed ? "mh-tag-ok" : ""}`,
+                text: `${ns.name}${ns.managed ? "" : ` (${t("badgeUnmanaged")})`}`,
               }),
             ),
           )

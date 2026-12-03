@@ -20,7 +20,7 @@ import { parseCodexMcpServers, updateCodexToml } from "../backend/toml.mjs";
 import { McpFileWatcher } from "../backend/watcher.mjs";
 import { mount } from "../page/index.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
-import { detectBuiltinMcp, isCodexhostLoopbackServer, parseMcpJsonInput } from "../shared/models.mjs";
+import { detectBuiltinMcp, isCodexhostLoopbackServer, parseMcpJsonInput, resolveTransportForTarget, toVscodeUserHomePath } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -36,6 +36,305 @@ async function listenSafePort(server) {
   }
   throw new Error("Could not allocate a Fetch-safe ephemeral port");
 }
+
+test("Config editor saves multiple MCP changes locally before confirmation, then syncs only selected AIs", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const source = targets.get("claude-code");
+  const codex = targets.get("codex");
+  const pi = targets.get("pi");
+  const original = JSON.stringify({ history: { keep: true }, mcpServers: {
+    alpha: { command: "old-alpha" }, beta: { command: "old-beta" },
+    gone: { command: "gone" }, keep: { command: "untouched" },
+  } }, null, 2);
+  await writeConfig(source.configPath, original);
+  await writeConfig(pi.configPath, original);
+  await writeConfig(codex.configPath, '# preserve me\nmodel = "keep-model"\n' +
+    '[mcp_servers.alpha]\ncommand = "old-alpha"\n[mcp_servers.beta]\ncommand = "old-beta"\n' +
+    '[mcp_servers.gone]\ncommand = "gone"\n[mcp_servers.keep]\ncommand = "untouched"\n');
+  const codexBefore = await readFile(codex.configPath, "utf8");
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  await hub.setAutoSyncConfig({ enabled: true, targetIds: [source.id, codex.id, pi.id], syncRemovals: true });
+  const raw = await hub.readTargetRaw({ targetId: source.id });
+  const edited = JSON.parse(original);
+  edited.mcpServers.alpha = { url: "https://new.example/mcp", headers: { Authorization: "Bearer test" } };
+  edited.mcpServers.beta.command = "new-beta";
+  delete edited.mcpServers.gone;
+  edited.mcpServers.added = { command: "new-mcp" };
+  const next = JSON.stringify(edited, null, 2);
+  const saved = await hub.saveTargetRaw({ targetId: source.id, rawText: next, expectedRevision: raw.configRevision });
+  assert.equal(saved.changes.length, 4);
+  assert.ok(saved.syncToken);
+  assert.equal(saved.targets.find((tg) => tg.id === "codex").changeCount, 4);
+  assert.equal(await readFile(source.configPath, "utf8"), next);
+  assert.equal(await readFile(codex.configPath, "utf8"), codexBefore);
+  assert.equal(await readFile(pi.configPath, "utf8"), original);
+  assert.deepEqual(await hub.handleWatchedTargetChange(source.id), { propagated: 0 });
+  assert.equal(await readFile(pi.configPath, "utf8"), original, "auto-sync must not bypass confirmation");
+  const confirmed = await hub.syncTargetRaw({ syncToken: saved.syncToken, targetIds: ["codex"] });
+  assert.equal(confirmed.updatedCount, 1);
+  assert.equal(confirmed.errorCount, 0);
+  const written = await readTargetConfig(codex);
+  assert.equal(written.servers.alpha.transport.url, "https://new.example/mcp");
+  assert.deepEqual(written.servers.alpha.transport.headers, { Authorization: "Bearer test" });
+  assert.equal(written.servers.beta.transport.command, "new-beta");
+  assert.equal(written.servers.gone, undefined);
+  assert.equal(written.servers.added.transport.command, "new-mcp");
+  assert.equal(written.servers.keep.transport.command, "untouched");
+  assert.match(written.rawText, /# preserve me\nmodel = "keep-model"/);
+  assert.equal(await readFile(pi.configPath, "utf8"), original, "unselected AI stays untouched");
+  assert.deepEqual(await hub.handleWatchedTargetChange("codex"), { propagated: 0 });
+  assert.equal(await readFile(pi.configPath, "utf8"), original, "confirmation must not echo into unselected AIs");
+  const backups = (await hub.listBackups()).backups;
+  assert.deepEqual(backups.map((b) => b.targetId).sort(), ["claude-code", "codex"]);
+  await assert.rejects(hub.syncTargetRaw({ syncToken: saved.syncToken, targetIds: ["pi"] }), { code: "CONFIG_SYNC_EXPIRED" });
+});
+
+test("Local-only edits move the current AI to a separate config, reuse matching configs, and avoid duplicate variants", async (t) => {
+  const { hub, store, targets } = await createTemporaryHub(t);
+  const original = '{"mcpServers":{"jina":{"url":"https://old.example/mcp"}}}';
+  for (const id of ["claude-code", "pi", "cursor"]) await writeConfig(targets.get(id).configPath, original);
+  const initial = await hub.importFromTarget({ sourceTargetId: "all" });
+  const originalId = initial.overview.servers.find((s) => s.name === "jina").id;
+  const sourceId = "claude-code";
+  const raw = await hub.readTargetRaw({ targetId: sourceId });
+  const saved = await hub.saveTargetRaw({ targetId: sourceId, rawText: original.replace("old.example", "new.example"), expectedRevision: raw.configRevision });
+  const variants = saved.overview.servers.filter((s) => s.name === "jina");
+  assert.equal(variants.length, 2);
+  const previous = variants.find((s) => s.id === originalId);
+  const current = variants.find((s) => s.id !== originalId);
+  assert.deepEqual(previous.targets.sort(), ["cursor", "pi"]);
+  assert.deepEqual(current.targets, [sourceId]);
+  assert.equal(previous.targetStatuses[sourceId], "off");
+  assert.equal(current.targetStatuses[sourceId], "synced");
+  assert.equal(current.alias, "Claude Code");
+  assert.equal((await store.load()).managedOwnersByTarget[sourceId].jina, current.id);
+  for (const id of ["pi", "cursor"]) assert.equal(await readFile(targets.get(id).configPath, "utf8"), original);
+
+  const secondRaw = await hub.readTargetRaw({ targetId: sourceId });
+  const second = await hub.saveTargetRaw({ targetId: sourceId, rawText: original.replace("old.example", "newer.example"), expectedRevision: secondRaw.configRevision });
+  assert.equal(second.overview.servers.filter((s) => s.name === "jina").length, 2);
+  assert.equal(second.overview.servers.find((s) => s.targets.includes(sourceId)).id, current.id);
+
+  const thirdRaw = await hub.readTargetRaw({ targetId: sourceId });
+  const restored = await hub.saveTargetRaw({ targetId: sourceId, rawText: original, expectedRevision: thirdRaw.configRevision });
+  assert.equal(restored.overview.servers.filter((s) => s.name === "jina").length, 1);
+  const survivor = restored.overview.servers.find((s) => s.name === "jina");
+  assert.equal(survivor.id, originalId);
+  assert.deepEqual(survivor.targets.sort(), [sourceId, "cursor", "pi"]);
+
+  const solo = await createTemporaryHub(t);
+  await writeConfig(solo.targets.get(sourceId).configPath, original);
+  const soloInitial = await solo.hub.importFromTarget({ sourceTargetId: sourceId });
+  const soloId = soloInitial.overview.servers[0].id;
+  const soloRaw = await solo.hub.readTargetRaw({ targetId: sourceId });
+  const soloSaved = await solo.hub.saveTargetRaw({ targetId: sourceId, rawText: original.replace("old.example", "solo.example"), expectedRevision: soloRaw.configRevision });
+  assert.equal(soloSaved.overview.servers.length, 1);
+  assert.equal(soloSaved.overview.servers[0].id, soloId);
+  assert.deepEqual(soloSaved.overview.servers[0].targets, [sourceId]);
+});
+
+test("Config editor rejects invalid drafts, protected MCPs, and stale source revisions without writing", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const source = targets.get("claude-code");
+  const original = '{"mcpServers":{"tool":{"command":"old"}}}';
+  await writeConfig(source.configPath, original);
+  const raw = await hub.readTargetRaw({ targetId: source.id });
+  for (const invalid of ["", "{", "[]", '{"mcpServers":[]}', '{"mcpServers":{"tool":{}}}', '{"mcpServers":{"tool":null}}']) {
+    await assert.rejects(hub.saveTargetRaw({ targetId: source.id, rawText: invalid, expectedRevision: raw.configRevision }), { code: "CONFIG_INVALID" });
+    assert.equal(await readFile(source.configPath, "utf8"), original);
+  }
+  await assert.rejects(hub.saveTargetRaw({ targetId: source.id, rawText: "{}", expectedRevision: "stale" }), { code: "CONFIG_CONFLICT" });
+  await writeFile(source.configPath, original + "\n", "utf8");
+  await assert.rejects(hub.saveTargetRaw({ targetId: source.id, rawText: "{}", expectedRevision: raw.configRevision }), { code: "CONFIG_CONFLICT" });
+  const codex = targets.get("codex");
+  await writeConfig(codex.configPath, '[mcp_servers.node_repl]\ncommand = "node_repl.exe"\n');
+  const builtin = await hub.readTargetRaw({ targetId: codex.id });
+  await assert.rejects(hub.saveTargetRaw({ targetId: codex.id, rawText: '# remove built-in\n', expectedRevision: builtin.configRevision }), { code: "CONFIG_PROTECTED" });
+  assert.equal(await readFile(codex.configPath, "utf8"), builtin.rawText);
+  assert.equal((await hub.listBackups()).backups.length, 0);
+});
+
+test("Config editor detects changes after saving and before confirmation, including path changes", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const source = targets.get("claude-code");
+  const destination = targets.get("pi");
+  const original = '{"mcpServers":{"tool":{"command":"old"}}}';
+  await writeConfig(source.configPath, original);
+  await writeConfig(destination.configPath, original);
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  const raw = await hub.readTargetRaw({ targetId: source.id });
+  const saved = await hub.saveTargetRaw({ targetId: source.id, rawText: original.replace("old", "new"), expectedRevision: raw.configRevision });
+  await writeFile(source.configPath, original.replace("old", "external-source"), "utf8");
+  await assert.rejects(hub.syncTargetRaw({ syncToken: saved.syncToken, targetIds: [destination.id] }), { code: "CONFIG_CONFLICT" });
+  assert.equal(await readFile(destination.configPath, "utf8"), original);
+  const fresh = await hub.readTargetRaw({ targetId: source.id });
+  const second = await hub.saveTargetRaw({ targetId: source.id, rawText: original.replace("old", "second"), expectedRevision: fresh.configRevision });
+  await writeFile(destination.configPath, original.replace("old", "external-destination"), "utf8");
+  const result = await hub.syncTargetRaw({ syncToken: second.syncToken, targetIds: [destination.id] });
+  assert.equal(result.updatedCount, 0);
+  assert.equal(result.errorCount, 1);
+  assert.equal(await readFile(destination.configPath, "utf8"), original.replace("old", "external-destination"));
+  const thirdRaw = await hub.readTargetRaw({ targetId: source.id });
+  const alternatePath = path.join(path.dirname(source.configPath), "alternate.json");
+  await writeFile(alternatePath, thirdRaw.rawText, "utf8");
+  await hub.setTargetPath({ targetId: source.id, configPath: alternatePath });
+  await assert.rejects(hub.saveTargetRaw({ targetId: source.id, rawText: "{}", expectedRevision: thirdRaw.configRevision }), { code: "CONFIG_CONFLICT" });
+  assert.equal(await readFile(alternatePath, "utf8"), thirdRaw.rawText);
+});
+
+test("Config editor preserves sibling accounts and maps VS Code names to native destination names", async (t) => {
+  const { hub, store, targets } = await createTemporaryHub(t);
+  const source = targets.get("vscode");
+  const codex = targets.get("codex");
+  const pi = targets.get("pi");
+  await writeConfig(source.configPath, '// retain comment\n{"inputs":[{"id":"secret","type":"promptString"}],"servers":{"io.vendor/tool":{"type":"http","url":"https://account-a.example/mcp"}}}');
+  await writeConfig(codex.configPath, '[mcp_servers.io-vendor-tool]\nurl = "https://account-a.example/mcp"\n');
+  await writeConfig(pi.configPath, '{"mcpServers":{"io-vendor-tool":{"url":"https://account-b.example/mcp"}}}');
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  const raw = await hub.readTargetRaw({ targetId: source.id });
+  const saved = await hub.saveTargetRaw({ targetId: source.id, rawText: raw.rawText.replace("account-a", "account-new"), expectedRevision: raw.configRevision });
+  assert.equal(saved.targets.find((tg) => tg.id === "codex").changeCount, 1);
+  assert.equal(saved.targets.find((tg) => tg.id === "pi").changeCount, 0);
+  assert.equal(saved.targets.find((tg) => tg.id === "pi").skippedCount, 1);
+  const result = await hub.syncTargetRaw({ syncToken: saved.syncToken, targetIds: ["codex"] });
+  assert.equal(result.updatedCount, 1);
+  assert.equal((await readTargetConfig(codex)).servers["io-vendor-tool"].transport.url, "https://account-new.example/mcp");
+  assert.equal((await readTargetConfig(pi)).servers["io-vendor-tool"].transport.url, "https://account-b.example/mcp");
+  const state = await store.load();
+  const owner = state.servers.find((s) => s.id === state.managedOwnersByTarget.codex["io-vendor-tool"]);
+  assert.equal(owner.name, "io.vendor/tool");
+  assert.deepEqual(owner.targets.sort(), ["codex", "vscode"]);
+  assert.match(await readFile(source.configPath, "utf8"), /retain comment/);
+});
+
+test("Config editor validates TOML/YAML drafts and preserves exact source text including JSONC metadata", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const cases = [
+    ["codex", '# keep\nmodel = "keep-model"\n[mcp_servers.tool]\ncommand = "old"\n', '[mcp_servers.tool\ncommand = "broken"'],
+    ["hermes", '# keep\nmodel: keep-model\nmcp_servers:\n  tool:\n    command: old\n    timeout: 17\n', 'mcp_servers:\n\ttool: broken\n'],
+    ["deepseek-desktop", '- id: ui-chat\n  name: "ui-chat"\n  config:\n    locale: zh-CN\n- id: mcp-manager\n  name: "@deepseek-ai/dsh-mcp-manager"\n  config:\n    servers:\n      tool:\n        command: old\n', '- id: mcp-manager\n\tconfig:\n    servers: {}\n'],
+    ["vscode", '// keep\n{"inputs":[],"sandbox":{},"servers":{"tool":{"command":"old","gallery":{"id":"keep"}}},}', '{"servers":'],
+    ["zcode", '{"model":"keep","mcp":{"keep":true,"servers":{"tool":{"command":"old"}}}}', '{"mcp":'],
+  ];
+  for (const [id, original, invalid] of cases) {
+    const target = targets.get(id);
+    await writeConfig(target.configPath, original);
+    const raw = await hub.readTargetRaw({ targetId: id });
+    assert.equal(raw.error, null, id);
+    await assert.rejects(hub.saveTargetRaw({ targetId: id, rawText: invalid, expectedRevision: raw.configRevision }), { code: "CONFIG_INVALID" });
+    const next = original.replace("old", "new");
+    const saved = await hub.saveTargetRaw({ targetId: id, rawText: next, expectedRevision: raw.configRevision });
+    assert.equal(saved.saved, true, id);
+    assert.equal(await readFile(target.configPath, "utf8"), next, `${id}: preserve exact draft`);
+    const parsed = await readTargetConfig(target);
+    assert.equal(parsed.error, null, id);
+    assert.equal(parsed.servers.tool.transport.command, "new", id);
+  }
+});
+
+test("OAuth-managed probes use the current token instead of a stale header and preserve manual credentials", async (t) => {
+  const { hub, store } = await createTemporaryHub(t, { enableBuiltinOAuth: true });
+  const saved = await hub.saveServer({ name: "managed-oauth", transport: { type: "http",
+    url: "https://oauth-probe.example/mcp", headers: { authorization: "Bearer stale", "X-Test": "keep" } }, targets: [] });
+  const id = saved.servers.find((s) => s.name === "managed-oauth").id;
+  const state = await store.load();
+  state.servers.find((s) => s.id === id).oauthHeaderManaged = true;
+  await store.save(state);
+  const tokenLookup = t.mock.method(OAuthManager.prototype, "getValidAccessToken", async () =>
+    ({ accessToken: "current-token", tokenType: "Bearer" }));
+  const headersSeen = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    const headers = new Headers(options.headers);
+    headersSeen.push({ authorization: headers.get("Authorization"), extra: headers.get("X-Test") });
+    const request = JSON.parse(options.body);
+    if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+    return Response.json({ jsonrpc: "2.0", id: request.id, result: request.method === "initialize"
+      ? { protocolVersion: "2024-11-05", capabilities: {} } : { tools: [{ name: "example", description: "test" }] } });
+  });
+  const result = await hub.probeServer({ id });
+  assert.equal(result.usedOAuth, true);
+  assert.equal(result.toolCount, 1);
+  assert.ok(headersSeen.length >= 2);
+  assert.ok(headersSeen.every((h) => h.authorization === "Bearer current-token" && h.extra === "keep"));
+  assert.equal(tokenLookup.mock.callCount(), 1);
+  assert.equal((await store.load()).servers.find((s) => s.id === id).transport.headers.authorization, "Bearer stale",
+    "A probe does not silently rewrite native credentials");
+  headersSeen.length = 0;
+  const manualState = await store.load();
+  manualState.servers.find((s) => s.id === id).oauthHeaderManaged = false;
+  await store.save(manualState);
+  await hub.probeServer({ id });
+  assert.ok(headersSeen.every((h) => h.authorization === "Bearer stale"));
+  assert.equal(tokenLookup.mock.callCount(), 1, "Explicit manual credentials must retain priority");
+});
+
+test("VS Code home variables remain portable across Windows profiles and preserve unrelated values", () => {
+  const home = "C:\\Users\\ForWork";
+  assert.equal(toVscodeUserHomePath("c:/users/forwork/.ssh-mcp/config.json", home), "${userHome}/.ssh-mcp/config.json");
+  assert.equal(toVscodeUserHomePath("C:\\Users\\ForWork\\.ssh-mcp\\launch.mjs", home), "${userHome}/.ssh-mcp/launch.mjs");
+  for (const value of ["C:/Users/ForWorker/config.json", "C:/Users/MyWin/config.json", "D:/tools/node.exe",
+    "${userHome}/.ssh-mcp/config.json", "${env:APPDATA}/tools/config.json", "https://example.com/C:/Users/ForWork", "node"]) {
+    assert.equal(toVscodeUserHomePath(value, home), value);
+  }
+  assert.equal(toVscodeUserHomePath("/home/alice/tool.mjs", "/home/alice"), "${userHome}/tool.mjs");
+  assert.equal(toVscodeUserHomePath("/home/Alice/tool.mjs", "/home/alice"), "/home/Alice/tool.mjs");
+  const transport = { type: "stdio", command: "node", args: ["C:\\Users\\ForWork\\.ssh-mcp\\launch.mjs", "--config-file", "C:\\Users\\ForWork\\.ssh-mcp\\ssh-config.json"],
+    cwd: home, env: { LITERAL: "C:/Users/ForWork" } };
+  const portable = resolveTransportForTarget(transport, { format: "vscode-json" }, home);
+  assert.deepEqual(portable.args, ["${userHome}/.ssh-mcp/launch.mjs", "--config-file", "${userHome}/.ssh-mcp/ssh-config.json"]);
+  assert.equal(portable.cwd, "${userHome}");
+  assert.equal(portable.env.LITERAL, "C:/Users/ForWork", "Do not rewrite arbitrary environment values");
+  const migrated = resolveTransportForTarget(portable, { format: "codex-toml" }, "C:\\Users\\AnotherUser");
+  assert.equal(migrated.args[0], "C:/Users/AnotherUser/.ssh-mcp/launch.mjs");
+  assert.equal(migrated.args[2], "C:/Users/AnotherUser/.ssh-mcp/ssh-config.json");
+});
+
+test("Bidirectional auto-sync preserves VS Code home variables while other AI files use local paths", async (t) => {
+  const { hub, targets, home } = await createTemporaryHub(t);
+  const source = targets.get("claude-code");
+  const vscode = targets.get("vscode");
+  const script = path.join(home, ".ssh-mcp", "launch.mjs");
+  await writeConfig(source.configPath, JSON.stringify({ mcpServers: { ssh: { command: "node", args: [script, "old"] } } }));
+  await writeConfig(vscode.configPath, JSON.stringify({ servers: { ssh: { command: "node", args: [script, "old"], gallery: "keep" } }, inputs: [] }));
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  assert.equal((await hub.applySync()).errorCount, 0);
+  await hub.setAutoSyncConfig({ enabled: true, targetIds: [source.id, vscode.id] });
+  let vs = JSON.parse(await readFile(vscode.configPath, "utf8"));
+  assert.equal(vs.servers.ssh.args[0], "${userHome}/.ssh-mcp/launch.mjs");
+  const sourceDoc = JSON.parse(await readFile(source.configPath, "utf8"));
+  sourceDoc.mcpServers.ssh.args[1] = "from-native-ai";
+  await writeFile(source.configPath, JSON.stringify(sourceDoc), "utf8");
+  assert.deepEqual(await hub.handleWatchedTargetChange(source.id), { propagated: 1 });
+  vs = JSON.parse(await readFile(vscode.configPath, "utf8"));
+  assert.deepEqual(vs.servers.ssh.args, ["${userHome}/.ssh-mcp/launch.mjs", "from-native-ai"]);
+  vs.servers.ssh.args[1] = "from-vscode";
+  await writeFile(vscode.configPath, JSON.stringify(vs), "utf8");
+  assert.deepEqual(await hub.handleWatchedTargetChange(vscode.id), { propagated: 1 });
+  const after = JSON.parse(await readFile(source.configPath, "utf8"));
+  assert.equal(after.mcpServers.ssh.args[0], script.replaceAll("\\", "/"));
+  assert.equal(after.mcpServers.ssh.args[1], "from-vscode");
+  assert.equal(vs.servers.ssh.gallery, "keep");
+  const overview = await hub.buildOverview();
+  assert.equal(overview.summary.pendingChanges, 0);
+  assert.equal(overview.summary.newImportableCount, 0);
+});
+
+test("Config editor can sync to existing VS Code absolute home paths without mistaking them for another account", async (t) => {
+  const { hub, targets, home } = await createTemporaryHub(t);
+  const source = targets.get("claude-code");
+  const vscode = targets.get("vscode");
+  const args = [path.join(home, ".ssh-mcp", "launch.mjs"), "old"];
+  const original = JSON.stringify({ mcpServers: { ssh: { command: "node", args } } });
+  await writeConfig(source.configPath, original);
+  await writeConfig(vscode.configPath, JSON.stringify({ inputs: [], servers: { ssh: { command: "node", args } } }));
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  const raw = await hub.readTargetRaw({ targetId: source.id });
+  const saved = await hub.saveTargetRaw({ targetId: source.id, rawText: original.replace('"old"', '"new"'), expectedRevision: raw.configRevision });
+  assert.equal(saved.targets.find((t) => t.id === vscode.id).changeCount, 1);
+  assert.equal((await hub.syncTargetRaw({ syncToken: saved.syncToken, targetIds: [vscode.id] })).updatedCount, 1);
+  const written = JSON.parse(await readFile(vscode.configPath, "utf8"));
+  assert.deepEqual(written.servers.ssh.args, ["${userHome}/.ssh-mcp/launch.mjs", "new"]);
+});
 
 test("manifest.json conforms to codexhost manifestVersion 2 contract and assets are valid PNGs", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
@@ -74,6 +373,7 @@ test("manifest.json conforms to codexhost manifestVersion 2 contract and assets 
     "shared/i18n.mjs",
     manifest.backend.entry,
     "backend/adapters.mjs",
+    "backend/config-edit.mjs",
     "backend/dsh-yaml.mjs",
     "backend/hermes-yaml.mjs",
     "backend/oauth.mjs",

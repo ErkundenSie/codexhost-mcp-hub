@@ -644,6 +644,11 @@ export async function readTargetConfig(target) {
     };
   }
 
+  return parseTargetConfigText(target, rawText);
+}
+
+/** Parse an editor draft without writing it to disk. Existing readers remain tolerant of invalid entries. */
+export function parseTargetConfigText(target, rawText, { strict = false } = {}) {
   if (target.format === "codex-toml") {
     try {
       return {
@@ -724,16 +729,19 @@ export async function readTargetConfig(target) {
           : doc.mcpServers
         : doc[rootKey];
     const servers = {};
+    if (strict && section !== undefined && (!section || typeof section !== "object" || Array.isArray(section))) {
+      throw new Error(`MCP section ${rootKey} must be an object`);
+    }
     if (section && typeof section === "object" && !Array.isArray(section)) {
       for (const [name, entry] of Object.entries(section)) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
         try {
           servers[name] = {
             name,
             enabled: entry.enabled !== false && entry.disabled !== true,
             transport: normalizeTransport(entry),
           };
-        } catch {
+        } catch (err) {
+          if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
           // Ignore malformed single entry without breaking the rest of the file
         }
       }

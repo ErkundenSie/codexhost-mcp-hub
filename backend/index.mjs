@@ -20,10 +20,13 @@ import {
 } from "../shared/models.mjs";
 import {
   applyTargetMutations,
+  atomicWriteText,
   getBuiltinTargets,
   getProjectTargetDescriptors,
   readTargetConfig,
+  parseTargetConfigText,
 } from "./adapters.mjs";
+import { configEditError, configRevision, diffConfigServers, planConfigEditTarget, sameNativeServer } from "./config-edit.mjs";
 import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthError, OAuthManager } from "./oauth.mjs";
 import { probeMcpServer } from "./probe.mjs";
 import { HubStore, normalizeAutoSyncConfig } from "./store.mjs";
@@ -42,6 +45,7 @@ export function createHubController({
 }) {
   const store = new HubStore(dataDir);
   let mutex = Promise.resolve();
+  const pendingConfigEdits = new Map();
   const serialize = (fn) => {
     const next = mutex.then(fn, fn);
     mutex = next.then(() => undefined, () => undefined);
@@ -1619,9 +1623,17 @@ export function createHubController({
     const isUrl = target.transport?.type === "http" || target.transport?.type === "sse";
     let extraHeaders = null;
     let usedOAuth = false;
-    if (oauthEnabled && isUrl && target.transport?.url && !hasExplicitAuthHeader(target.transport?.headers)) {
+    if (oauthEnabled && isUrl && target.transport?.url &&
+      (target.oauthHeaderManaged || !hasExplicitAuthHeader(target.transport?.headers))) {
       const token = await oauth.getValidAccessToken(target.transport.url, timeoutMs, target.id || null);
       if (token?.accessToken) {
+        if (target.oauthHeaderManaged) {
+          // Managed headers can lag behind the token store after a refresh or native config import.
+          // Drop every casing of the old header so fetch cannot override/combine it with the current token.
+          const headers = Object.fromEntries(Object.entries(target.transport.headers ?? {})
+            .filter(([key]) => key.toLowerCase() !== "authorization"));
+          target = { ...target, transport: { ...target.transport, headers } };
+        }
         extraHeaders = { Authorization: `${token.tokenType || "Bearer"} ${token.accessToken}` };
         usedOAuth = true;
       }
@@ -2120,7 +2132,184 @@ export function createHubController({
       exists: res.exists,
       error: res.error,
       rawText: res.rawText,
+      configRevision: configRevision(target, res),
     };
+  }
+
+  async function saveTargetRaw({ targetId, rawText, expectedRevision }) {
+    return serialize(async () => {
+      if (typeof rawText !== "string" || !rawText.trim() || Buffer.byteLength(rawText) > 2 * 1024 * 1024) {
+        throw configEditError("CONFIG_INVALID", "Enter a non-empty configuration (maximum 2 MiB)");
+      }
+      const state = await store.load();
+      const targets = resolveTargets(state);
+      const target = targets.find((t) => t.id === targetId);
+      if (!target) throw configEditError("CONFIG_TARGET_MISSING", "Target not found");
+      const original = await readTargetConfig(target);
+      if (!expectedRevision || expectedRevision !== configRevision(target, original)) {
+        throw configEditError("CONFIG_CONFLICT", "The configuration changed. Reopen the editor before saving.");
+      }
+      const draft = parseTargetConfigText(target, rawText, { strict: true });
+      if (draft.error) throw configEditError("CONFIG_INVALID", draft.error);
+      if (rawText === original.rawText) {
+        return { saved: false, changes: [], targets: [], syncToken: null, overview: await buildOverview() };
+      }
+      const changes = diffConfigServers(original.servers, draft.servers);
+      for (const change of changes) {
+        if (change.after) {
+          normalizeServerName(change.nativeName);
+          if (resolveTargetServerName(change.nativeName, target) !== change.nativeName) {
+            throw configEditError("CONFIG_INVALID", `Invalid MCP name for ${target.name}: ${change.nativeName}`);
+          }
+        }
+        const previous = state.servers.find((s) => s.id === getManagedOwnerId(state, targetId, change.nativeName)) ||
+          state.servers.find((s) => change.before && resolveTargetServerName(s.name, target) === change.nativeName &&
+            sameNativeServer({ ...s, transport: resolveTransportForTarget(s.transport, target, home) }, change.before));
+        change.name = previous?.name || change.nativeName;
+        change.previousOwnerId = previous?.id ?? null;
+        change.serverId = previous?.id ?? null;
+      }
+
+      // This explicit save must never race the automatic watcher into broadcasting before confirmation.
+      watcher.markSelfWrite(targetId, 1800);
+      await backupTargetIfNeeded(target, true);
+      const latest = await readTargetConfig(target);
+      if (configRevision(target, latest) !== expectedRevision) {
+        throw configEditError("CONFIG_CONFLICT", "The configuration changed. Reopen the editor before saving.");
+      }
+      await atomicWriteText(target.configPath, rawText);
+      baselineByTarget.set(targetId, makeNativeSnapshot(draft.servers));
+      watcher.markSelfWrite(targetId, 1800);
+      const now = new Date().toISOString();
+      for (const change of changes) {
+        const previous = state.servers.find((s) => s.id === change.previousOwnerId);
+        if (!change.after) {
+          clearManagedOwner(state, targetId, change.nativeName);
+          if (previous) previous.targets = (previous.targets ?? []).filter((id) => id !== targetId);
+          continue;
+        }
+        // Keep every unconfirmed AI on its previous configuration/account.
+        let server = state.servers.find((s) => s.name === change.name &&
+          sameNativeServer({ ...s, transport: resolveTransportForTarget(s.transport, target, home) }, change.after));
+        if (!server && previous && (previous.targets ?? []).every((id) => id === targetId)) server = previous;
+        if (!server) {
+          server = { id: randomUUID(), name: change.name, alias: previous ? target.shortName || target.name : "",
+            autoAlias: Boolean(previous), description: previous?.description || "", targets: [], createdAt: now };
+          state.servers.push(server);
+        }
+        const transportChanged = transportSignature(server.transport) !== transportSignature(change.after.transport);
+        Object.assign(server, { transport: change.after.transport, enabled: change.after.enabled !== false,
+          updatedAt: now, isLoopback: false });
+        if (transportChanged) server.oauthHeaderManaged = false;
+        server.targets = [...new Set([...(server.targets ?? []), targetId])];
+        await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, targetId));
+        setManagedOwner(state, targetId, change.nativeName, server.id);
+        change.serverId = server.id;
+      }
+      await store.save(state);
+      revision++;
+
+      const plans = new Map();
+      const candidates = [];
+      const scanned = await scanTargets(state);
+      for (const other of scanned.filter((t) => t.id !== targetId && t.enabled && !t.error)) {
+        const descriptor = targets.find((t) => t.id === other.id);
+        const snapshot = await readTargetConfig(descriptor);
+        if (snapshot.error) continue;
+        try {
+          const plan = planConfigEditTarget(changes, descriptor, snapshot,
+            (name) => getManagedOwnerId(state, other.id, name), home);
+          if (!plan.operations.length && !plan.skippedCount) continue;
+          plans.set(other.id, plan);
+          candidates.push({ id: other.id, name: other.shortName || other.name,
+            changeCount: plan.operations.length, skippedCount: plan.skippedCount });
+        } catch (err) {
+          candidates.push({ id: other.id, name: other.shortName || other.name,
+            changeCount: 0, skippedCount: changes.length, error: err.message });
+        }
+      }
+      for (const [key, pending] of pendingConfigEdits) {
+        if (pending.expiresAt <= Date.now()) pendingConfigEdits.delete(key);
+      }
+      while (pendingConfigEdits.size >= 20) pendingConfigEdits.delete(pendingConfigEdits.keys().next().value);
+      const syncToken = plans.size && changes.length ? randomUUID() : null;
+      if (syncToken) pendingConfigEdits.set(syncToken, { sourceTargetId: targetId,
+        sourceRevision: configRevision(target, draft), changes, plans, expiresAt: Date.now() + 15 * 60_000 });
+      return { saved: true, changes: changes.map(({ name, action }) => ({ name, action })),
+        targets: candidates, syncToken, overview: await buildOverview() };
+    });
+  }
+
+  async function syncTargetRaw({ syncToken, targetIds }) {
+    return serialize(async () => {
+      const pending = pendingConfigEdits.get(syncToken);
+      if (!pending || pending.expiresAt <= Date.now()) {
+        pendingConfigEdits.delete(syncToken);
+        throw configEditError("CONFIG_SYNC_EXPIRED", "This sync confirmation expired. Reopen the editor.");
+      }
+      const selected = [...new Set(Array.isArray(targetIds) ? targetIds : [])];
+      if (!selected.length || selected.some((id) => !pending.plans.has(id))) {
+        throw configEditError("CONFIG_TARGET_MISSING", "Select an available AI to sync");
+      }
+      const state = await store.load();
+      const descriptors = resolveTargets(state);
+      const source = descriptors.find((t) => t.id === pending.sourceTargetId);
+      if (!source || configRevision(source, await readTargetConfig(source)) !== pending.sourceRevision ||
+        pending.changes.some((change) => change.after && !state.servers.some((s) => s.id === change.serverId &&
+          sameNativeServer({ ...s, transport: resolveTransportForTarget(s.transport, source, home) }, change.after)))) {
+        throw configEditError("CONFIG_CONFLICT", "The source configuration changed. Reopen the editor.");
+      }
+      pendingConfigEdits.delete(syncToken);
+      const results = [];
+      let updatedCount = 0;
+      for (const id of selected) {
+        const plan = pending.plans.get(id);
+        const target = descriptors.find((t) => t.id === id);
+        try {
+          if (!target || !plan.operations.length) throw new Error("No compatible MCP changes for this AI");
+          const current = await readTargetConfig(target);
+          if (current.error || configRevision(target, current) !== plan.configRevision) {
+            throw new Error("Configuration changed since confirmation; reopen the editor");
+          }
+          for (const operation of plan.operations) {
+            const owner = getManagedOwnerId(state, id, operation.name);
+            if (owner !== operation.expectedOwnerId) {
+              throw new Error("MCP account assignment changed; reopen the editor");
+            }
+          }
+          await backupTargetIfNeeded(target, true);
+          if (configRevision(target, await readTargetConfig(target)) !== plan.configRevision) {
+            throw new Error("Configuration changed before writing; reopen the editor");
+          }
+          await writeTargetSafe(target, plan.upserts, plan.removals);
+          for (const operation of plan.operations) {
+            if (operation.action === "remove") {
+              clearManagedOwner(state, id, operation.name);
+              const previous = state.servers.find((s) => s.id === operation.expectedOwnerId);
+              if (previous) previous.targets = (previous.targets ?? []).filter((tid) => tid !== id);
+            } else {
+              const server = state.servers.find((s) => s.id === operation.serverId);
+              const previous = state.servers.find((s) => s.id === operation.expectedOwnerId);
+              if (previous && previous.id !== server.id) {
+                previous.targets = (previous.targets ?? []).filter((tid) => tid !== id);
+              }
+              server.targets = [...new Set([...(server.targets ?? []), id])];
+              await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, id));
+              setManagedOwner(state, id, operation.name, server.id);
+            }
+          }
+          updatedCount++;
+          results.push({ targetId: id, targetName: target.name, status: "updated", skippedCount: plan.skippedCount });
+        } catch (err) {
+          results.push({ targetId: id, targetName: target?.name || id, status: "error", error: err.message });
+        }
+      }
+      if (updatedCount) state.lastSyncedAt = new Date().toISOString();
+      await store.save(state);
+      revision++;
+      return { updatedCount, errorCount: results.filter((r) => r.status === "error").length,
+        results, overview: await buildOverview() };
+    });
   }
 
   function getAuthHeaderValue(headers) {
@@ -2444,6 +2633,7 @@ export function createHubController({
   }
 
   function dispose() {
+    pendingConfigEdits.clear();
     watcher.dispose();
     oauth.dispose();
   }
@@ -2471,6 +2661,8 @@ export function createHubController({
     setTargetEnabled,
     setTargetPath,
     readTargetRaw,
+    saveTargetRaw,
+    syncTargetRaw,
     addCustomTarget,
     removeCustomTarget,
     scanProject,
@@ -2540,6 +2732,12 @@ export async function activate(ctx) {
   ctx.handle("targets/set-enabled", (params) => controller.setTargetEnabled(params ?? {}));
   ctx.handle("targets/set-path", (params) => controller.setTargetPath(params ?? {}));
   ctx.handle("targets/read-raw", (params) => controller.readTargetRaw(params ?? {}));
+  const configRpc = (fn) => async (params) => {
+    try { return { ok: true, ...await fn(params ?? {}) }; }
+    catch (err) { return { ok: false, code: err.code || "CONFIG_ERROR", error: err.message }; }
+  };
+  ctx.handle("targets/save-raw", configRpc((params) => controller.saveTargetRaw(params)));
+  ctx.handle("targets/sync-raw", configRpc((params) => controller.syncTargetRaw(params)));
   ctx.handle("targets/custom-add", (params) => controller.addCustomTarget(params ?? {}));
   ctx.handle("targets/custom-remove", (params) => controller.removeCustomTarget(params ?? {}));
   ctx.handle("project/scan", (params) => controller.scanProject(params ?? {}));

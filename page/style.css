@@ -1070,22 +1070,6 @@
   word-break: break-all;
 }
 
-.mh-raw-code {
-  margin: 0;
-  padding: 12px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--mh-divider);
-  background: var(--mh-surface-subtle);
-  color: var(--cx-page-text, #18181b);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.55;
-  max-height: 52vh;
-  overflow: auto;
-  white-space: pre;
-  tab-size: 2;
-}
-
 .mh-desc {
   font-size: 12.5px;
   color: var(--cx-page-text-muted, #656d76);
@@ -1615,6 +1599,64 @@
   padding: 16px 18px;
   overflow-y: auto;
   flex: 1;
+}
+
+.mh-config-editor {
+  min-height: 240px;
+  height: 42vh;
+  line-height: 1.6;
+  tab-size: 2;
+}
+
+.mh-config-sync-targets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.mh-config-sync-changes {
+  margin: 12px 0 10px;
+}
+
+.mh-config-sync-target {
+  height: auto;
+  min-height: 64px;
+  padding: 10px 12px;
+  gap: 12px;
+  line-height: 1.4;
+}
+
+.mh-config-sync-target > span:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  white-space: normal;
+}
+
+.mh-config-sync-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.mh-config-sync-target .mh-tile-mark {
+  flex-shrink: 0;
+}
+
+.mh-config-sync-target:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.mh-config-sync-count {
+  display: block;
+  color: var(--cx-page-text-muted, #64748b);
+  font-size: 11px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
 }
 
 .mh-modal-foot {

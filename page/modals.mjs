@@ -332,6 +332,7 @@ export function renderModal(ctx) {
   if (!m) return null;
 
   const close = () => {
+    if (m.busy) return;
     state.modal = null;
     render();
   };
@@ -1142,35 +1143,132 @@ export function renderModal(ctx) {
         },
       }),
     ];
-  } else if (m.type === "view-config") {
+  } else if (m.type === "edit-config") {
     const fmtLabel =
       m.format === "codex-toml" ? "TOML" : m.format?.endsWith("-yaml") ? "YAML" : "JSON";
-    title = `${m.targetName || m.targetId} · ${fmtLabel}`;
+    title = `${t("targetEditConfig")} · ${m.targetName || m.targetId} · ${fmtLabel}`;
+    const editError = (res) => res.code === "CONFIG_CONFLICT" ? t("configEditConflict")
+      : res.code === "CONFIG_PROTECTED" ? t("configEditProtected") : res.error;
+    const saveButton = el("button", {
+      className: "mh-btn mh-btn-primary",
+      text: m.busy ? t("configEditSaving") : t("btnSave"),
+      disabled: m.busy || m.draft === m.rawText,
+      onClick: async () => {
+        if (m.busy) return;
+        m.busy = true;
+        m.error = null;
+        render();
+        try {
+          const res = await api.backend.invoke("targets/save-raw", {
+            targetId: m.targetId, rawText: m.draft, expectedRevision: m.configRevision,
+          });
+          if (!res.ok) { m.error = editError(res); return; }
+          state.overview = res.overview;
+          if (res.changes.length) {
+            state.modal = { type: "confirm-config-sync", sourceName: m.targetName || m.targetId,
+              changes: res.changes, targets: res.targets, syncToken: res.syncToken,
+              selected: new Set(res.targets.filter((tg) => tg.changeCount > 0).map((tg) => tg.id)) };
+          } else {
+            state.modal = null;
+            showToast(t("configEditSavedOnly"));
+          }
+        } catch (err) {
+          m.error = err instanceof Error ? err.message : String(err);
+        } finally {
+          m.busy = false;
+          render();
+        }
+      },
+    });
     body = [
       el("div", { className: "mh-path-readonly", style: "margin-top:0;margin-bottom:10px" }, [
         el("span", { className: "mh-path-readonly-text", title: m.configPath, text: m.configPath }),
       ]),
+      el("p", { className: "mh-desc", text: t("configEditHint") }),
       m.error ? el("div", { className: "mh-probe-bar is-err", style: "margin:0 0 10px", text: m.error }) : null,
-      m.exists && m.rawText
-        ? el("pre", { className: "mh-raw-code", text: m.rawText })
-        : el("div", { className: "mh-backup-empty", text: t("targetConfigEmpty") }),
+      !m.exists ? el("p", { className: "mh-desc", text: t("targetConfigEmpty") }) : null,
+      el("textarea", {
+        className: "mh-textarea mh-config-editor", value: m.draft, disabled: m.busy,
+        spellcheck: "false", wrap: "off", "aria-label": t("targetEditConfig"),
+        "data-keep-focus": `config-editor-${m.targetId}`,
+        onInput: (event) => {
+          m.draft = event.target.value;
+          saveButton.disabled = m.busy || m.draft === m.rawText;
+        },
+      }),
     ];
     footer = [
-      m.exists && m.rawText
-        ? el("button", {
+      el("button", {
             className: "mh-btn",
             text: t("btnCopyContent"),
             onClick: async () => {
               try {
-                await navigator.clipboard.writeText(m.rawText);
+                await navigator.clipboard.writeText(m.draft);
                 showToast(t("btnCopied"));
-              } catch {
-                showToast(t("btnCopied"));
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : String(err), true);
               }
             },
-          })
-        : null,
-      el("button", { className: "mh-btn mh-btn-primary", text: t("btnClose"), onClick: close }),
+      }),
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
+      saveButton,
+    ];
+  } else if (m.type === "confirm-config-sync") {
+    title = t("configEditSyncTitle");
+    body = [
+      el("div", { className: "mh-hint-box", text: t("configEditSyncLead", { name: m.sourceName, count: m.changes.length }) }),
+      el("div", { className: "mh-chips mh-config-sync-changes" }, m.changes.map((change) =>
+        el("span", { className: "mh-tag", text: `${change.action === "add" ? t("configEditAdd")
+          : change.action === "remove" ? t("configEditRemove") : t("configEditUpdate")} · ${change.name}` }))),
+      el("p", { className: "mh-desc", text: t("configEditSyncHint") }),
+      !m.targets.some((tg) => tg.changeCount > 0)
+        ? el("p", { className: "mh-desc", text: t("configEditNoTargets") }) : null,
+      el("div", { className: "mh-config-sync-targets" }, m.targets.map((tg) =>
+        el("button", {
+          className: `mh-ai-tile mh-config-sync-target ${m.selected.has(tg.id) ? "is-selected-solid" : ""}`,
+          type: "button",
+          "aria-pressed": String(m.selected.has(tg.id)),
+          disabled: m.busy || !tg.changeCount || m.finished,
+          title: `${tg.name} · ${tg.error || t("configEditTargetCount", { count: tg.changeCount, skipped: tg.skippedCount })}`,
+          onClick: () => {
+            if (m.selected.has(tg.id)) m.selected.delete(tg.id);
+            else m.selected.add(tg.id);
+            render();
+          },
+        }, [el("span", {}, [el("span", { className: "mh-config-sync-name", text: tg.name }),
+          el("small", { className: "mh-config-sync-count", text: t("configEditTargetCount", { count: tg.changeCount, skipped: tg.skippedCount }) })]),
+          el("span", { className: "mh-tile-mark", text: m.selected.has(tg.id) ? "✓" : "" })]))),
+      m.error ? el("div", { className: "mh-probe-bar is-err", text: m.error }) : null,
+      ...(m.results ?? []).filter((r) => r.status === "error").map((r) =>
+        el("p", { className: "mh-probe-bar is-err", text: `${r.targetName}: ${r.error}` })),
+    ];
+    footer = [
+      el("button", { className: "mh-btn", text: m.finished ? t("btnClose") : t("configEditOnlyCurrent"), disabled: m.busy, onClick: close }),
+      !m.finished ? el("button", {
+        className: "mh-btn mh-btn-primary",
+        text: m.busy ? t("configEditSyncing") : t("configEditConfirmSync", { count: m.selected.size }),
+        disabled: m.busy || !m.selected.size || !m.syncToken,
+        onClick: async () => {
+          if (m.busy) return;
+          m.busy = true;
+          m.error = null;
+          render();
+          try {
+            const res = await api.backend.invoke("targets/sync-raw", { syncToken: m.syncToken, targetIds: [...m.selected] });
+            if (!res.ok) {
+              m.error = res.code === "CONFIG_CONFLICT" ? t("configEditConflict")
+                : res.code === "CONFIG_SYNC_EXPIRED" ? t("configEditExpired") : res.error;
+              return;
+            }
+            state.overview = res.overview;
+            showToast(t("configEditSynced", { count: res.updatedCount }), res.errorCount > 0);
+            if (res.errorCount) { m.results = res.results; m.finished = true; }
+            else state.modal = null;
+          } catch (err) {
+            m.error = err instanceof Error ? err.message : String(err);
+          } finally { m.busy = false; render(); }
+        },
+      }) : null,
     ];
   } else if (m.type === "confirm-restore") {
     title = t("btnRestore");
@@ -1210,7 +1308,7 @@ export function renderModal(ctx) {
       el("div", { className: "mh-modal" }, [
         el("div", { className: "mh-modal-head" }, [
           el("span", { className: "mh-modal-title-wrap" }, [titleIcon, el("span", { text: title })]),
-          el("button", { className: "mh-btn mh-btn-sm", text: "✕", onClick: close }),
+          el("button", { className: "mh-btn mh-btn-sm", text: "✕", disabled: m.busy, onClick: close }),
         ]),
         modalTabs,
         el("div", { className: "mh-modal-body" }, body),
