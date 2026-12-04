@@ -126,6 +126,39 @@ export function icon(name, size = 14) {
     (paths[name] || paths.code).map(d => svgEl("path", { d })));
 }
 
+/** Vector match for `assets/icon.png` so the in-page brand icon stays consistent with the host plugin icon. */
+export function brandIcon(size = 46) {
+  const nodes = [
+    [64, 74, "#60a5fa"],
+    [192, 74, "#34d399"],
+    [60, 178, "#fbbf24"],
+    [196, 178, "#a78bfa"],
+  ];
+  return svgEl(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 256 256", fill: "none", "aria-hidden": "true" },
+    [
+      svgEl("defs", {}, [
+        svgEl("linearGradient", { id: "mh-brand-bg", x1: "0", y1: "0", x2: "0", y2: "256", gradientUnits: "userSpaceOnUse" }, [
+          svgEl("stop", { offset: "0%", "stop-color": "#12265c" }),
+          svgEl("stop", { offset: "100%", "stop-color": "#2256aa" }),
+        ]),
+      ]),
+      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 52, fill: "url(#mh-brand-bg)" }),
+      ...nodes.map(([nx, ny]) =>
+        svgEl("line", { x1: 128, y1: 128, x2: nx, y2: ny, stroke: "#e2e8f0", "stroke-opacity": "0.82", "stroke-width": 10, "stroke-linecap": "round" }),
+      ),
+      ...nodes.flatMap(([nx, ny, fill]) => [
+        svgEl("circle", { cx: nx, cy: ny, r: 24, fill: "#ffffff" }),
+        svgEl("circle", { cx: nx, cy: ny, r: 16, fill }),
+      ]),
+      svgEl("circle", { cx: 128, cy: 128, r: 42, fill: "#ffffff" }),
+      svgEl("circle", { cx: 128, cy: 128, r: 32, fill: "#2563eb" }),
+      svgEl("circle", { cx: 128, cy: 128, r: 13, fill: "#ffffff" }),
+    ],
+  );
+}
+
 /** One scroll owner and identical metrics keep gutter and unwrapped text baselines aligned. */
 export function codeEditor(attrs = {}) {
   const { onInput, ...rest } = attrs;

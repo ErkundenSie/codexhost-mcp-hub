@@ -262,7 +262,13 @@ export function renderModal(ctx) {
         el("select", { className: "mh-select", value: m.serverId, disabled: m.busy,
           onChange: e => {
             m.serverId = e.target.value;
-            m.targets = new Set(variants.find(s => s.id === m.serverId)?.targets ?? []);
+            const nextServer = variants.find(s => s.id === m.serverId);
+            const managedIds = new Set(managed.map(tg => tg.id));
+            m.targets = new Set(
+              nextServer?.enabled === false
+                ? (nextServer.targets ?? []).filter(id => !managedIds.has(id))
+                : (nextServer?.targets ?? [])
+            );
             m.error = null;
             m.results = [];
             render();
@@ -290,13 +296,44 @@ export function renderModal(ctx) {
         disabled: m.busy || state.syncing || !server || !managed.length,
         onClick: async () => {
           if (m.busy || state.syncing) return;
+          const selectedManagedCount = managed.filter(tg => m.targets.has(tg.id)).length;
+          if (m.fromEnableToggle && selectedManagedCount === 0) {
+            // Opened from turning the switch ON, but no AI was selected -> revert to OFF.
+            if (server && server.enabled !== false) {
+              m.busy = true;
+              state.syncing = true;
+              m.error = null;
+              render();
+              try {
+                state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: false, enabled: false });
+                const res = await api.backend.invoke("servers/apply-single", { id: m.serverId });
+                state.overview = res.overview;
+                if (res.errorCount > 0) {
+                  m.error = t("syncPartialErr", { count: res.errorCount });
+                  m.results = res.results;
+                  return;
+                }
+              } catch (err) {
+                m.error = err instanceof Error ? err.message : String(err);
+                return;
+              } finally {
+                m.busy = false;
+                state.syncing = false;
+                render();
+              }
+            }
+            state.modal = null;
+            render();
+            return;
+          }
           m.busy = true;
           state.syncing = true;
           m.error = null;
           m.results = [];
           render();
           try {
-            state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: true });
+            const enable = selectedManagedCount > 0;
+            state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: enable, enabled: enable });
             const res = await api.backend.invoke("servers/apply-single", { id: m.serverId });
             state.overview = res.overview;
             if (res.errorCount > 0) {
@@ -703,7 +740,7 @@ export function renderModal(ctx) {
                 name: m.name,
                 alias: m.alias,
                 description: m.description,
-                enabled: true,
+                enabled: m.formTargets.size > 0,
                 transport: buildTransportFromForm(m),
                 targets: [...m.formTargets],
               });
@@ -946,11 +983,12 @@ export function renderModal(ctx) {
             const transport = isOAuthClone
               ? { type: m.transportType, url: m.url.trim(), headers: {} }
               : buildTransportFromForm(m);
+            const hasSelectedManaged = managed.some((tg) => m.targets.has(tg.id));
             const payload = {
               name: m.name,
               alias: m.alias,
               description: m.description,
-              enabled: m.enabled,
+              enabled: m.isClone ? m.enabled : hasSelectedManaged,
               transport,
               targets: [...m.targets],
             };
@@ -1201,7 +1239,6 @@ export function renderModal(ctx) {
         el("div", { className: "mh-config-editor-toolbar" }, [
           el("strong", { text: t("fullConfig") }),
           el("div", { className: "mh-config-editor-tools" }, [
-            el("span", { className: "mh-tag", text: fmtLabel }),
             el("button", { className: "mh-btn-link mh-config-copy", onClick: async () => {
               try {
                 await navigator.clipboard.writeText(m.draft);
@@ -1210,6 +1247,7 @@ export function renderModal(ctx) {
                 showToast(err instanceof Error ? err.message : String(err), true);
               }
             } }, [icon("copy", 14), el("span", { text: t("btnCopyContent") })]),
+            el("span", { className: "mh-tag", text: fmtLabel }),
           ]),
         ]),
         codeEditor({

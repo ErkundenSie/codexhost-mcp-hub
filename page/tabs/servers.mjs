@@ -12,13 +12,45 @@ export function computeServerCardChanges(server, managed) {
   return result;
 }
 
+export function hasManualAuth(server) {
+  const tr = server?.transport;
+  if (!tr || tr.type === "stdio") return false;
+  if (typeof tr.bearerTokenEnvVar === "string" && tr.bearerTokenEnvVar.trim().length > 0) return true;
+  if (tr.headers && typeof tr.headers === "object") {
+    for (const [k, v] of Object.entries(tr.headers)) {
+      const key = k.toLowerCase().trim();
+      const val = String(v ?? "").trim();
+      if (!val) continue;
+      if (key === "authorization" && server.oauthHeaderManaged) continue;
+      if (
+        key === "authorization" ||
+        key === "x-api-key" ||
+        key === "api-key" ||
+        key === "x-auth-token" ||
+        key.includes("token") ||
+        key.includes("auth")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function connectionState(server, probe, oauthEnabled) {
   if (server.enabled === false) return { key: "statusDisabled", tone: "muted" };
-  if (probe?.needsAuth || server.oauth?.expired || (oauthEnabled && !server.oauth?.authenticated && server.oauthAuthHint?.needsAuth))
-    return { key: "statusLogin", tone: "warn" };
-  if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
-  if (probe?.ok || server.oauth?.authenticated)
+  if (probe?.ok) {
     return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
+  }
+  if (probe?.needsAuth) return { key: "statusLogin", tone: "warn" };
+  if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
+  if (server.oauth?.authenticated && !server.oauth?.expired) {
+    return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
+  }
+  if (server.oauth?.expired) return { key: "statusLogin", tone: "warn" };
+  if (oauthEnabled && !hasManualAuth(server) && server.oauthAuthHint?.needsAuth) {
+    return { key: "statusLogin", tone: "warn" };
+  }
   return { key: "statusUntested", tone: "muted" };
 }
 
@@ -57,7 +89,7 @@ export function renderServersTab(ctx) {
       el("div", { className: "mh-status-filter", role: "group", "aria-label": t("filterStatus") },
         [["all", "filterAll", groups.size], ["attention", "filterAttention", attentionCount]].map(([id, key, n]) =>
           el("button", { className: state.statusFilter === id ? "is-active" : "", "aria-pressed": String(state.statusFilter === id),
-            onClick: () => { state.statusFilter = id; render(); } }, [el("span", { text: t(key) }), el("span", { className: `mh-filter-count ${id === "attention" ? "is-warn" : ""}`, text: n })]))),
+            onClick: () => { state.statusFilter = id; render(); } }, [el("span", { text: t(key) }), el("span", { className: `mh-filter-count ${id === "attention" && n > 0 ? "is-warn" : ""}`, text: n })]))),
       count > 0 && !q ? el("button", { className: "mh-discover-pill", text: t("discoverImport", { count }), onClick: () => openUnifiedAddModal("import") }) : null,
     ]),
     el("div", { className: "mh-toolbar-search" }, [
@@ -91,15 +123,16 @@ export function renderServersTab(ctx) {
       el("button", { className: `mh-btn ${state.batchProbe ? "is-busy" : ""}`, disabled: Boolean(state.batchProbe), "aria-busy": String(Boolean(state.batchProbe)),
         text: t("batchTestBtn"),
         onClick: () => void probeSelectedServers(selected) }),
-      el("button", { className: "mh-btn", text: t("batchClearSelection"), onClick: () => { state.selectedServerIds.clear(); render(); } }),
+      el("button", { className: "mh-btn-link mh-batch-deselect", text: t("batchClearSelection"), onClick: () => { state.selectedServerIds.clear(); render(); } }),
     ])]) : null;
 
-  function moreMenu(s) {
+  function moreMenu(s, showTest = false) {
     const open = state.openMoreId === s.id;
     const item = (key, glyph, action, danger = false) => el("button", { className: `mh-more-item ${danger ? "is-danger" : ""}`, role: "menuitem",
       onClick: () => { state.openMoreId = null; action(); } }, [icon(glyph), el("span", { text: t(key) })]);
     const isUrl = s.transport?.type !== "stdio";
     const menu = open ? el("div", { className: "mh-more-menu", role: "menu", "aria-label": t("moreActions") }, [
+      showTest ? item("testConnection", "test", () => void probeServer(s)) : null,
       item("btnCopyJson", "copy", () => { void copyServerJson(s); render(); }),
       item("addVariant", "plus", () => openCloneServerModal(s)),
       oauthEnabled && isUrl ? item("manageOAuth", "key", () => {
@@ -122,8 +155,13 @@ export function renderServersTab(ctx) {
     return el("div", { className: "mh-more-wrap" }, [trigger, menu]);
   }
   function statusPill(s) {
-    const st = state.oauthPendingById[s.id] ? { key: "statusAuthorizing", tone: "info" } : connectionState(s, state.probes[s.id], oauthEnabled);
-    return el("span", { className: `mh-status-pill is-${st.tone}` }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
+    const probing = state.probingIds.has(s.id);
+    const st = probing
+      ? { key: "statusTesting", tone: "info" }
+      : state.oauthPendingById[s.id]
+        ? { key: "statusAuthorizing", tone: "info" }
+        : connectionState(s, state.probes[s.id], oauthEnabled);
+    return el("span", { className: `mh-status-pill is-${st.tone} ${probing ? "is-pulsing" : ""}` }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
   }
   function row(s, variants = null, child = false) {
     const grouped = variants?.length > 1;
@@ -134,11 +172,16 @@ export function renderServersTab(ctx) {
     const oauthBusy = Boolean(state.oauthBusyIds?.has(s.id));
     const login = connectionState(s, state.probes[s.id], oauthEnabled).key === "statusLogin" && oauthEnabled;
     const expanded = state.expandedGroups.has(s.name);
+    const managedIds = new Set(managed.map(tg => tg.id));
+    const selectedManagedIds = (s.targets ?? []).filter(id => managedIds.has(id));
+    const hiddenTargetIds = (s.targets ?? []).filter(id => !managedIds.has(id));
     const effective = grouped ? new Set(variants.flatMap(v => managed.filter(tg => v.targetStatuses?.[tg.id] === "synced").map(tg => tg.id))).size : changes.synced.length;
+    const isEnabled = s.enabled !== false && (selectedManagedIds.length > 0 || effective > 0);
+    const isToggleOn = isEnabled || (state.modal?.type === "server-targets" && state.modal.fromEnableToggle && state.modal.serverId === s.id);
     const countText = changes.hasChanges && !grouped ? t("effectiveCount", { count: effective }) : effective ? t("syncedAiCount", { count: effective }) : "—";
     const button = (text, onClick, { className = "", busy = false, glyph } = {}) => el("button", {
       className: `mh-btn mh-btn-sm ${className} ${busy ? "is-busy" : ""}`, onClick, disabled: busy, "aria-busy": String(busy),
-    }, [glyph ? icon(glyph, 14) : null, text]);
+    }, [busy ? el("span", { className: "mh-spinner", "aria-hidden": "true" }) : glyph ? icon(glyph, 14) : null, text]);
     const busy = state.probingIds.has(s.id) || Boolean(state.batchProbe?.ids.has(s.id)) || state.applyingServerIds.has(s.id) || state.oauthStartingIds?.has(s.id) || oauthBusy || Boolean(pending);
     const name = child ? s.alias || t("variantDefaultLabel") : s.name;
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
@@ -169,14 +212,41 @@ export function renderServersTab(ctx) {
       el("div", { className: "mh-cell-sync", role: "cell" }, [el("button", {
         className: "mh-sync-count", text: countText, "aria-label": `${t("manageServerTargets")} · ${s.name}`,
         onClick: () => {
-          state.modal = { type: "server-targets", serverId: s.id, variantIds: (grouped ? variants : [s]).map(v => v.id), targets: new Set(s.targets ?? []) };
+          const initialTargets = s.enabled === false ? hiddenTargetIds : (s.targets ?? []);
+          state.modal = { type: "server-targets", serverId: s.id, variantIds: (grouped ? variants : [s]).map(v => v.id), targets: new Set(initialTargets) };
           render();
         },
       }),
         ...(!grouped ? [["overwrites", "pendingUpdate", "warn"], ["adds", "pendingAdd", "ok"], ["removes", "pendingRemove", "danger"]].filter(([key]) => changes[key].length).map(([key, label, tone]) => el("small", { className: `mh-text-${tone}`, text: t(label, { count: changes[key].length }) })) : []),
       ]),
-      el("div", { className: "mh-cell-toggle", role: "cell" }, [!grouped ? el("button", { className: `mh-toggle-btn ${s.enabled !== false ? "is-on" : ""}`, role: "switch", "aria-label": `${t("enableServer")} · ${s.name}`, "aria-checked": String(s.enabled !== false),
-        onClick: async () => { try { state.overview = await api.backend.invoke("servers/toggle", { id: s.id, enabled: s.enabled === false }); render(); } catch (e) { showToast(String(e.message || e), true); } } }, [el("span", { className: "mh-toggle-thumb" })]) : null]),
+      el("div", { className: "mh-cell-toggle", role: "cell" }, [!grouped ? el("button", { className: `mh-toggle-btn ${isToggleOn ? "is-on" : ""}`, role: "switch", "aria-label": `${t("enableServer")} · ${s.name}`, "aria-checked": String(isToggleOn), disabled: state.applyingServerIds.has(s.id) || state.syncing,
+        onClick: async () => {
+          if (state.applyingServerIds.has(s.id) || state.syncing) return;
+          if (!isEnabled) {
+            state.modal = { type: "server-targets", serverId: s.id, variantIds: [s.id], targets: new Set(hiddenTargetIds), fromEnableToggle: true };
+            render();
+            return;
+          }
+          state.applyingServerIds.add(s.id);
+          state.syncing = true;
+          render();
+          try {
+            state.overview = await api.backend.invoke("servers/set-targets", { id: s.id, targets: hiddenTargetIds, autoEnable: false, enabled: false });
+            const res = await api.backend.invoke("servers/apply-single", { id: s.id });
+            state.overview = res.overview;
+            if (res.errorCount > 0) {
+              showToast(t("syncPartialErr", { count: res.errorCount }), true);
+            } else if (res.updatedCount > 0) {
+              showToast(t("syncDone", { count: res.updatedCount }));
+            }
+          } catch (e) {
+            showToast(String(e.message || e), true);
+          } finally {
+            state.applyingServerIds.delete(s.id);
+            state.syncing = false;
+            render();
+          }
+        } }, [el("span", { className: "mh-toggle-thumb" })]) : null]),
       el("div", { className: "mh-cell-actions", role: "cell" }, [
         grouped ? el("button", { className: `mh-btn mh-btn-sm mh-configs-toggle ${expanded ? "mh-btn-soft" : ""}`, "aria-expanded": String(expanded),
           onClick: () => { expanded ? state.expandedGroups.delete(s.name) : state.expandedGroups.add(s.name); render(); } },
@@ -186,7 +256,7 @@ export function renderServersTab(ctx) {
           () => login ? openOAuthConfirmModal(s) : changes.hasChanges ? void applySingleServer(s) : void probeServer(s),
           { className: login ? "mh-btn-warning" : "", busy, glyph: login || pending || changes.hasChanges ? null : "test" }),
         !grouped ? button(t("btnEdit"), () => openServerEditor(s), { glyph: "edit" }) : null,
-        moreMenu(s),
+        moreMenu(s, !grouped && (login || Boolean(pending) || changes.hasChanges)),
       ]),
       pending ? el("div", { className: "mh-oauth-wait-bar" }, [
         el("div", { className: "mh-oauth-wait-copy" }, [

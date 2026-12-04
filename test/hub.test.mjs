@@ -4714,7 +4714,7 @@ test("Figma AI split has no ambiguous client switch and formats JSONC correctly;
 
 test("Figma bilingual buttons and option labels never end in parenthesized counts; CSS retains native responsive tokens",async()=>{
   for(const dict of Object.values(MESSAGES))for(const [key,value] of Object.entries(dict))if(/^(btn|tab|importAction|configEditConfirmSync|configEditOnlyCurrent|autoSyncMcpAll|autoSyncMcpSelected|targetsShowUninstalled|targetsHideUninstalled)/.test(key))assert.doesNotMatch(value,/[（(]\s*(?:\d+|\{count\})\s*[)）]\s*$/,key);
-  const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');assert.match(css,/--mh-bg:\s*#111113/);assert.match(css,/@media\s*\(max-width:\s*768px\)/);assert.match(css,/width:\s*496px/);assert.match(css,/width:\s*176px/);assert.match(css,/height:\s*74px/);
+  const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');assert.match(css,/--mh-bg:\s*#0b1120/);assert.match(css,/--mh-primary:\s*#2563eb/);assert.match(css,/@media\s*\(max-width:\s*768px\)/);assert.match(css,/width:\s*496px/);assert.match(css,/width:\s*176px/);assert.match(css,/height:\s*74px/);
   assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-result:disabled\s*\{\s*opacity:1\s*\}/);
   assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-unselected:disabled\s*\{\s*opacity:\.48\s*\}/);
   assert.match(css,/\.mh-detail-path\s*\{[^}]*overflow-wrap:anywhere;\s*word-break:normal;/);
@@ -5018,13 +5018,13 @@ test("AI detail paths prefer directory-boundary soft breaks without changing cop
   const path=tree.querySelector('.mh-detail-path');assert.equal(path.textContent,target.configPath);assert.equal(path.getAttribute('title'),target.configPath);assert.ok(path.querySelector('wbr'));
 });
 
-test("AI targets preview eight non-builtin MCPs and keep expansion per client", async (t) => {
+test("AI targets list all non-builtin MCP toggle cards per client and preserve path editing", async (t) => {
   const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
   installFixtureDom(t);
   const targets = [40, 9, 8].map((count, index) => ({
     id: String(index), name: `Client ${index + 1}`, detected: true,
     configPath: `C:/Demo/${index}.json`,
-    nativeServers: [{ name: "built-in tool", isBuiltin: true }, ...Array.from({ length: count }, (_, i) => ({ name: `Tool ${i + 1}` }))],
+    nativeServers: [{ name: "built-in tool", isBuiltin: true }, ...Array.from({ length: count }, (_, i) => ({ name: `Tool ${i + 1}`, transport: { type: "stdio" } }))],
   }));
   const root = new FixtureElement("root");
   const abort = new AbortController();
@@ -5036,28 +5036,22 @@ test("AI targets preview eight non-builtin MCPs and keep expansion per client", 
   await findButton(root, "AI Targets").fire("click");
 
   const detail = () => root.querySelector(".mh-client-detail");
-  const chips = () => detail().querySelector(".mh-chips").children.map(chip => chip.textContent);
+  const cards = () => detail().querySelector(".mh-chips").children.map(card => card.querySelector(".mh-target-mcp-name").textContent);
   const select = (index) => root.querySelectorAll(".mh-client-select")[index].fire("click");
-  assert.equal(chips().length, 8);
+  assert.equal(cards().length, 40);
+  assert.ok(!cards().includes("built-in tool"));
   assert.match(detail().textContent, /40 total/);
-  await findButton(detail(), "Show all").fire("click");
-  assert.equal(chips().length, 40);
-  assert.ok(!chips().includes("built-in tool"));
+  assert.equal(root.querySelector(".mh-clients-list").querySelectorAll('[role="switch"]').length, 0);
   await select(1);
-  assert.equal(chips().length, 8);
-  assert.ok(findButton(detail(), "Show all"));
+  assert.equal(cards().length, 9);
   await select(2);
-  assert.equal(chips().length, 8);
-  assert.equal(findButton(detail(), "Show all"), undefined);
+  assert.equal(cards().length, 8);
   await select(0);
-  assert.equal(chips().length, 40);
-  await findButton(detail(), "Show less").fire("click");
-  assert.equal(chips().length, 8);
+  assert.equal(cards().length, 40);
   await findButton(detail(), "Edit Path").fire("click");
   const input = detail().querySelector(".mh-path-input");
   input.value = "C:/Demo/unsaved.json";
   await input.fire("input");
-  await findButton(detail(), "Show all").fire("click");
   assert.equal(detail().querySelector(".mh-path-input").value, "C:/Demo/unsaved.json");
   await findButton(detail(), "Cancel").fire("click");
   assert.equal(detail().querySelector(".mh-detail-path").textContent, targets[0].configPath);
@@ -5139,4 +5133,306 @@ test("Shared header keeps both configuration shortcuts usable across all four mo
     await findButton(dialog(), "取消").fire("click");
     assert.equal(tab().getAttribute("aria-selected"), "true");
   }
+});
+
+test("Enable toggle links with selected AIs, applies OFF/ON immediately without pending Apply, and reverts ON when no AI is selected", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { hub, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  const codexPath = targets.get("codex").configPath;
+  const cursorPath = targets.get("cursor").configPath;
+  await writeConfig(codexPath, '[mcp_servers.demo]\nurl = "https://example.com/demo"\n');
+  await writeConfig(cursorPath, createJsonConfig({ demo: { url: "https://example.com/demo" }, keep: { command: "node" } }));
+  await hub.importFromTarget({ sourceTargetId: "codex" });
+  await hub.importFromTarget({ sourceTargetId: "cursor" });
+  const ov0 = await hub.buildOverview();
+  const demo = ov0.servers.find((s) => s.name === "demo");
+  assert.ok(demo);
+  await hub.setServerTargets({ id: demo.id, targets: ["codex", "cursor"] });
+  await hub.applySingleServer({ id: demo.id });
+
+  const controller = new AbortController();
+  const root = new FixtureElement("root");
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: controller.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke(method, args) {
+      if (method === "overview") return hub.buildOverview();
+      if (method === "servers/set-targets") return hub.setServerTargets(args);
+      if (method === "servers/apply-single") return hub.applySingleServer(args);
+      throw Error(`Unexpected method: ${method}`);
+    } },
+  });
+  t.after(() => { controller.abort(); unmount(); });
+
+  const demoRow = () => root.querySelectorAll(".mh-server-row").find((node) => node.textContent.includes("demo"));
+  const toggleBtn = () => demoRow().querySelector(".mh-toggle-btn");
+  const syncCellBtn = () => demoRow().querySelector(".mh-sync-count");
+  const dialog = () => root.querySelector('[role="dialog"]');
+
+  // Initially ON with 2 synced AIs and no Apply button
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "true");
+  assert.equal(syncCellBtn().textContent, "2 个 AI");
+  assert.equal(findButton(demoRow(), "应用"), undefined);
+
+  // 1. Turning OFF removes immediately from all AIs with no pending Apply button
+  await toggleBtn().fire("click");
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "false");
+  assert.equal(syncCellBtn().textContent, "—");
+  assert.equal(findButton(demoRow(), "应用"), undefined);
+  assert.equal(parseCodexMcpServers(await readFile(codexPath, "utf8")).demo, undefined);
+  assert.equal(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.demo, undefined);
+  assert.ok(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.keep);
+
+  // 2. Clicking ON opens the same server-targets dialog, previews ON while open, and reverts to OFF on Cancel
+  await toggleBtn().fire("click");
+  assert.ok(dialog(), "turning ON should open the synced-AI selection dialog");
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "true");
+  await findButton(dialog(), "取消").fire("click");
+  assert.equal(dialog(), null);
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "false");
+
+  // 3. Clicking ON and applying with 0 AIs selected also reverts to OFF without writing files
+  await toggleBtn().fire("click");
+  assert.ok(dialog());
+  await findButton(dialog(), "应用").fire("click");
+  assert.equal(dialog(), null);
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "false");
+  assert.equal(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.demo, undefined);
+
+  // 4. Clicking ON, selecting Cursor, and applying writes immediately with no pending Apply button
+  await toggleBtn().fire("click");
+  const cursorTile = () => dialog().querySelectorAll(".mh-ai-tile").find((tile) => tile.children[0].textContent === "Cursor");
+  await cursorTile().fire("click");
+  await findButton(dialog(), "应用").fire("click");
+  assert.equal(dialog(), null);
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "true");
+  assert.equal(syncCellBtn().textContent, "1 个 AI");
+  assert.equal(findButton(demoRow(), "应用"), undefined);
+  assert.equal(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.demo.url, "https://example.com/demo");
+  assert.equal(parseCodexMcpServers(await readFile(codexPath, "utf8")).demo, undefined);
+
+  // 5. Clearing all AIs via the synced-AI column automatically turns the toggle OFF
+  await syncCellBtn().fire("click");
+  await findButton(dialog(), "清空").fire("click");
+  await findButton(dialog(), "应用").fire("click");
+  assert.equal(dialog(), null);
+  assert.equal(toggleBtn().getAttribute("aria-checked"), "false");
+  assert.equal(syncCellBtn().textContent, "—");
+  assert.equal(findButton(demoRow(), "应用"), undefined);
+  assert.equal(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.demo, undefined);
+});
+
+test("Auto-Sync selected MCP scope renders unified count bar with Select All / Clear and checkbox tiles", async (t) => {
+  const { installFixtureDom, findButton } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { renderAutoSyncTab } = await import("../page/tabs/autosync.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+  const patches = [];
+  const state = {
+    overview: {
+      targets: [{ id: "codex", name: "Codex", enabled: true }],
+      servers: [
+        { id: "1", name: "context7" },
+        { id: "2", name: "jina" },
+        { id: "3", name: "playwright-extension" },
+      ],
+      features: { autoSyncEnabled: true },
+      autoSync: { enabled: true, mode: "bidirectional", updateScope: "existing-only", mcpScope: "selected", selectedMcpNames: ["context7", "jina"], targetIds: ["codex"] },
+      autoSyncLogs: [],
+    },
+  };
+  let tree;
+  const ctx = {
+    state, t: createTranslator("zh-CN"), managedTargets: () => state.overview.targets,
+    render: () => { tree = renderAutoSyncTab(ctx); }, showToast: () => {},
+    api: { backend: { invoke: async (method, patch) => {
+      if (method === "autosync/set-config") {
+        patches.push(patch);
+        Object.assign(state.overview.autoSync, patch);
+        return state.overview;
+      }
+      return state.overview;
+    } } },
+  };
+  ctx.render();
+  assert.equal(tree.querySelector(".mh-mcp-scope-count").textContent, "已选择 2 / 3 个");
+  assert.equal(tree.querySelectorAll(".mh-mcp-chip").length, 3);
+  assert.equal(tree.querySelectorAll(".mh-mcp-chip").filter((n) => n.classList.contains("is-on")).length, 2);
+  const mcpBar = tree.querySelector(".mh-mcp-scope-bar");
+  await findButton(mcpBar, "清空").fire("click");
+  assert.deepEqual(patches.at(-1), { selectedMcpNames: [] });
+  assert.equal(tree.querySelector(".mh-mcp-scope-count").textContent, "已选择 0 / 3 个");
+  await findButton(tree.querySelector(".mh-mcp-scope-bar"), "全选").fire("click");
+  assert.deepEqual(patches.at(-1), { selectedMcpNames: ["context7", "jina", "playwright-extension"] });
+  assert.equal(tree.querySelector(".mh-mcp-scope-count").textContent, "已选择 3 / 3 个");
+});
+
+test("AI detail MCP toggle cards immediately enable and disable individual MCPs for the selected AI", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { hub, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  const codexPath = targets.get("codex").configPath;
+  const cursorPath = targets.get("cursor").configPath;
+  await writeConfig(codexPath, '[mcp_servers.alpha]\nurl = "https://example.com/alpha"\n');
+  await writeConfig(cursorPath, createJsonConfig({ alpha: { url: "https://example.com/alpha" }, beta: { command: "npx", args: ["-y", "beta"] } }));
+  await hub.importFromTarget({ sourceTargetId: "codex" });
+  await hub.importFromTarget({ sourceTargetId: "cursor" });
+  const ov0 = await hub.buildOverview();
+  const alpha = ov0.servers.find(s => s.name === "alpha");
+  const beta = ov0.servers.find(s => s.name === "beta");
+  await hub.setServerTargets({ id: alpha.id, targets: ["codex", "cursor"] });
+  await hub.applySingleServer({ id: alpha.id });
+  await hub.setServerTargets({ id: beta.id, targets: ["cursor"] });
+  await hub.applySingleServer({ id: beta.id });
+
+  const controller = new AbortController();
+  const root = new FixtureElement("root");
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: controller.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke(method, args) {
+      if (method === "overview") return hub.buildOverview();
+      if (method === "servers/set-targets") return hub.setServerTargets(args);
+      if (method === "servers/apply-single") return hub.applySingleServer(args);
+      throw Error(`Unexpected method: ${method}`);
+    } },
+  });
+  t.after(() => { controller.abort(); unmount(); });
+
+  await findButton(root, "AI 配置").fire("click");
+  // Select Codex
+  const codexBtn = root.querySelectorAll(".mh-client-select").find(b => b.textContent.includes("Codex"));
+  await codexBtn.fire("click");
+
+  const cardFor = (name) => root.querySelectorAll(".mh-target-mcp-card").find(c => c.querySelector(".mh-target-mcp-name").textContent === name);
+  assert.equal(cardFor("alpha").querySelector(".mh-toggle-btn").getAttribute("aria-checked"), "true");
+  assert.equal(cardFor("beta").querySelector(".mh-toggle-btn").getAttribute("aria-checked"), "false");
+  assert.equal(cardFor("beta").querySelector(".mh-target-mcp-type").textContent, "stdio");
+
+  // Toggle beta ON for Codex -> immediately writes beta to Codex without touching Cursor
+  await cardFor("beta").querySelector(".mh-toggle-btn").fire("click");
+  assert.equal(cardFor("beta").querySelector(".mh-toggle-btn").getAttribute("aria-checked"), "true");
+  assert.ok(parseCodexMcpServers(await readFile(codexPath, "utf8")).beta);
+
+  // Toggle alpha OFF for Codex -> removes alpha from Codex while preserving alpha in Cursor
+  await cardFor("alpha").querySelector(".mh-toggle-btn").fire("click");
+  assert.equal(cardFor("alpha").querySelector(".mh-toggle-btn").getAttribute("aria-checked"), "false");
+  assert.equal(parseCodexMcpServers(await readFile(codexPath, "utf8")).alpha, undefined);
+  assert.ok(JSON.parse(await readFile(cursorPath, "utf8")).mcpServers.alpha);
+});
+
+test("Manual auth headers or bearerTokenEnvVar allow direct testing instead of forcing Login, and More menu retains Test connection", async (t) => {
+  const { installFixtureDom, findButton } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { renderServersTab, connectionState, hasManualAuth } = await import("../page/tabs/servers.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+
+  const withHeader = { id: "h1", name: "github", enabled: true, transport: { type: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer ghp_manual" } }, oauthAuthHint: { needsAuth: true, status: 401 }, targets: ["ai"], targetStatuses: { ai: "synced" } };
+  const withEnv = { id: "h2", name: "custom", enabled: true, transport: { type: "http", url: "https://example.com/mcp", bearerTokenEnvVar: "MY_MCP_TOKEN" }, oauthAuthHint: { needsAuth: true, status: 401 }, targets: ["ai"], targetStatuses: { ai: "synced" } };
+  const noAuth = { id: "h3", name: "notion", enabled: true, transport: { type: "http", url: "https://mcp.notion.com/mcp" }, oauthAuthHint: { needsAuth: true, status: 401 }, targets: ["ai"], targetStatuses: { ai: "synced" } };
+
+  assert.equal(hasManualAuth(withHeader), true);
+  assert.equal(hasManualAuth(withEnv), true);
+  assert.equal(hasManualAuth(noAuth), false);
+  // Manual auth cards stay testable (Untested -> Test button), not forced to Login
+  assert.equal(connectionState(withHeader, null, true).key, "statusUntested");
+  assert.equal(connectionState(withEnv, null, true).key, "statusUntested");
+  assert.equal(connectionState(noAuth, null, true).key, "statusLogin");
+  // Live probe OK always overrides stale URL oauthAuthHint
+  assert.equal(connectionState(withHeader, { ok: true }, true).key, "statusConnected");
+  assert.equal(connectionState(noAuth, { ok: true }, true).key, "statusConnected");
+  // Live 401 probe on manual auth transitions accurately to Login
+  assert.equal(connectionState(withHeader, { ok: false, needsAuth: true }, true).key, "statusLogin");
+
+  const probed = [];
+  const state = {
+    overview: { features: { oauthEnabled: true }, servers: [withHeader, noAuth] },
+    selectedServerIds: new Set(), expandedGroups: new Set(), statusFilter: "all", transportFilter: "all", search: "",
+    probes: {}, probingIds: new Set(), applyingServerIds: new Set(), oauthPendingById: {}, openMoreId: "h3",
+  };
+  let tree;
+  const ctx = {
+    state, t: createTranslator("zh-CN"), managedTargets: () => [{ id: "ai" }],
+    render: () => { tree = renderServersTab(ctx); },
+    probeServer: (s) => { probed.push(s.id); }, openOAuthConfirmModal: () => {}, openServerEditor: () => {}, openCloneServerModal: () => {},
+  };
+  ctx.render();
+  const rows = tree.querySelectorAll(".mh-server-row");
+  assert.ok(findButton(rows[0], "测试"), "manual-auth row shows Test button directly");
+  assert.equal(findButton(rows[0], "登录"), undefined);
+  assert.ok(findButton(rows[1], "登录"), "unauthenticated row shows Login CTA");
+  const testMenuItem = findButton(rows[1].querySelector(".mh-more-menu"), "测试连接");
+  assert.ok(testMenuItem, "More menu always keeps Test connection even when row CTA is Login");
+  await testMenuItem.fire("click");
+  assert.deepEqual(probed, ["h3"]);
+
+  // Verify probeMcpServer attaches bearerTokenEnvVar from process.env
+  let seenAuth = "";
+  const srv = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization || "";
+    req.resume();
+    req.on("end", () => {
+      if (seenAuth === "Bearer env-secret-123") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", serverInfo: { name: "ok" } } }));
+      } else {
+        res.writeHead(401);
+        res.end("Unauthorized");
+      }
+    });
+  });
+  const port = await listenSafePort(srv);
+  const prevEnv = process.env.MCP_HUB_TEST_BEARER_TOKEN;
+  process.env.MCP_HUB_TEST_BEARER_TOKEN = "env-secret-123";
+  try {
+    const res = await probeMcpServer({ transport: { type: "http", url: `http://127.0.0.1:${port}/mcp`, bearerTokenEnvVar: "MCP_HUB_TEST_BEARER_TOKEN" } });
+    assert.equal(res.ok, true);
+    assert.equal(seenAuth, "Bearer env-secret-123");
+  } finally {
+    if (prevEnv === undefined) delete process.env.MCP_HUB_TEST_BEARER_TOKEN;
+    else process.env.MCP_HUB_TEST_BEARER_TOKEN = prevEnv;
+    srv.close();
+  }
+});
+
+test("Individual MCP test shows live spinner + Testing status while probing and emits clear result toasts", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const overview = {
+    targets: [{ id: "ai", name: "Codex", enabled: true }],
+    servers: [
+      { id: "s1", name: "local-tool", enabled: true, transport: { type: "stdio", command: "node" }, targets: ["ai"], targetStatuses: { ai: "synced" } },
+      { id: "s2", name: "remote-fail", enabled: true, transport: { type: "http", url: "https://example.com/mcp" }, targets: ["ai"], targetStatuses: { ai: "synced" } },
+    ],
+  };
+  let resolveProbe;
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: abort.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async (method, args) => {
+        if (method === "overview") return overview;
+        assert.equal(method, "servers/probe");
+        return new Promise((resolve) => { resolveProbe = (res) => resolve(res); });
+      },
+    },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+
+  const row = (name) => root.querySelectorAll(".mh-server-row").find((r) => r.textContent.includes(name));
+  // 1. Trigger probe on stdio server -> live spinner + Testing status
+  findButton(row("local-tool"), "测试").fire("click");
+  await new Promise((r) => setImmediate(r));
+  assert.ok(findButton(row("local-tool"), "测试").querySelector(".mh-spinner"), "button displays spinner while probing");
+  assert.match(row("local-tool").querySelector(".mh-cell-status").textContent, /测试中/);
+  resolveProbe({ ok: true, kind: "stdio" });
+  await new Promise((r) => setImmediate(r));
+  assert.match(root.querySelector(".mh-toast-wrap").textContent, /local-tool 本地路径正常/);
+
+  // 2. Trigger probe on remote server -> failure toast
+  findButton(row("remote-fail"), "测试").fire("click");
+  await new Promise((r) => setImmediate(r));
+  resolveProbe({ ok: false, error: "Timeout after 4000ms" });
+  await new Promise((r) => setImmediate(r));
+  assert.match(root.querySelector(".mh-toast-wrap").textContent, /remote-fail 测试失败：连接超时 · 4 秒/);
 });

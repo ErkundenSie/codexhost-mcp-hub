@@ -1,10 +1,13 @@
-/** Client master/detail view; all native editing and custom-path actions stay on real APIs. */
+/** Client master/detail view; all native editing, per-AI MCP toggles, and custom-path actions stay on real APIs. */
 import { el, icon, pathText } from "../dom.mjs";
-
-const MCP_PREVIEW_LIMIT = 8;
 
 export function targetFormat(target) {
   return target.format === "codex-toml" ? "TOML" : target.format?.endsWith("-yaml") ? "YAML" : /vscode|zed|jsonc/.test(target.format || "") ? "JSONC" : "JSON";
+}
+function formatMcpTransport(transport) {
+  const raw = String(transport?.type || "").toLowerCase();
+  if (!raw) return "";
+  return raw === "stdio" ? "stdio" : raw.toUpperCase();
 }
 export function renderTargetsTab(ctx) {
   const { state, api, t, render, showToast, sortedTargets } = ctx;
@@ -58,10 +61,74 @@ export function renderTargetsTab(ctx) {
   if (!selected) return el("div", { className: layoutClass }, [list]);
   const tg = selected;
   const editing = state.editingTargetPathId === tg.id;
-  const nativeServers = (tg.nativeServers || []).filter(ns => !ns.isBuiltin);
-  const canExpand = nativeServers.length > MCP_PREVIEW_LIMIT;
-  const expanded = canExpand && state.expandedTargetMcpIds.has(tg.id);
-  const visibleServers = expanded ? nativeServers : nativeServers.slice(0, MCP_PREVIEW_LIMIT);
+  const managedIds = new Set(detected.map(x => x.id));
+  const hubServers = (state.overview?.servers ?? [])
+    .filter(s => !s.isBuiltin)
+    .sort((a, b) => a.name.localeCompare(b.name) || (a.alias || "").localeCompare(b.alias || ""));
+  const nameCounts = new Map();
+  for (const s of hubServers) nameCounts.set(s.name, (nameCounts.get(s.name) || 0) + 1);
+  const hubNameSet = new Set(hubServers.map(s => s.name.toLowerCase()));
+  const nativeOnly = (tg.nativeServers || []).filter(ns => !ns.isBuiltin && !hubNameSet.has(ns.name.toLowerCase()));
+  const mcpItems = [
+    ...hubServers.map(s => ({
+      id: s.id,
+      label: (nameCounts.get(s.name) || 0) > 1 ? `${s.name} · ${s.alias || t("variantDefaultLabel")}` : s.name,
+      transportLabel: formatMcpTransport(s.transport),
+      isOn: s.enabled !== false && ((s.targets ?? []).includes(tg.id) || s.targetStatuses?.[tg.id] === "synced"),
+      server: s,
+      unmanaged: false,
+    })),
+    ...nativeOnly.map(ns => ({
+      id: `native:${ns.name}`,
+      label: ns.name,
+      transportLabel: formatMcpTransport(ns.transport),
+      isOn: ns.enabled !== false,
+      server: null,
+      unmanaged: true,
+    })),
+  ];
+
+  async function toggleTargetMcp(server, enable) {
+    if (state.applyingServerIds?.has(server.id) || state.syncing) return;
+    state.applyingServerIds?.add(server.id);
+    state.syncing = true;
+    render();
+    try {
+      if (enable) {
+        const siblings = hubServers.filter(o => o.id !== server.id && o.name === server.name && (o.targets ?? []).includes(tg.id));
+        for (const sib of siblings) {
+          const sibNext = (sib.targets ?? []).filter(tid => tid !== tg.id);
+          const sibActive = sibNext.some(tid => managedIds.has(tid));
+          await api.backend.invoke("servers/set-targets", { id: sib.id, targets: sibNext, autoEnable: sibActive, enabled: sibActive });
+        }
+      }
+      const nextSet = new Set(server.targets ?? []);
+      if (enable) nextSet.add(tg.id);
+      else nextSet.delete(tg.id);
+      const nextTargets = [...nextSet];
+      const hasActive = nextTargets.some(tid => managedIds.has(tid));
+      state.overview = await api.backend.invoke("servers/set-targets", {
+        id: server.id,
+        targets: nextTargets,
+        autoEnable: enable || hasActive,
+        enabled: enable ? true : hasActive,
+      });
+      const res = await api.backend.invoke("servers/apply-single", { id: server.id });
+      state.overview = res.overview;
+      if (res.errorCount > 0) {
+        showToast(t("syncPartialErr", { count: res.errorCount }), true);
+      } else if (res.updatedCount > 0) {
+        showToast(t("syncDone", { count: res.updatedCount }));
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.applyingServerIds?.delete(server.id);
+      state.syncing = false;
+      render();
+    }
+  }
+
   const chipsId = `target-mcp-${tg.id}`;
   const pathInput = editing ? el("input", { className: "mh-input mh-path-input", value: state.editingTargetPathDraft ?? tg.configPath,
     onInput: e => { state.editingTargetPathDraft = e.target.value; },
@@ -74,7 +141,6 @@ export function renderTargetsTab(ctx) {
         tg.custom && !editing ? el("button", { className: "mh-btn-link mh-target-delete", text: t("targetDeleteCustom"),
           onClick: () => void run("targets/custom-remove", { targetId: tg.id }, () => {
             state.selectedTargetId = null;
-            state.expandedTargetMcpIds.delete(tg.id);
           }) }) : null,
       ]),
       tg.error ? el("div", { className: "mh-hint-box mh-text-danger", text: tg.error }) : null,
@@ -90,19 +156,31 @@ export function renderTargetsTab(ctx) {
         ])]) : el("div", { className: "mh-detail-path", title: tg.configPath }, pathText(tg.configPath)),
       ]),
       el("div", { className: "mh-detail-section mh-detail-section-head" }, [el("span", { text: t("configFormat") }), el("strong", { text: targetFormat(tg) })]),
-      el("div", { className: "mh-detail-section" }, [
-        el("div", { className: "mh-detail-section-head" }, [el("span", { text: t("currentMcp") }), el("span", { text: t("targetMcpCount", { count: nativeServers.length }) })]),
-        el("div", { className: `mh-chips mh-target-chips${expanded ? " is-expanded" : ""}`, id: chipsId,
-          tabindex: expanded ? 0 : undefined, role: expanded ? "region" : undefined, "aria-label": expanded ? t("currentMcp") : undefined,
-          "data-scroll-region": expanded ? chipsId : undefined },
-          visibleServers.map(ns => el("span", { className: "mh-tag", title: ns.managed ? undefined : t("badgeUnmanaged"), text: ns.name }))),
-        canExpand ? el("button", { className: "mh-btn-link mh-target-chips-toggle", text: t(expanded ? "targetMcpShowLess" : "targetMcpShowAll"),
-          "aria-controls": chipsId, "aria-expanded": String(expanded), "data-keep-focus": `target-mcp-toggle-${tg.id}`,
-          onClick: () => {
-            if (expanded) state.expandedTargetMcpIds.delete(tg.id);
-            else state.expandedTargetMcpIds.add(tg.id);
-            render();
-          } }) : null,
+      el("div", { className: "mh-detail-section mh-target-mcp-section" }, [
+        el("div", { className: "mh-detail-section-head mh-target-mcp-head" }, [
+          el("span", { text: `${t("currentMcp")} (${t("targetMcpCount", { count: mcpItems.length })})` }),
+        ]),
+        mcpItems.length === 0
+          ? el("div", { className: "mh-row-sub", text: "—" })
+          : el("div", { className: "mh-chips mh-target-chips", id: chipsId, "data-scroll-region": chipsId },
+              mcpItems.map(item => {
+                const busy = Boolean(item.server && (state.applyingServerIds?.has(item.server.id) || state.syncing));
+                return el("div", { className: `mh-target-mcp-card ${item.isOn ? "is-on" : ""}`, title: item.unmanaged ? `${item.label} · ${t("badgeUnmanaged")}` : item.label }, [
+                  el("div", { className: "mh-target-mcp-meta" }, [
+                    el("span", { className: "mh-target-mcp-name", text: item.label }),
+                    item.transportLabel ? el("span", { className: "mh-target-mcp-type", text: item.transportLabel }) : null,
+                  ]),
+                  el("button", {
+                    className: `mh-toggle-btn ${item.isOn ? "is-on" : ""}`,
+                    role: "switch",
+                    "aria-checked": String(item.isOn),
+                    "aria-label": `${item.label} · ${tg.name}`,
+                    disabled: item.unmanaged || busy,
+                    title: item.unmanaged ? t("badgeUnmanaged") : undefined,
+                    onClick: item.server ? () => toggleTargetMcp(item.server, !item.isOn) : undefined,
+                  }, [el("span", { className: "mh-toggle-thumb" })]),
+                ]);
+              })),
       ]),
     ]),
     el("div", { className: "mh-client-detail-footer" }, [

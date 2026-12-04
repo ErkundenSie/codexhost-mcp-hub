@@ -165,6 +165,11 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
       ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {}),
       ...(t.headers ?? {}),
     };
+    const envVarName = typeof t.bearerTokenEnvVar === "string" ? t.bearerTokenEnvVar.trim() : "";
+    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization" && String(headers[k] ?? "").trim());
+    if (envVarName && !hasAuth && process.env[envVarName]) {
+      headers.Authorization = `Bearer ${String(process.env[envVarName]).trim()}`;
+    }
     const initPayload = JSON.stringify({
       jsonrpc: "2.0",
       id: 1,

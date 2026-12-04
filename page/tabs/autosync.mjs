@@ -308,23 +308,54 @@ export function renderAutoSyncTab(ctx) {
       cfg.mcpScope === "selected"
         ? uniqueMcpNames.length === 0
           ? el("div", { className: "mh-row-sub", style: "margin-top:8px", text: t("autoSyncMcpEmpty") })
-          : el(
-              "div",
-              { className: "mh-mcp-chips" },
-              uniqueMcpNames.map((name) => {
-                const active = selectedMcpSet.has(name);
-                return el("button", {
-                  className: `mh-mcp-chip ${active ? "is-on" : ""}`,
-                  text: `${active ? "✓ " : ""}${name}`,
-                  onClick: () => {
-                    const next = active
-                      ? [...selectedMcpSet].filter((x) => x !== name)
-                      : [...selectedMcpSet, name];
-                    void patchConfig({ selectedMcpNames: next });
-                  },
-                });
-              }),
-            )
+          : el("div", { className: "mh-mcp-picker" }, [
+              el("div", { className: "mh-mcp-scope-bar" }, [
+                el("span", {
+                  className: "mh-mcp-scope-count",
+                  text: t("selectedTargetCount", {
+                    count: uniqueMcpNames.filter((n) => selectedMcpSet.has(n)).length,
+                    total: uniqueMcpNames.length,
+                  }),
+                }),
+                el("div", { className: "mh-actions" }, [
+                  el("button", {
+                    className: "mh-btn-link",
+                    text: t("btnSelectAll"),
+                    onClick: () => patchConfig({ selectedMcpNames: [...uniqueMcpNames] }),
+                  }),
+                  el("button", {
+                    className: "mh-btn-link",
+                    text: t("btnSelectNone"),
+                    onClick: () => patchConfig({ selectedMcpNames: [] }),
+                  }),
+                ]),
+              ]),
+              el(
+                "div",
+                { className: "mh-mcp-chips" },
+                uniqueMcpNames.map((name) => {
+                  const active = selectedMcpSet.has(name);
+                  return el(
+                    "button",
+                    {
+                      className: `mh-mcp-chip ${active ? "is-on" : ""}`,
+                      "aria-pressed": String(active),
+                      title: name,
+                      onClick: () => {
+                        const next = active
+                          ? [...selectedMcpSet].filter((x) => x !== name)
+                          : [...selectedMcpSet, name];
+                        void patchConfig({ selectedMcpNames: next });
+                      },
+                    },
+                    [
+                      el("span", { className: "mh-mcp-chip-box", "aria-hidden": "true", text: active ? "✓" : "" }),
+                      el("span", { className: "mh-mcp-chip-label", text: name }),
+                    ],
+                  );
+                }),
+              ),
+            ])
         : null,
     ]),
   ]);

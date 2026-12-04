@@ -7,7 +7,7 @@
 
 import { createTranslator } from "../shared/i18n.mjs";
 import { toStandardMcpJson } from "../shared/models.mjs";
-import { el, formatKvLines, svgEl, icon } from "./dom.mjs";
+import { brandIcon, el, formatKvLines, svgEl, icon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderAutoSyncTab } from "./tabs/autosync.mjs";
 import { renderProjectAndBackupsTab } from "./tabs/project-backups.mjs";
@@ -30,7 +30,6 @@ export async function mount(root, api) {
     showUninstalledTargets: false,
     editingTargetPathId: null,
     editingTargetPathDraft: null,
-    expandedTargetMcpIds: new Set(),
     loading: true,
     syncing: false,
     applyingServerIds: new Set(),
@@ -475,10 +474,23 @@ export async function mount(root, api) {
       render();
     }
     const result = await pending;
-    if (showResult && Array.isArray(result?.tools) && result.tools.length > 0) {
-      state.expandedToolIds.add(server.id);
-      state.modal = { type: "test-result", serverId: server.id };
-      render();
+    if (showResult && !api.signal.aborted) {
+      if (result?.ok) {
+        if (Array.isArray(result.tools) && result.tools.length > 0) {
+          showToast(t("toastProbeOkTools", { name: server.name, count: result.tools.length }));
+          state.expandedToolIds.add(server.id);
+          state.modal = { type: "test-result", serverId: server.id };
+          render();
+        } else {
+          showToast(t(server.transport?.type === "stdio" ? "toastProbePathOk" : "toastProbeOk", { name: server.name }));
+        }
+      } else if (result?.needsAuth) {
+        showToast(t("toastProbeAuth", { name: server.name }), true);
+      } else {
+        const timeout = result?.error?.match(/^Timeout after (\d+)ms$/);
+        const reason = timeout ? t("connectionTimeout", { seconds: Number(timeout[1]) / 1000 }) : result?.error || t("statusFailed");
+        showToast(t("toastProbeFail", { name: server.name, error: reason }), true);
+      }
     }
     return result;
   }
@@ -753,7 +765,7 @@ export async function mount(root, api) {
     const addLabel = t("btnAddUnified").replace(/^\+\s*/, "");
     return el("div", { className: "mh-header" }, [
       el("div", { className: "mh-brand" }, [
-        el("span", { className: "mh-logo" }, [icon("code", 26)]),
+        el("span", { className: "mh-logo" }, [brandIcon(44)]),
         el("div", { className: "mh-title-wrap" }, [
           el("h1", { text: t("appTitle") }),
           el("p", { className: "mh-subtitle", text: t("appSubtitle") }),

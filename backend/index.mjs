@@ -830,7 +830,7 @@ export function createHubController({
     });
   }
 
-  async function setServerTargets({ id, targets, autoEnable = true }) {
+  async function setServerTargets({ id, targets, autoEnable = true, enabled }) {
     return serialize(async () => {
       const state = await store.load();
       const server = state.servers.find((s) => s.id === id);
@@ -839,7 +839,11 @@ export function createHubController({
         ? [...new Set(targets.map((x) => String(x).trim()).filter(Boolean))]
         : [];
       server.targets = nextTargets;
-      if (autoEnable && nextTargets.length > 0 && !server.enabled) {
+      if (typeof enabled === "boolean") {
+        server.enabled = enabled && nextTargets.length > 0;
+      } else if (nextTargets.length === 0) {
+        server.enabled = false;
+      } else if (autoEnable && !server.enabled) {
         server.enabled = true;
       }
       server.updatedAt = new Date().toISOString();
@@ -1071,6 +1075,9 @@ export function createHubController({
           } else if (mode === "remove") {
             currentTargets.delete(target.id);
             server.targets = [...currentTargets];
+            if (!server.targets.some((tid) => scanById.get(tid)?.enabled)) {
+              server.enabled = false;
+            }
             server.updatedAt = now;
             if (
               native &&

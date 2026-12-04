@@ -5,7 +5,7 @@
     "en": "MCP Sync Hub",
     "zh-CN": "MCP 统一中心"
   },
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": {
     "en": "Unified MCP manager for 24 built-in local AI targets, with native config editing, confirmed cross-AI sync, portable VS Code paths, OAuth multi-account sign-in, and real-time sync.",
     "zh-CN": "面向 24 个内置本机 AI 配置目标的 MCP 统一管理中心：支持原生配置编辑、确认后跨 AI 同步、VS Code 路径变量、多账户 OAuth 登录与实时同步。"
