@@ -29,7 +29,8 @@ export async function mount(root, api) {
     openMoreId: null,
     showUninstalledTargets: false,
     editingTargetPathId: null,
-    showCustomTargetForm: false,
+    editingTargetPathDraft: null,
+    expandedTargetMcpIds: new Set(),
     loading: true,
     syncing: false,
     applyingServerIds: new Set(),
@@ -39,7 +40,8 @@ export async function mount(root, api) {
     projectScan: null,
     projectFormats: new Set(["project-mcp-json"]),
     probes: {},
-    probingIds: new Set(),
+    probingIds: new Map(),
+    batchProbe: null,
     expandedToolIds: new Set(),
     activeVariantByName: {},
     oauthStartingIds: new Set(),
@@ -145,7 +147,7 @@ export async function mount(root, api) {
     if (api.signal.aborted || oauthPollTimers.has(serverId)) return;
     let inFlight = false;
     const timer = setInterval(async () => {
-      if (api.signal.aborted || inFlight) return;
+      if (api.signal.aborted || inFlight || state.oauthBusyIds.has(serverId)) return;
       if (!state.oauthPendingById[serverId]) {
         stopOAuthPolling(serverId);
         return;
@@ -153,6 +155,7 @@ export async function mount(root, api) {
       inFlight = true;
       try {
         const res = await api.backend.invoke("oauth/status", { id: serverId });
+        if (api.signal.aborted || !state.oauthPendingById[serverId] || state.oauthBusyIds.has(serverId)) return;
         const status = res?.pending?.status;
         if (status === "completed") {
           stopOAuthPolling(serverId);
@@ -162,7 +165,7 @@ export async function mount(root, api) {
           const fresh = (state.overview?.servers ?? []).find((s) => s.id === serverId);
           if (fresh) {
             openOAuthSyncModal(fresh, true);
-            void probeServer(fresh);
+            void probeServer(fresh, { showResult: false });
           }
           return;
         }
@@ -450,29 +453,64 @@ export async function mount(root, api) {
     }
   }
 
-  async function probeServer(server) {
-    state.probingIds.add(server.id);
+  async function probeServer(server, { showResult = true } = {}) {
+    let pending = state.probingIds.get(server.id);
+    if (!pending) {
+      pending = Promise.resolve().then(async () => {
+        try {
+          state.probes[server.id] = await api.backend.invoke("servers/probe", { id: server.id });
+        } catch (err) {
+          state.probes[server.id] = {
+            ok: false,
+            kind: server.transport?.type || "http",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          state.probingIds.delete(server.id);
+          render();
+        }
+        return state.probes[server.id];
+      });
+      state.probingIds.set(server.id, pending);
+      render();
+    }
+    const result = await pending;
+    if (showResult && Array.isArray(result?.tools) && result.tools.length > 0) {
+      state.expandedToolIds.add(server.id);
+      state.modal = { type: "test-result", serverId: server.id };
+      render();
+    }
+    return result;
+  }
+
+  async function probeSelectedServers(queue) {
+    if (state.batchProbe) return;
+    if (!queue.length) return;
+    const progress = { total: queue.length, completed: 0, failed: 0, ids: new Set(queue.map(server => server.id)) };
+    state.batchProbe = progress;
     render();
-    try {
-      const res = await api.backend.invoke("servers/probe", { id: server.id });
-      state.probes[server.id] = res;
-      if (Array.isArray(res?.tools) && res.tools.length > 0) {
-        state.expandedToolIds.add(server.id);
-        state.modal = { type: "test-result", serverId: server.id };
+    let next = 0;
+    const worker = async () => {
+      while (next < queue.length && !api.signal.aborted) {
+        const result = await probeServer(queue[next++], { showResult: false });
+        progress.completed++;
+        if (!result?.ok) progress.failed++;
+        render();
       }
-    } catch (err) {
-      state.probes[server.id] = {
-        ok: false,
-        kind: server.transport?.type || "http",
-        error: err instanceof Error ? err.message : String(err),
-      };
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+      if (!api.signal.aborted) showToast(t("batchTestDone", {
+        passed: progress.completed - progress.failed, failed: progress.failed,
+      }), progress.failed > 0);
     } finally {
-      state.probingIds.delete(server.id);
+      state.batchProbe = null;
       render();
     }
   }
 
   async function startOAuthLogin(server) {
+    if (state.oauthStartingIds.has(server.id) || state.oauthPendingById[server.id]) return;
     state.oauthStartingIds.add(server.id);
     render();
     try {
@@ -529,14 +567,19 @@ export async function mount(root, api) {
   }
 
   async function cancelOAuthLogin(server) {
-    stopOAuthPolling(server.id);
-    delete state.oauthPendingById[server.id];
+    if (state.oauthBusyIds.has(server.id)) return;
+    state.oauthBusyIds.add(server.id);
     render();
     try {
       await api.backend.invoke("oauth/cancel", { id: server.id });
+      stopOAuthPolling(server.id);
+      delete state.oauthPendingById[server.id];
       showToast(t("oauthToastCancelled", { name: server.name }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.oauthBusyIds.delete(server.id);
+      render();
     }
   }
 
@@ -710,13 +753,13 @@ export async function mount(root, api) {
     const addLabel = t("btnAddUnified").replace(/^\+\s*/, "");
     return el("div", { className: "mh-header" }, [
       el("div", { className: "mh-brand" }, [
-        el("span", { className: "mh-logo" }, [icon("code", 21)]),
+        el("span", { className: "mh-logo" }, [icon("code", 26)]),
         el("div", { className: "mh-title-wrap" }, [
           el("h1", { text: t("appTitle") }),
           el("p", { className: "mh-subtitle", text: t("appSubtitle") }),
         ]),
       ]),
-      el("div", { className: "mh-actions mh-header-actions" }, state.tab === "servers" ? [
+      el("div", { className: "mh-actions mh-header-actions" }, [
         el(
           "button",
           {
@@ -734,27 +777,27 @@ export async function mount(root, api) {
           },
           [makePlusIcon(), el("span", { text: addLabel })],
         ),
-      ] : state.tab === "targets" ? [el("button", {
-        className: "mh-btn mh-btn-primary", text: t("btnAddCustomTargetShort"),
-        onClick: () => { state.showCustomTargetForm = !state.showCustomTargetForm; render(); },
-      })] : []),
+      ]),
     ]);
   }
 
   function renderTabs() {
     const autoSyncFeatureOn = state.overview?.features?.autoSyncEnabled !== false;
     const autoSyncOn = autoSyncFeatureOn && Boolean(state.overview?.autoSync?.enabled);
+    const hasSyncStatus = !autoSyncFeatureOn || typeof state.overview?.autoSync?.enabled === "boolean";
+    const lastSyncedAt = state.overview?.summary?.lastSyncedAt;
+    const lastSync = lastSyncedAt ? new Date(lastSyncedAt) : null;
     const tabs = [
-      ["servers", t("tabServers"), false],
-      ["targets", t("tabTargets"), false],
-      ["autosync", t("tabAutoSync"), autoSyncOn],
-      ["project-backups", t("tabProjectBackups"), false],
+      ["servers", t("tabServers"), "package"],
+      ["targets", t("tabTargets"), "layers"],
+      ["autosync", t("tabAutoSync"), "sync"],
+      ["project-backups", t("tabProjectBackups"), "database"],
     ];
     return el("div", { className: "mh-nav-bar" }, [
       el(
         "div",
         { className: "mh-seg-tabs", role: "tablist" },
-        tabs.map(([id, label, showLiveDot]) =>
+        tabs.map(([id, label, glyph]) =>
           el(
             "button",
             {
@@ -768,12 +811,25 @@ export async function mount(root, api) {
               },
             },
             [
-              id === "autosync" ? el("span", { className: `mh-live-dot ${showLiveDot ? "" : "is-off"}` }) : null,
+              icon(glyph, 16),
               el("span", { text: label }),
             ],
           ),
         ),
       ),
+      hasSyncStatus ? el("div", { className: "mh-nav-sync" }, [
+        el("span", {
+          className: `mh-status-pill ${autoSyncOn ? "is-ok" : "is-muted"}`,
+          title: t(autoSyncOn ? "navAutoSyncOn" : "navAutoSyncOff"),
+        }, [
+          el("span", { className: "mh-dot" }),
+          t("navAutoSync"),
+        ]),
+        lastSync && !Number.isNaN(lastSync.getTime()) ? el("time", {
+          datetime: lastSync.toISOString(),
+          text: t("navLastSync", { time: lastSync.toLocaleString(state.locale, { dateStyle: "short", timeStyle: "short" }) }),
+        }) : null,
+      ]) : null,
     ]);
   }
 
@@ -791,6 +847,7 @@ export async function mount(root, api) {
     applySingleServer,
     revertSingleServer,
     probeServer,
+    probeSelectedServers,
     startOAuthLogin,
     cancelOAuthLogin,
     refreshOAuthToken,
@@ -835,13 +892,18 @@ export async function mount(root, api) {
     }
   }
 
+  const panelScroll = new Map();
   let lastRenderedModal = null;
+
   function render() {
     if (api.signal.aborted) return;
     const focusInfo = captureFocusState();
-    const scrollInfo = lastRenderedModal === state.modal
-      ? [...rootEl.querySelectorAll("[data-scroll-region]")].map(node => ({ key: node.getAttribute("data-scroll-region"), top: node.scrollTop }))
-      : [];
+    const modalScroll = new Map();
+    for (const node of rootEl.querySelectorAll("[data-scroll-region]")) {
+      const key = node.getAttribute("data-scroll-region");
+      if (node.closest(".mh-shell")) panelScroll.set(key, node.scrollTop);
+      else if (lastRenderedModal === state.modal) modalScroll.set(key, node.scrollTop);
+    }
 
     let bodyContent;
     if (state.tab === "servers") bodyContent = renderServersTab(ctx);
@@ -860,8 +922,9 @@ export async function mount(root, api) {
     rootEl.replaceChildren(...(modalEl ? [shell, modalEl] : [shell]));
     lastRenderedModal = state.modal;
     for (const node of rootEl.querySelectorAll("[data-scroll-region]")) {
-      const previous = scrollInfo.find(item => item.key === node.getAttribute("data-scroll-region"));
-      if (previous) node.scrollTop = previous.top;
+      const positions = node.closest(".mh-shell") ? panelScroll : modalScroll;
+      const top = positions.get(node.getAttribute("data-scroll-region"));
+      if (top) node.scrollTop = top;
     }
     toastContainer = null;
     renderToasts();

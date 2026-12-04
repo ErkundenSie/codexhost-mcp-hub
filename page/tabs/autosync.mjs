@@ -129,7 +129,13 @@ export function renderAutoSyncTab(ctx) {
           : null,
       ]),
       el("div", { className: "mh-as-field-group" }, [
-        el("div", { className: "mh-as-field-label", text: t("autoSyncScopeLabel") }),
+        el("div", { className: "mh-as-field-label mh-field-with-help" }, [
+          el("span", { text: t("autoSyncScopeLabel") }),
+          el("details", { className: "mh-scope-help", onKeydown: e => { if (e.key === "Escape") e.currentTarget.open = false; } }, [
+            el("summary", { "aria-label": t("autoSyncScopeLabel"), title: t("autoSyncScopeHelp"), text: "?" }),
+            el("div", { className: "mh-scope-help-text", text: t("autoSyncScopeHelp") }),
+          ]),
+        ]),
         el("div", { className: "mh-as-opt-grid" }, [
           el(
             "button",

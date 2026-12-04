@@ -386,6 +386,20 @@ export function createHubController({
     return null;
   }
 
+  function getNativeOwnerId(state, target, native) {
+    if (!native) return null;
+    const ownerId = getManagedOwnerId(state, target.id, native.name);
+    if (ownerId && state.servers.some((server) => server.id === ownerId)) return ownerId;
+    // Older state may contain overlapping claims without an explicit owner.
+    // Keep one stable matching owner until the user applies a different variant.
+    return state.servers.find((server) =>
+      server.enabled && server.targets?.includes(target.id) &&
+      resolveTargetServerName(server.name, target) === native.name &&
+      transportSignature(resolveTransportForTarget(server.transport, target, home)) ===
+        transportSignature(native.transport),
+    )?.id ?? null;
+  }
+
   function setManagedOwner(state, targetId, serverName, serverId) {
     state.managedOwnersByTarget ??= {};
     state.managedOwnersByTarget[targetId] ??= {};
@@ -436,6 +450,14 @@ export function createHubController({
       oauth.cancelLogin(id);
       await oauth.deleteCardToken(id);
     }
+  }
+
+  async function confirmTargetOwner(state, targetScan, nativeName, server, wroteConfig) {
+    const native = targetScan.nativeServers.find((s) => s.name === nativeName);
+    if (wroteConfig || getNativeOwnerId(state, targetScan, native) !== server.id) {
+      await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, targetScan.id));
+    }
+    setManagedOwner(state, targetScan.id, nativeName, server.id);
   }
 
   function buildImportCandidates(state, targets) {
@@ -597,6 +619,7 @@ export function createHubController({
           } else if (
             transportSignature(native.transport) !== transportSignature(effectiveTransport) ||
             native.enabled === false ||
+            getNativeOwnerId(state, tg, native) !== s.id ||
             legacyOwnedByMe
           ) {
             targetStatuses[tg.id] = "pending-update";
@@ -851,9 +874,8 @@ export function createHubController({
           nativeName !== server.name
             ? targetScan.nativeServers.find((ns) => ns.name === server.name)
             : null;
-        const legacyOwned = Boolean(
-          legacyNative && getManagedOwnerId(state, target.id, server.name) === server.id,
-        );
+        const legacyOwnerId = nativeName !== server.name ? getManagedOwnerId(state, target.id, server.name) : null;
+        const legacyOwned = Boolean(legacyNative && legacyOwnerId === server.id);
         const ownerId = getManagedOwnerId(state, target.id, nativeName);
         const desired = server.enabled && Array.isArray(server.targets) && server.targets.includes(target.id);
         const siblingWantsTarget = state.servers.some(
@@ -864,6 +886,13 @@ export function createHubController({
             Array.isArray(other.targets) &&
             other.targets.includes(target.id),
         );
+
+        if (targetScan.error) {
+          if (desired || (!siblingWantsTarget && (ownerId === server.id || legacyOwnerId === server.id))) {
+            results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
+          }
+          continue;
+        }
 
         let action = "unchanged";
         if (desired) {
@@ -888,13 +917,13 @@ export function createHubController({
           action = "remove";
         }
 
-        if (action === "unchanged") continue;
-        if (targetScan.error) {
-          results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
-          continue;
-        }
+        if (action === "unchanged" && !desired) continue;
 
         try {
+          if (action === "unchanged") {
+            await confirmTargetOwner(state, targetScan, nativeName, server, false);
+            continue;
+          }
           if (targetScan.exists) {
             await backupTargetIfNeeded(target, autoBackup);
           }
@@ -910,8 +939,7 @@ export function createHubController({
           } else {
             const removals = legacyOwned ? [server.name] : [];
             await writeTargetSafe(target, { [nativeName]: effectiveServer }, removals);
-            await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, target.id));
-            setManagedOwner(state, target.id, nativeName, server.id);
+            await confirmTargetOwner(state, targetScan, nativeName, server, true);
             if (legacyOwned) clearManagedOwner(state, target.id, server.name);
           }
           updatedCount++;
@@ -949,8 +977,10 @@ export function createHubController({
         const nativeName = resolveTargetServerName(server.name, tg);
         const effectiveTransport = resolveTransportForTarget(server.transport, tg, home);
         const native = tg.nativeServers.find((ns) => ns.name === nativeName);
+        const nativeOwnerId = getNativeOwnerId(state, tg, native);
         if (
           native &&
+          (!nativeOwnerId || nativeOwnerId === server.id) &&
           native.enabled !== false &&
           transportSignature(native.transport) === transportSignature(effectiveTransport)
         ) {
@@ -987,6 +1017,7 @@ export function createHubController({
       const results = [];
       let updatedCount = 0;
       let skippedCount = 0;
+      const ownerTransfers = [];
 
       for (const target of targets) {
         if (!targetIdSet.has(target.id)) continue;
@@ -996,7 +1027,7 @@ export function createHubController({
         const nativeByName = new Map(targetScan.nativeServers.map((ns) => [ns.name, ns]));
         const upserts = {};
         const removals = [];
-        const upsertOwners = [];
+        const upsertOwners = new Map();
 
         for (const server of selectedServers) {
           const nativeName = resolveTargetServerName(server.name, target);
@@ -1019,6 +1050,8 @@ export function createHubController({
                 server.targets = [...currentTargets];
                 server.enabled = true;
                 server.updatedAt = now;
+                delete upserts[nativeName];
+                upsertOwners.set(nativeName, server);
                 continue;
               }
               if (skipExisting && !sameConfig) {
@@ -1027,7 +1060,7 @@ export function createHubController({
               }
             }
             upserts[nativeName] = effectiveServer;
-            upsertOwners.push({ nativeName, server });
+            upsertOwners.set(nativeName, server);
             if (legacyOwned && !removals.includes(server.name)) {
               removals.push(server.name);
             }
@@ -1051,25 +1084,23 @@ export function createHubController({
           }
         }
 
-        if (Object.keys(upserts).length === 0 && removals.length === 0) {
-          results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
-          continue;
-        }
         if (targetScan.error) {
           results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
           continue;
         }
 
         try {
+          if (Object.keys(upserts).length === 0 && removals.length === 0) {
+            ownerTransfers.push({ target: targetScan, owners: upsertOwners, upserts });
+            results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
+            continue;
+          }
           if (targetScan.exists) {
             await backupTargetIfNeeded(target, autoBackup);
           }
           await writeTargetSafe(target, upserts, removals);
           for (const name of removals) clearManagedOwner(state, target.id, name);
-          for (const { nativeName, server: srv } of upsertOwners) {
-            await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, srv, target.id));
-            setManagedOwner(state, target.id, nativeName, srv.id);
-          }
+          ownerTransfers.push({ target: targetScan, owners: upsertOwners, upserts });
 
           updatedCount++;
           results.push({
@@ -1089,6 +1120,13 @@ export function createHubController({
         }
       }
 
+      // Release claims after all targets are planned so later targets cannot use
+      // a variant that was prematurely removed while handling an earlier AI.
+      for (const { target, owners, upserts } of ownerTransfers) {
+        for (const [nativeName, server] of owners) {
+          await confirmTargetOwner(state, target, nativeName, server, Object.hasOwn(upserts, nativeName));
+        }
+      }
       if (updatedCount > 0) state.lastSyncedAt = now;
       await store.save(state);
       return {
@@ -1390,10 +1428,6 @@ export function createHubController({
         if (idFilter ? !idFilter.has(target.id) : !targetScan.enabled) continue;
 
         const diff = computeTargetDiff(state, targetScan, Boolean(idFilter));
-        if (!diff.hasChanges) {
-          results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
-          continue;
-        }
         if (targetScan.error) {
           results.push({
             targetId: target.id,
@@ -1410,16 +1444,19 @@ export function createHubController({
         }
 
         try {
-          if (targetScan.exists) {
-            await backupTargetIfNeeded(target, autoBackup);
+          if (diff.hasChanges) {
+            if (targetScan.exists) {
+              await backupTargetIfNeeded(target, autoBackup);
+            }
+            await writeTargetSafe(target, upserts, diff.removes);
+            for (const name of diff.removes) clearManagedOwner(state, target.id, name);
           }
-
-          await writeTargetSafe(target, upserts, diff.removes);
-
-          for (const name of diff.removes) clearManagedOwner(state, target.id, name);
           for (const [name, srv] of Object.entries(diff.desired)) {
-            await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, srv, target.id));
-            setManagedOwner(state, target.id, name, srv.id);
+            await confirmTargetOwner(state, targetScan, name, srv, Object.hasOwn(upserts, name));
+          }
+          if (!diff.hasChanges) {
+            results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
+            continue;
           }
 
           updatedCount++;

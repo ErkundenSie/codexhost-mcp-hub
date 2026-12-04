@@ -2,7 +2,7 @@
  * "Project & Backups" tab renderer: project-level MCP sync panel and backup/restore history panel.
  */
 
-import { el, formatDate } from "../dom.mjs";
+import { el, formatDate, icon } from "../dom.mjs";
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
@@ -19,6 +19,7 @@ export function renderProjectAndBackupsTab(ctx) {
     value: state.projectDir,
     onInput: (e) => {
       state.projectDir = e.target.value;
+      writeButton.disabled = !state.projectDir.trim() || state.projectFormats.size === 0;
     },
   });
 
@@ -56,19 +57,38 @@ export function renderProjectAndBackupsTab(ctx) {
     (s) => s.enabled && !s.isLoopback && !s.isBuiltin,
   ).length;
 
-  const projectPanel = el("div", { className: "mh-panel" }, [
+  const writeButton = el("button", {
+    className: "mh-btn mh-btn-primary mh-project-write mh-project-action",
+    disabled: !state.projectDir.trim() || state.projectFormats.size === 0,
+    onClick: async () => {
+      try {
+        const res = await api.backend.invoke("project/sync", {
+          projectDir: state.projectDir,
+          formatIds: [...state.projectFormats],
+        });
+        state.projectScan = res.scan;
+        const okCount = (res.results ?? []).filter((r) => r.status === "updated").length;
+        showToast(t("syncDone", { count: okCount }));
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+  }, [icon("fileCheck", 14), el("span", { text: t("projectSyncBtn") })]);
+
+  const projectPanel = el("div", { className: "mh-panel mh-project-panel" }, [
     el("div", { className: "mh-panel-head" }, [
-      el("div", {}, [
+      el("div", { className: "mh-project-heading" }, [
         el("h3", { text: t("sectionProjectTitle") }),
         el("p", { text: t("projectHint") }),
       ]),
+      writeButton,
     ]),
     el("div", { className: "mh-panel-body" }, [
       el("div", { className: "mh-path-row", style: "margin-top:0" }, [
         dirInput,
         el("button", {
-          className: "mh-btn",
-          text: t("projectScanBtn"),
+          className: "mh-btn mh-project-action",
           onClick: async () => {
             try {
               state.projectScan = await api.backend.invoke("project/scan", {
@@ -79,10 +99,13 @@ export function renderProjectAndBackupsTab(ctx) {
               showToast(err instanceof Error ? err.message : String(err), true);
             }
           },
-        }),
+        }, [icon("folderSearch", 14), el("span", { text: t("projectScanBtn") })]),
       ]),
-      el("div", { className: "mh-field", style: "margin-top:14px" }, [
-        el("label", { text: t("projectFormatLabel") }),
+      el("div", { className: "mh-field", style: "margin-top:20px" }, [
+        el("div", { className: "mh-project-format-head" }, [
+          el("label", { text: t("projectFormatLabel") }),
+          el("span", { className: "mh-project-selection", text: t("projectSelectionSummary", { mcps: enabledMcpCount, formats: state.projectFormats.size }) }),
+        ]),
         el(
           "div",
           { className: "mh-format-grid" },
@@ -92,6 +115,7 @@ export function renderProjectAndBackupsTab(ctx) {
               "button",
               {
                 className: `mh-format-tile ${selected ? "is-selected" : ""}`,
+                "aria-pressed": String(selected),
                 onClick: () => {
                   if (selected) state.projectFormats.delete(id);
                   else state.projectFormats.add(id);
@@ -111,31 +135,6 @@ export function renderProjectAndBackupsTab(ctx) {
       ]),
       scanRows.length > 0 ? el("div", { className: "mh-scan-list" }, scanRows) : null,
     ]),
-    el("div", { className: "mh-panel-foot" }, [
-      el("span", {
-        className: "mh-backup-time",
-        text: `${enabledMcpCount} MCP · ${state.projectFormats.size} ${t("tabTargets").replace(/\s*\(.*/, "")}`,
-      }),
-      el("button", {
-        className: "mh-btn mh-btn-primary",
-        disabled: state.projectFormats.size === 0,
-        text: t("projectSyncBtn"),
-        onClick: async () => {
-          try {
-            const res = await api.backend.invoke("project/sync", {
-              projectDir: state.projectDir,
-              formatIds: [...state.projectFormats],
-            });
-            state.projectScan = res.scan;
-            const okCount = (res.results ?? []).filter((r) => r.status === "updated").length;
-            showToast(t("syncDone", { count: okCount }));
-            render();
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : String(err), true);
-          }
-        },
-      }),
-    ]),
   ]);
 
   const backupsPanel = el("div", { className: "mh-panel" }, [
@@ -144,10 +143,10 @@ export function renderProjectAndBackupsTab(ctx) {
         el("h3", { text: t("sectionBackupsTitle") }),
         el("p", { text: t("backupsHint") }),
       ]),
-      el("button", { className: "mh-btn", text: t("refreshBackups"), onClick: async () => {
+      el("button", { className: "mh-btn mh-project-action", onClick: async () => {
         try { const res = await api.backend.invoke("backups/list"); state.backups = res.backups || []; render(); }
         catch (err) { showToast(err.message || String(err), true); }
-      } }),
+      } }, [icon("refresh", 14), el("span", { text: t("refreshBackups") })]),
     ]),
     state.backups.length === 0
       ? el("div", { className: "mh-backup-empty", text: t("backupsEmpty") })
@@ -165,13 +164,12 @@ export function renderProjectAndBackupsTab(ctx) {
                 el("div", { className: "mh-cmd-inline", text: b.configPath }),
               ]),
               el("button", {
-                className: "mh-btn mh-btn-sm",
-                text: t("btnRestore"),
+                className: "mh-btn mh-btn-sm mh-project-action",
                 onClick: () => {
                   state.modal = { type: "confirm-restore", backup: b };
                   render();
                 },
-              }),
+              }, [icon("restore", 14), el("span", { text: t("btnRestore") })]),
             ]),
           ),
         ),

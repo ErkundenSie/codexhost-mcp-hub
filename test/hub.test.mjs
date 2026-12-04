@@ -1641,6 +1641,204 @@ async function writeConfig(configPath, content) {
   await writeFile(configPath, content, "utf8");
 }
 
+for (const applyMode of ["single", "batch", "sync"]) {
+  test(`Same-name ownership: ${applyMode} identical apply splits 12 AIs into 10 + 2 without rewriting files`, async (t) => {
+    const { hub, store, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+    const twelve = [...targets.values()].filter((tg) =>
+      tg.format === "standard-json" && tg.rootKey === "mcpServers",
+    ).slice(0, 11).concat(targets.get("vscode"));
+    assert.equal(twelve.length, 12);
+    const originals = new Map();
+    for (const tg of twelve) {
+      const text = JSON.stringify({ [tg.rootKey]: { context7: { type: "http", url: "https://example.com/context7" } } });
+      await writeConfig(tg.configPath, text);
+      originals.set(tg.id, text);
+    }
+    const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+    const first = imported.overview.servers.find((s) => s.name === "context7");
+    assert.equal(Object.values(first.targetStatuses).filter((s) => s === "synced").length, 12);
+    const staged = await hub.saveServer({
+      name: "context7", alias: "Account 2", enabled: true,
+      transport: first.transport, targets: ["pi", "vscode"],
+    });
+    const second = staged.servers.find((s) => s.alias === "Account 2");
+    assert.equal(second.targetStatuses.pi, "pending-update");
+    assert.equal(second.targetStatuses.vscode, "pending-update");
+    const result = applyMode === "single"
+      ? await hub.applySingleServer({ id: second.id })
+      : applyMode === "batch"
+        ? await hub.batchApplyTargets({ ids: [second.id], targetIds: ["pi", "vscode"] })
+        : await hub.applySync({ targetIds: ["pi", "vscode"] });
+    assert.equal(result.errorCount, 0);
+    assert.equal(result.updatedCount, 0, "identical content needs no native file write");
+    const overview = await hub.buildOverview();
+    for (const [id, count] of [[first.id, 10], [second.id, 2]]) {
+      assert.equal(Object.values(overview.servers.find((s) => s.id === id).targetStatuses)
+        .filter((s) => s === "synced").length, count);
+    }
+    const saved = await store.load();
+    assert.deepEqual(saved.servers.find((s) => s.id === first.id).targets.sort(),
+      twelve.map((tg) => tg.id).filter((id) => id !== "pi" && id !== "vscode").sort());
+    for (const tg of twelve) {
+      assert.equal(await readFile(tg.configPath, "utf8"), originals.get(tg.id));
+      const owners = overview.servers.filter((s) => s.targetStatuses[tg.id] === "synced");
+      assert.equal(owners.length, 1);
+      assert.equal(saved.managedOwnersByTarget[tg.id].context7, owners[0].id);
+    }
+    assert.equal((await hub.listBackups()).backups.length, 0);
+    const reverted = await hub.revertSingleServer({ id: first.id });
+    assert.equal(reverted.servers.find((s) => s.id === first.id).targetStatuses.pi, "off",
+      "revert cannot reclaim a matching config owned by another account");
+  });
+}
+
+for (const [applyMode, legacyOwner] of [
+  ["single", false], ["batch", false], ["sync", false],
+  ["single", true], ["batch", true], ["sync", true],
+]) {
+  test(`Same-name ownership: ${applyMode} preserves a draft beside an unchanged owner (legacy ${legacyOwner})`, async (t) => {
+    const { hub, store, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+    const piPath = targets.get("pi").configPath;
+    const cursorPath = targets.get("cursor").configPath;
+    const original = createJsonConfig({ demo: { url: "https://example.com/active" } });
+    const draftTransport = { type: "http", url: "https://example.com/draft" };
+    const staged = await hub.saveServer({ name: "demo", alias: "Draft", transport: draftTransport });
+    const draft = staged.servers[0];
+    await writeConfig(piPath, original);
+    await writeConfig(cursorPath, original);
+    const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+    const active = imported.overview.servers.find((s) => s.id !== draft.id);
+    await hub.setServerTargets({ id: draft.id, targets: ["pi"] });
+    const tokenPath = path.join(store.dataDir, "oauth-tokens.json");
+    const tokens = { [`card:${draft.id}`]: { serverId: draft.id, serverUrl: draftTransport.url, accessToken: "fixture-token" } };
+    await writeConfig(tokenPath, JSON.stringify(tokens));
+    const piOnly = await hub.setServerTargets({ id: active.id, targets: ["pi"] });
+    assert.equal(piOnly.servers.find((s) => s.id === active.id).targetStatuses.pi, "synced");
+    if (legacyOwner) {
+      const legacy = await store.load();
+      delete legacy.managedOwnersByTarget.pi;
+      await store.save(legacy);
+    }
+
+    const result = applyMode === "single"
+      ? await hub.applySingleServer({ id: active.id })
+      : applyMode === "batch"
+        ? await hub.batchApplyTargets({ ids: [active.id], targetIds: ["pi"] })
+        : await hub.applySync({ targetIds: ["pi", "cursor"] });
+
+    assert.equal(result.errorCount, 0);
+    assert.equal(result.updatedCount, applyMode === "batch" ? 0 : 1);
+    assert.deepEqual(result.overview.servers.find((s) => s.id === draft.id)?.targets, ["pi"]);
+    assert.equal(result.overview.servers.find((s) => s.id === active.id).targetStatuses.pi, "synced");
+    assert.deepEqual(JSON.parse(await readFile(tokenPath, "utf8")), tokens);
+    assert.equal(await readFile(piPath, "utf8"), original);
+    if (applyMode !== "batch") {
+      assert.equal((await readTargetConfig(targets.get("cursor"))).servers.demo, undefined);
+    }
+  });
+}
+
+test("Same-name ownership: revert matches native config after its owner card is deleted", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  const piPath = targets.get("pi").configPath;
+  const original = createJsonConfig({ demo: { url: "https://example.com/demo" } });
+  await writeConfig(piPath, original);
+  const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+  const active = imported.overview.servers[0];
+  const staged = await hub.saveServer({ name: active.name, alias: "Draft", transport: active.transport, targets: ["pi"] });
+  const draft = staged.servers.find((s) => s.id !== active.id);
+
+  const whileOwned = await hub.revertSingleServer({ id: draft.id });
+  assert.deepEqual(whileOwned.servers.find((s) => s.id === draft.id).targets, []);
+  await hub.setServerTargets({ id: draft.id, targets: ["pi"] });
+  await hub.deleteServer({ id: active.id });
+
+  const afterDelete = await hub.revertSingleServer({ id: draft.id });
+  assert.deepEqual(afterDelete.servers[0].targets, ["pi"]);
+  assert.equal(afterDelete.servers[0].targetStatuses.pi, "synced");
+  assert.equal(await readFile(piPath, "utf8"), original);
+});
+
+test("Same-name ownership: legacy overlapping claims have one stable synced owner", async (t) => {
+  const { hub, store, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  await writeConfig(targets.get("pi").configPath,
+    JSON.stringify({ mcpServers: { context7: { url: "https://example.com/context7" } } }));
+  const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+  const first = imported.overview.servers[0];
+  const staged = await hub.saveServer({
+    name: "context7", alias: "Account 2", transport: first.transport, targets: ["pi"],
+  });
+  const second = staged.servers.find((s) => s.alias === "Account 2");
+  const legacy = await store.load();
+  legacy.managedOwnersByTarget = {};
+  await store.save(legacy);
+  const overview = await hub.buildOverview();
+  assert.equal(overview.servers.find((s) => s.id === first.id).targetStatuses.pi, "synced");
+  assert.equal(overview.servers.find((s) => s.id === second.id).targetStatuses.pi, "pending-update");
+  const result = await hub.applySingleServer({ id: second.id });
+  assert.equal(result.overview.servers.length, 1, "superseded empty variant is removed");
+  assert.equal(result.overview.servers[0].id, second.id);
+  assert.equal(result.overview.servers[0].targetStatuses.pi, "synced");
+});
+
+for (const finalMatchesNative of [false, true]) {
+  test(`Same-name ownership: batch has one surviving winner across targets (native match ${finalMatchesNative})`, async (t) => {
+    const { hub, store, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+    for (const id of ["pi", "cursor"]) {
+      await writeConfig(targets.get(id).configPath,
+        JSON.stringify({ mcpServers: { context7: { url: "https://example.com/original" } } }));
+    }
+    const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+    const first = imported.overview.servers[0];
+    await hub.saveServer({
+      name: "context7", alias: "Account 2", targets: [],
+      transport: { type: "http", url: "https://example.com/second" },
+    });
+    const staged = await hub.saveServer({
+      name: "context7", alias: "Account 3", targets: [],
+      transport: { type: "http", url: `https://example.com/${finalMatchesNative ? "original" : "third"}` },
+    });
+    const winner = staged.servers.find((s) => s.alias === "Account 3");
+    const result = await hub.batchApplyTargets({
+      ids: staged.servers.map((s) => s.id), targetIds: ["pi", "cursor"], skipExisting: false,
+    });
+    assert.equal(result.errorCount, 0);
+    assert.equal(result.updatedCount, finalMatchesNative ? 0 : 2);
+    assert.deepEqual(result.overview.servers.map((s) => s.id), [winner.id]);
+    assert.equal(result.overview.servers.some((s) => s.id === first.id), false);
+    const saved = await store.load();
+    for (const id of ["pi", "cursor"]) {
+      assert.equal(saved.managedOwnersByTarget[id].context7, winner.id);
+      assert.equal(result.overview.servers[0].targetStatuses[id], "synced");
+      const native = await readTargetConfig(targets.get(id));
+      assert.equal(native.servers.context7.transport.url, winner.transport.url);
+    }
+  });
+}
+
+test("Same-name ownership: failed target reads do not transfer the active account", async (t) => {
+  const { hub, store, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  const configPath = targets.get("pi").configPath;
+  await writeConfig(configPath, JSON.stringify({ mcpServers: { context7: { url: "https://example.com/first" } } }));
+  const imported = await hub.importFromTarget({ sourceTargetId: "all" });
+  const first = imported.overview.servers[0];
+  const staged = await hub.saveServer({
+    name: "context7", alias: "Account 2", targets: ["pi"],
+    transport: { type: "http", url: "https://example.com/second" },
+  });
+  const second = staged.servers.find((s) => s.alias === "Account 2");
+  await writeFile(configPath, "{broken", "utf8");
+  for (const mode of ["single", "batch"]) {
+    const result = mode === "single" ? await hub.applySingleServer({ id: second.id })
+      : await hub.batchApplyTargets({ ids: [second.id], targetIds: ["pi"], skipExisting: false });
+    assert.equal(result.errorCount, 1);
+    const saved = await store.load();
+    assert.equal(saved.managedOwnersByTarget.pi.context7, first.id);
+    assert.deepEqual(saved.servers.find((s) => s.id === first.id).targets, ["pi"]);
+    assert.equal(await readFile(configPath, "utf8"), "{broken");
+  }
+});
+
 test("Auto-Sync batches adds, updates, and removals into one backup and write per destination", async (t) => {
   const { hub, store, targets } = await createTemporaryHub(t);
   const sourceId = "codex";
@@ -1865,10 +2063,17 @@ test("Page restores focus for special-character keys and clears all polling on a
     listeners = new Map();
 
     constructor(tag) { this.tag = tag; }
-    appendChild(child) { this.children.push(child); }
-    replaceChildren(...children) { this.children = children; }
+    appendChild(child) { this.children.push(child); child.parentElement = this; }
+    replaceChildren(...children) { this.children = []; children.forEach((child) => this.appendChild(child)); }
     setAttribute(name, value) { this.attrs.set(name, value); }
     getAttribute(name) { return this.attrs.get(name) ?? null; }
+    closest(selector) {
+      assert.equal(selector, ".mh-shell");
+      for (let node = this; node; node = node.parentElement) {
+        if ((node.className || "").split(/\s+/).includes("mh-shell")) return node;
+      }
+      return null;
+    }
     addEventListener(event, fn) { this.listeners.set(event, fn); }
     click() { this.listeners.get("click")(); }
     focus() { document.activeElement = this; }
@@ -1950,12 +2155,15 @@ test("Page restores focus for special-character keys and clears all polling on a
       el.tag === "button" && el.children.some((child) => child.textContent === MESSAGES.en.tabTargets),
     ).click();
     [...root.descendants()].find((el) => el.tag === "button" && el.textContent === MESSAGES.en.targetEditPath).click();
-    const oldInput = root.querySelector("[data-keep-focus]");
+    const pathInput = () => root.querySelectorAll("[data-keep-focus]").find(
+      (node) => node.getAttribute("data-keep-focus") === `target-path-${targetId}`,
+    );
+    const oldInput = pathInput();
     assert.equal(oldInput.getAttribute("data-keep-focus"), `target-path-${targetId}`);
     oldInput.focus();
     oldInput.setSelectionRange(1, 4);
     changeTheme("dark");
-    const newInput = root.querySelector("[data-keep-focus]");
+    const newInput = pathInput();
     assert.notEqual(newInput, oldInput);
     assert.equal(testDocument.activeElement, newInput);
     assert.deepEqual([newInput.selectionStart, newInput.selectionEnd], [1, 4]);
@@ -4390,6 +4598,10 @@ test("Figma MCP table groups variants, filters real attention states, and opens 
   ctx.render();assert.equal(tree.querySelectorAll('.mh-server-row').length,2);
   assert.equal(tree.querySelector('.mh-table-foot').textContent,'共 2 项 MCP');
   assert.equal(findButton(tree,'新增')!==undefined,true);
+  assert.equal(findButton(tree,'查看').getAttribute('aria-expanded'),'false');
+  await findButton(tree,'查看').fire('click');assert.equal(tree.querySelectorAll('.is-child').length,2);
+  assert.equal(findButton(tree,'查看').getAttribute('aria-expanded'),'true');
+  await findButton(tree,'查看').fire('click');assert.equal(tree.querySelectorAll('.is-child').length,0);
   const collapsed=tree.querySelector('.mh-variant-expand');
   assert.equal(collapsed.textContent,'2 份配置');assert.ok(collapsed.querySelector('svg'));
   assert.equal(collapsed.getAttribute('aria-expanded'),'false');
@@ -4414,6 +4626,7 @@ test("Figma quick configuration keeps action mode in step 2 and sends the select
   const state={overview,syncing:false,selectedServerIds:new Set(['mcp']),modal:{type:'batch-apply',step:1,fromWizard:true,mode:'add',ids:['mcp'],targets:new Set(),skipExisting:true}};
   let tree;const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex',nativeServers:[]}],showToast:()=>{},render:()=>{tree=renderModal(ctx);},api:{backend:{invoke:async(method,args)=>{calls.push({method,args});return {overview,updatedCount:1,errorCount:0};}}}};
   ctx.render();assert.equal(tree.querySelectorAll('.mh-mode-seg').length,0);assert.equal(tree.querySelector('.mh-modal-foot').children.length,2);
+  assert.ok(tree.querySelector('.mh-wizard-list'));assert.ok(tree.querySelector('.mh-modal').classList.contains('is-picking'));
   await findButton(tree,'下一步').fire('click');assert.equal(state.modal.step,2);assert.ok(tree.querySelector('.mh-mode-seg'));
   await findButton(tree,'从 AI 移除').fire('click');assert.equal(state.modal.mode,'remove');assert.ok(findButton(tree,'移除'));
   await tree.querySelector('.mh-ai-tile').fire('click');await findButton(tree,'移除').fire('click');
@@ -4427,6 +4640,7 @@ test("Figma editor drawer ignores backdrop clicks and JSON import has four metho
   const state={overview:{servers:[]},modal:{type:'edit-server',...fields},syncing:false};let tree;
   const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex'}],render:()=>{tree=renderModal(ctx);}};
   ctx.render();assert.ok(tree.classList.contains('is-drawer'));assert.equal(tree.querySelector('[role="dialog"]').getAttribute('aria-modal'),'true');
+  assert.equal(tree.querySelector('.mh-modal-head').querySelector('button'),null);
   await tree.fire('click');assert.equal(state.modal.type,'edit-server');
   state.modal={type:'add-unified',mode:'json',...fields,jsonText:'',jsonTargets:new Set(),formTargets:new Set(),importSelected:new Set()};ctx.render();
   assert.equal(tree.querySelector('.mh-modal-tabs').children.length,4);
@@ -4439,9 +4653,17 @@ test("Figma editor drawer ignores backdrop clicks and JSON import has four metho
 test("Figma native editor aligns gutter updates and shows actual partial-sync result badges",async(t)=>{
   const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
   const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const previousNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');let copied;
+  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{clipboard:{writeText:async text=>{copied=text;}}}});
+  t.after(()=>{if(previousNavigator)Object.defineProperty(globalThis,'navigator',previousNavigator);else delete globalThis.navigator;});
   const state={syncing:false,modal:{type:'edit-config',targetId:'vscode',targetName:'VS Code',format:'vscode-json',rawText:'{}',draft:'{}',exists:true}};let tree;
-  const ctx={state,t:createTranslator('zh-CN'),render:()=>{tree=renderModal(ctx);}};ctx.render();
+  const ctx={state,t:createTranslator('zh-CN'),render:()=>{tree=renderModal(ctx);},showToast(){}};ctx.render();
+  assert.ok(tree.querySelector('.mh-config-editor-tools').querySelector('.mh-config-copy'));
+  assert.deepEqual(tree.querySelector('.mh-modal-foot').children.map(button=>button.textContent),['取消','保存']);
+  assert.equal(tree.querySelector('.mh-modal-foot').classList.contains('has-leading-action'),false);
   const input=tree.querySelector('.mh-code-input');input.value='{\n  "servers": {}\n}';await input.fire('input');assert.equal(tree.querySelector('.mh-code-gutter').textContent,'1\n2\n3');assert.equal(findButton(tree,'保存').disabled,false);
+  await findButton(tree,'复制').fire('click');assert.equal(copied,input.value,'copy includes unsaved edits exactly');
+  await tree.querySelector('.mh-modal-close').fire('click');assert.equal(state.modal,null);
   state.modal={type:'confirm-config-sync',sourceName:'VS Code',changes:[{name:'jina',action:'update'}],selected:new Set(['a','b']),targets:[{id:'a',name:'Codex',changeCount:2,skippedCount:0},{id:'b',name:'Cursor',changeCount:2,skippedCount:0},{id:'c',name:'Pi',changeCount:1,skippedCount:0}],finished:true,results:[{targetId:'a',status:'updated'},{targetId:'b',status:'error',error:'Configuration changed since confirmation'}]};ctx.render();
   assert.match(tree.textContent,/已同步 · 2 项变更/);assert.match(tree.textContent,/冲突跳过 · 外部已修改/);assert.match(tree.textContent,/未选中/);
   assert.equal(tree.querySelector('.mh-modal-title-wrap').textContent,'同步结果');
@@ -4470,8 +4692,18 @@ test("Figma AI split has no ambiguous client switch and formats JSONC correctly;
   const {renderTargetsTab,targetFormat}=await import('../page/tabs/targets.mjs');const {renderAutoSyncTab}=await import('../page/tabs/autosync.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
   const targets=[{id:'vscode',name:'VS Code',enabled:true,detected:true,format:'vscode-json',nativeServers:[],configPath:'C:/config.json',nativeCount:0}];
   const state={overview:{targets,servers:[],features:{},autoSyncLogs:[{action:'update',status:'synced',mcpName:'jina',destNames:[]}]}};const calls=[];
-  const ctx={state,t:createTranslator('zh-CN'),sortedTargets:()=>targets,managedTargets:()=>targets,render:()=>{},showToast:()=>{},api:{backend:{invoke:async(method)=>{calls.push(method);return {};}}}};
+  const ctx={state,t:createTranslator('zh-CN'),sortedTargets:()=>targets,managedTargets:()=>targets,render:()=>{},showToast:()=>{},api:{backend:{invoke:async(method,args)=>{calls.push(method);return method==='targets/read-raw'?{targetId:args.targetId,rawText:'{"servers":{}}',format:'vscode-json',exists:true}:{};}}}};
   const clients=renderTargetsTab(ctx);assert.ok(clients.classList.contains('mh-targets-split'));assert.equal(clients.querySelectorAll('[role="switch"]').length,0);assert.equal(targetFormat(targets[0]),'JSONC');
+  assert.ok(clients.classList.contains('is-compact'));assert.ok(clients.querySelector('.mh-clients-list').classList.contains('is-single'));
+  await clients.querySelector('.mh-client-select').fire('click');assert.equal(state.modal,undefined);
+  targets.push({...targets[0],id:'cursor',name:'Cursor'});
+  const pair=renderTargetsTab(ctx);assert.ok(pair.classList.contains('is-compact'));
+  await pair.querySelectorAll('.mh-client-edit')[1].fire('click');
+  assert.equal(state.modal.type,'edit-config');assert.equal(state.modal.targetId,'cursor');assert.equal(state.modal.draft,'{"servers":{}}');
+  assert.equal(state.selectedTargetId,'cursor');assert.deepEqual(calls,['targets/read-raw']);calls.length=0;
+  targets.push({...targets[0],id:'pi',name:'Pi'});assert.equal(renderTargetsTab(ctx).classList.contains('is-compact'),false);
+  assert.ok(clients.querySelector('.mh-client-edit').querySelector('.mh-client-count'));assert.ok(clients.querySelector('.mh-client-edit').querySelector('svg'));
+  assert.equal(clients.querySelectorAll('button').some(button=>button.querySelector('button')),false);
   const sync=renderAutoSyncTab(ctx);assert.match(sync.textContent,/语法损坏/);await findButton(sync,'清空日志').fire('click');assert.deepEqual(calls,['autosync/clear-logs']);assert.deepEqual(state.overview.autoSyncLogs,[]);
   const removeAction=sync.querySelectorAll('.mh-as-action-row')[2];
   assert.equal(removeAction.querySelector('.mh-as-action-title').textContent,'联动移除');
@@ -4485,35 +4717,291 @@ test("Figma bilingual buttons and option labels never end in parenthesized count
   const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');assert.match(css,/--mh-bg:\s*#111113/);assert.match(css,/@media\s*\(max-width:\s*768px\)/);assert.match(css,/width:\s*496px/);assert.match(css,/width:\s*176px/);assert.match(css,/height:\s*74px/);
   assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-result:disabled\s*\{\s*opacity:1\s*\}/);
   assert.match(css,/\.mh-root button\.mh-config-sync-target\.is-unselected:disabled\s*\{\s*opacity:\.48\s*\}/);
-  assert.match(css,/\.mh-discover-pill\s*\{[^}]*text-align:center/);
   assert.match(css,/\.mh-detail-path\s*\{[^}]*overflow-wrap:anywhere;\s*word-break:normal;/);
   assert.match(css,/\.mh-variant-expand\[aria-expanded="true"\] > svg\s*\{\s*transform:rotate\(180deg\)/);
 });
 
-test("English table actions use compact labels and a shared guarded Actions track", async(t)=>{
+test("English table actions use compact labels and keep the busy test state", async(t)=>{
   const {installFixtureDom,findButton,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
   const {renderServersTab}=await import('../page/tabs/servers.mjs');
   const {createTranslator}=await import('../shared/i18n.mjs');
-  for(const [key,value] of Object.entries({btnApplyNow:'Apply',oauthBtnLogin:'Sign in',btnTesting:'Testing…',btnEdit:'Edit',btnTest:'Test',addShort:'Add'}))assert.equal(MESSAGES.en[key],value,key);
+  for(const [key,value] of Object.entries({btnApplyNow:'Apply',oauthBtnLogin:'Sign in',btnEdit:'Edit',btnTest:'Test',addShort:'Add'}))assert.equal(MESSAGES.en[key],value,key);
   const state={overview:{features:{oauthEnabled:true},servers:[
     {id:'apply',name:'Jina',enabled:true,transport:{type:'http'},targetStatuses:{ai:'pending-update'}},
     {id:'login',name:'GitHub',enabled:true,transport:{type:'http'},oauthAuthHint:{needsAuth:true}},
     {id:'test',name:'Filesystem',enabled:true,transport:{type:'stdio'}},
   ]},selectedServerIds:new Set(),expandedGroups:new Set(),statusFilter:'all',transportFilter:'all',search:'',probes:{},probingIds:new Set(['test']),applyingServerIds:new Set(),oauthPendingById:{}};
   const tree=renderServersTab({state,t:createTranslator('en'),managedTargets:()=>[{id:'ai'}]});
-  assert.ok(findButton(tree,'Apply'));assert.ok(findButton(tree,'Sign in'));assert.ok(findButton(tree,'Testing…'));
+  assert.ok(findButton(tree,'Apply'));assert.ok(findButton(tree,'Sign in'));assert.equal(findButton(tree,'Test').getAttribute('aria-busy'),'true');
+  assert.ok(findButton(tree,'Test').classList.contains('is-busy'));
   assert.equal(findButton(tree,'Apply Now'),undefined);
-  const css=await readFile(path.join(rootDir,'page/style.css'),'utf8');
-  assert.match(css,/\.mh-root:lang\(en\)\s*\{[^}]*--mh-actions-width:220px;[^}]*--mh-actions-gap:12px/);
-  assert.match(css,/\.mh-server-row,\.mh-table-head\s*\{[^}]*60px var\(--mh-actions-width\)/);
-  assert.match(css,/\.mh-cell-actions\s*\{[^}]*padding-inline-start:var\(--mh-actions-gap\);[^}]*flex-wrap:wrap;/);
-  assert.match(css,/\.mh-table-head>div:nth-last-child\(2\)\s*\{\s*text-align:center/);
-  assert.match(css,/\.mh-table-head>div:last-child\s*\{\s*text-align:right/);
   let changeLocale;
   const controller=new AbortController(),root=new FixtureElement('root');
   const unmount=await mount(root,{locale:'en',signal:controller.signal,onLocaleChange:fn=>{changeLocale=fn;return()=>{};},onColorSchemeChange:()=>()=>{},backend:{invoke:async()=>({servers:[],targets:[]})}});
   try{assert.equal(root.children[0].getAttribute('lang'),'en');changeLocale('zh-CN');assert.equal(root.children[0].getAttribute('lang'),'zh-CN');}
   finally{controller.abort();unmount();}
+});
+
+test("Synced AI shortcut applies additions and removals without touching sibling accounts or unrelated MCPs", async (t) => {
+  const {installFixtureDom,findButton,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const tmp=await mkdtemp(path.join(os.tmpdir(),'mcp-hub-shortcuts-'));
+  const fakeHome=path.join(tmp,'home');
+  for(const dir of ['.codex','.cursor','.pi/agent'])await mkdir(path.join(fakeHome,dir),{recursive:true});
+  const codexPath=path.join(fakeHome,'.codex/config.toml'),cursorPath=path.join(fakeHome,'.cursor/mcp.json'),piPath=path.join(fakeHome,'.pi/agent/mcp.json');
+  await writeFile(codexPath,'[mcp_servers.demo]\nurl = "https://example.com/account-a"\n\n[mcp_servers.keep]\ncommand = "node"\n');
+  await writeFile(cursorPath,JSON.stringify({mcpServers:{keep:{command:'node'}}}));
+  const siblingText=JSON.stringify({mcpServers:{demo:{url:'https://example.com/account-b'}}});await writeFile(piPath,siblingText);
+  const hub=createHubController({dataDir:path.join(tmp,'data'),home:fakeHome,platform:'linux',readSettings:async()=>({enableBuiltinOAuth:false,enableAutoSync:false})});
+  const imported=await hub.importFromTarget({sourceTargetId:'all'});
+  const server=imported.overview.servers.find(s=>s.name==='demo'&&s.transport.url.endsWith('account-a'));
+  const controller=new AbortController(),root=new FixtureElement('root');
+  const unmount=await mount(root,{locale:'zh-CN',signal:controller.signal,onLocaleChange:()=>()=>{},onColorSchemeChange:()=>()=>{},backend:{invoke:(method,args)=>{
+    if(method==='overview')return hub.buildOverview();
+    if(method==='servers/set-targets')return hub.setServerTargets(args);
+    if(method==='servers/apply-single')return hub.applySingleServer(args);
+    throw Error(`Unexpected method: ${method}`);
+  }}});
+  t.after(async()=>{controller.abort();unmount();hub.dispose();await rm(tmp,{recursive:true,force:true,maxRetries:5,retryDelay:50});});
+  const open=async()=>{
+    const group=root.querySelectorAll('.mh-server-row').find(row=>row.textContent.includes('demo'));
+    await group.querySelector('.mh-sync-count').fire('click');
+    const select=root.querySelector('[role="dialog"]').querySelector('select');select.value=server.id;await select.fire('change');
+  };
+  const tile=name=>root.querySelectorAll('.mh-ai-tile').find(node=>node.children[0].textContent===name);
+  await open();assert.equal(tile('Codex').getAttribute('aria-pressed'),'true');assert.equal(tile('Pi').getAttribute('aria-pressed'),'false');
+  await tile('Codex').fire('click');await tile('Cursor').fire('click');
+  await findButton(root,'取消').fire('click');
+  assert.match(await readFile(codexPath,'utf8'),/account-a/);assert.equal(JSON.parse(await readFile(cursorPath,'utf8')).mcpServers.demo,undefined);
+  await open();await tile('Codex').fire('click');await tile('Cursor').fire('click');await findButton(root,'应用').fire('click');
+  assert.equal(root.querySelector('[role="dialog"]'),null);
+  const codex=parseCodexMcpServers(await readFile(codexPath,'utf8'));
+  assert.equal(codex.demo,undefined);assert.ok(codex.keep);
+  const cursor=JSON.parse(await readFile(cursorPath,'utf8')).mcpServers;
+  assert.equal(cursor.demo.url,'https://example.com/account-a');assert.ok(cursor.keep);assert.equal(await readFile(piPath,'utf8'),siblingText);
+  await open();await findButton(root,'清空').fire('click');await findButton(root,'应用').fire('click');
+  assert.equal(JSON.parse(await readFile(cursorPath,'utf8')).mcpServers.demo,undefined);
+  assert.equal(await readFile(piPath,'utf8'),siblingText);
+});
+
+test("Synced AI dialog keeps hidden targets and reports partial or failed writes for retry", async (t) => {
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const server={id:'a',name:'demo',targets:['active','hidden'],transport:{type:'http',url:'https://example.com'}};
+  const state={overview:{servers:[server]},syncing:false,modal:{type:'server-targets',serverId:'a',variantIds:['a'],targets:new Set(server.targets)}};
+  const calls=[];let tree,attempt=0;
+  const ctx={state,t:createTranslator('en'),managedTargets:()=>[{id:'active',name:'Codex'}],render:()=>{tree=renderModal(ctx);},showToast(){},api:{backend:{invoke:async(method,args)=>{
+    calls.push({method,args});
+    if(method==='servers/set-targets')return state.overview;
+    if(attempt++===0)return {overview:state.overview,errorCount:1,results:[{status:'error',targetName:'Codex',error:'Write denied'}]};
+    throw Error('Connection interrupted');
+  }}}};
+  ctx.render();await findButton(tree,'Clear').fire('click');
+  const applying=findButton(tree,'Apply').fire('click');
+  assert.equal(findButton(tree,'Apply').getAttribute('aria-busy'),'true');assert.ok(findButton(tree,'Apply').classList.contains('is-busy'));
+  await applying;
+  assert.deepEqual(calls[0].args.targets,['hidden']);assert.match(tree.textContent,/Codex: Write denied/);
+  assert.equal(state.syncing,false);assert.equal(findButton(tree,'Apply').disabled,false);
+  await findButton(tree,'Apply').fire('click');assert.match(tree.textContent,/Connection interrupted/);assert.equal(state.modal.busy,false);
+});
+
+test("Synced AI dialog retains a failed removal after a target read error and can retry", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { hub, targets } = await createTemporaryHub(t, { enableAutoSync: false });
+  const cursorPath = targets.get("cursor").configPath;
+  const piPath = targets.get("pi").configPath;
+  const original = createJsonConfig({ demo: { url: "https://example.com/demo" }, keep: { command: "node" } });
+  const broken = "{invalid json";
+  await writeConfig(cursorPath, original);
+  await hub.importFromTarget({ sourceTargetId: "cursor" });
+  const controller = new AbortController();
+  const root = new FixtureElement("root");
+  const unmount = await mount(root, {
+    locale: "en", signal: controller.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke(method, args) {
+      if (method === "overview") return hub.buildOverview();
+      if (method === "servers/set-targets") return hub.setServerTargets(args);
+      if (method === "servers/apply-single") return hub.applySingleServer(args);
+      throw Error(`Unexpected method: ${method}`);
+    } },
+  });
+  t.after(() => { controller.abort(); unmount(); });
+  const row = root.querySelectorAll(".mh-server-row").find((node) => node.textContent.includes("demo"));
+  await row.querySelector(".mh-sync-count").fire("click");
+  const cursorTile = () => root.querySelectorAll(".mh-ai-tile").find((tile) => tile.children[0].textContent === "Cursor");
+  assert.equal(cursorTile().getAttribute("aria-pressed"), "true");
+  await writeFile(cursorPath, broken);
+  await writeConfig(piPath, broken);
+  await cursorTile().fire("click");
+  await findButton(root, "Apply").fire("click");
+
+  const dialog = root.querySelector('[role="dialog"]');
+  assert.ok(dialog, "a failed removal leaves the dialog open");
+  assert.match(dialog.textContent, /1 target error/);
+  assert.ok(dialog.textContent.includes(`${targets.get("cursor").name}: JSON parse error`));
+  assert.doesNotMatch(root.textContent, /Applied:/);
+  assert.equal(cursorTile().getAttribute("aria-pressed"), "false");
+  assert.equal(await readFile(cursorPath, "utf8"), broken);
+  assert.equal(await readFile(piPath, "utf8"), broken);
+
+  await writeFile(cursorPath, original);
+  await findButton(dialog, "Apply").fire("click");
+  assert.equal(root.querySelector('[role="dialog"]'), null);
+  const { servers } = await readTargetConfig(targets.get("cursor"));
+  assert.equal(servers.demo, undefined);
+  assert.ok(servers.keep);
+  assert.equal(await readFile(piPath, "utf8"), broken);
+});
+
+test("Batch tests probe only selected MCPs with bounded concurrency, continue after failures, and keep result drawers closed", async (t) => {
+  const {installFixtureDom,findButton,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const overview={servers:Array.from({length:8},(_,i)=>({id:String(i),name:`server-${i}`,enabled:true,transport:{type:'http',url:'https://example.com'},targets:[]})),targets:[]};
+  const controller=new AbortController(),root=new FixtureElement('root'),pending=new Map(),started=[];
+  let active=0,maxActive=0;
+  const unmount=await mount(root,{locale:'zh-CN',signal:controller.signal,onLocaleChange:()=>()=>{},onColorSchemeChange:()=>()=>{},backend:{invoke:async(method,args)=>{
+    if(method==='overview')return overview;
+    assert.equal(method,'servers/probe');started.push(args.id);active++;maxActive=Math.max(maxActive,active);
+    return new Promise((resolve,reject)=>pending.set(args.id,()=>{active--;args.id==='1'?reject(Error('Network failed')):resolve({ok:args.id!=='2',needsAuth:args.id==='2',tools:[{name:'demo'}]});}));
+  }}});
+  t.after(()=>{controller.abort();unmount();});
+  const all=root.querySelector('.mh-table-head').querySelector('input');all.checked=true;await all.fire('change');
+  const last=root.querySelectorAll('.mh-cell-check').at(-1).querySelector('input');last.checked=false;await last.fire('change');
+  const batch=findButton(root,'批量测试');assert.ok(batch);await batch.fire('click');await batch.fire('click');
+  assert.equal(started.length,3);assert.equal(findButton(root,'批量测试').disabled,true);
+  assert.equal(findButton(root,'批量测试').getAttribute('aria-busy'),'true');assert.equal(root.querySelector('.mh-batch-progress').textContent,'测试中 0/7');
+  for(let round=0;round<3;round++){
+    for(const [id,release] of [...pending]){pending.delete(id);release();}
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(maxActive,3);assert.deepEqual([...started].sort(),['0','1','2','3','4','5','6']);
+  assert.equal(root.querySelector('[role="dialog"]'),null);assert.match(root.textContent,/测试完成：5 项通过，2 项失败/);
+  const failure=root.querySelector('.mh-status-error');assert.equal(failure.textContent,'Network failed');
+  assert.ok(failure.parentElement.classList.contains('mh-cell-status'));assert.equal(failure.getAttribute('title'),'Network failed');
+  assert.equal(root.querySelector('.mh-row-error'),null);assert.equal(findButton(root,'批量测试').disabled,false);
+  await root.querySelectorAll('.mh-more-trigger')[0].fire('click');
+  const menu=root.querySelector('[role="menu"]');assert.doesNotMatch(menu.textContent,/测试连接/);
+  const first=root.querySelectorAll('.mh-server-row')[0];await findButton(first,'测试').fire('click');
+  const release=pending.get('0');pending.delete('0');release();await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(root.querySelector('[role="dialog"]'),'individual testing still opens its tool result');
+});
+
+test("Batch tests await the probe started by OAuth completion for a queued account", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn, delay) => { if (delay === 1200) poll = fn; return { delay }; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  const servers = ["a", "b", "c", "d"].map((id) => ({
+    id, name: `demo-${id}`, enabled: true, transport: { type: "http" }, targets: [],
+  }));
+  const pending = { status: "pending", authUrl: "https://auth.example.com/authorize", expiresAt: Date.now() + 120000 };
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const started = [];
+  const probes = new Map();
+  let completedLogin = false;
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: abort.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke(method, args) {
+      if (method === "overview") return Promise.resolve({
+        features: { oauthEnabled: true }, targets: [], servers: [...servers.slice(0, 3), {
+          ...servers[3], ...(completedLogin ? { oauth: { authenticated: true } } : { oauthPending: pending }),
+        }],
+      });
+      if (method === "oauth/status") {
+        completedLogin = true;
+        return Promise.resolve({ pending: { status: "completed" } });
+      }
+      assert.equal(method, "servers/probe");
+      started.push(args.id);
+      const probe = Promise.withResolvers();
+      probes.set(args.id, probe);
+      return probe.promise;
+    } },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+  const all = root.querySelector(".mh-table-head").querySelector("input");
+  all.checked = true;
+  await all.fire("change");
+  await findButton(root, "批量测试").fire("click");
+  assert.deepEqual(started, ["a", "b", "c"]);
+  await poll();
+  assert.ok(root.querySelector(".mh-modal-oauth-sync"));
+  const row = root.querySelectorAll(".mh-server-row").find((node) => node.textContent.includes("demo-d"));
+  await row.querySelector(".mh-sync-count").fire("click");
+  assert.match(root.querySelector('[role="dialog"]').textContent, /管理同步 AI/);
+  assert.deepEqual(started, ["a", "b", "c", "d"]);
+
+  for (const id of ["a", "b", "c"]) probes.get(id).resolve({ ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  const waiting = root.querySelector(".mh-batch-progress")?.textContent;
+  probes.get("d").resolve({ ok: true, tools: [{ name: "demo-tool" }] });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(waiting, "测试中 3/4");
+  assert.deepEqual(started, ["a", "b", "c", "d"], "the batch reuses the OAuth probe");
+  assert.match(root.textContent, /测试完成：4 项通过，0 项失败/);
+  assert.match(root.querySelector('[role="dialog"]').textContent, /管理同步 AI/);
+  assert.equal(root.querySelector(".mh-modal-test-result"), null);
+});
+
+test("Transport filter keeps its native select and pending OAuth actions stay with one account row", async (t) => {
+  const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const {renderServersTab}=await import('../page/tabs/servers.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
+  const pending={status:'pending',authUrl:'https://auth.example.com/authorize',expiresAt:Date.now()+120000};
+  const state={overview:{features:{oauthEnabled:true},servers:[
+    {id:'a',name:'demo',alias:'first',enabled:true,transport:{type:'http'},targets:[]},
+    {id:'b',name:'demo',alias:'second',enabled:true,transport:{type:'http'},targets:[]},
+  ]},selectedServerIds:new Set(),expandedGroups:new Set(['demo']),search:'',statusFilter:'all',transportFilter:'all',probes:{},probingIds:new Set(),applyingServerIds:new Set(),oauthPendingById:{a:pending}};
+  const copied=[],cancelled=[];let tree;
+  const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[],render:()=>{tree=renderServersTab(ctx);},copyOAuthLink:url=>copied.push(url),cancelOAuthLogin:server=>cancelled.push(server.id)};
+  ctx.render();const cards=tree.querySelectorAll('.mh-oauth-wait-bar');assert.equal(cards.length,1);assert.ok(cards[0].parentElement.classList.contains('is-child'));
+  assert.match(cards[0].textContent,/请在浏览器中完成登录/);assert.doesNotMatch(cards[0].textContent,/回调/);
+  assert.equal(cards[0].querySelector('a').getAttribute('href'),pending.authUrl);
+  await findButton(cards[0],'复制链接').fire('click');await findButton(cards[0],'取消').fire('click');
+  assert.deepEqual(copied,[pending.authUrl]);assert.deepEqual(cancelled,['a']);
+  assert.match(cards[0].parentElement.querySelector('.mh-cell-status').textContent,/等待授权/);
+  const select=tree.querySelector('.mh-type-filter');assert.equal(select.tag,'select');assert.equal(select.children.length,4);
+  assert.equal(tree.querySelector('.mh-type-filter-label').textContent,'全部类型');
+  select.value='stdio';await select.fire('change');assert.equal(state.transportFilter,'stdio');assert.equal(tree.querySelector('.mh-type-filter-label').textContent,'stdio');
+});
+
+test("OAuth cancellation keeps the pending card on failure and ignores a completion received during cancellation", async (t) => {
+  const {installFixtureDom,findButton,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  const timers=new Set();t.mock.method(globalThis,'setInterval',(fn,delay)=>{const timer={fn,delay};timers.add(timer);return timer;});t.mock.method(globalThis,'clearInterval',timer=>timers.delete(timer));
+  const pending={status:'pending',authUrl:'https://auth.example.com/authorize',expiresAt:Date.now()+120000};
+  const overview={features:{oauthEnabled:true},targets:[],servers:[{id:'a',name:'demo',enabled:true,transport:{type:'http'},targets:[],oauthPending:pending}]};
+  let finishStatus,failCancel,attempts=0;const root=new FixtureElement('root'),abort=new AbortController();
+  const unmount=await mount(root,{locale:'zh-CN',signal:abort.signal,onLocaleChange:()=>()=>{},onColorSchemeChange:()=>()=>{},backend:{invoke:async(method)=>{
+    if(method==='overview')return overview;
+    if(method==='oauth/status')return new Promise(resolve=>{finishStatus=resolve;});
+    assert.equal(method,'oauth/cancel');
+    if(attempts++===0)return new Promise((_,reject)=>{failCancel=reject;});
+    return {};
+  }}});t.after(()=>{abort.abort();unmount();});
+  const poll=[...timers].find(timer=>timer.delay===1200).fn();
+  await findButton(root.querySelector('.mh-oauth-wait-bar'),'取消').fire('click');
+  assert.equal(findButton(root.querySelector('.mh-oauth-wait-bar'),'取消').disabled,true);
+  finishStatus({pending:{status:'completed'}});await poll;assert.equal(root.querySelector('[role="dialog"]'),null);
+  failCancel(Error('Cancel unavailable'));await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(root.querySelector('.mh-oauth-wait-bar'));assert.equal(findButton(root.querySelector('.mh-oauth-wait-bar'),'取消').disabled,false);
+  assert.match(root.textContent,/Cancel unavailable/);
+  await findButton(root.querySelector('.mh-oauth-wait-bar'),'取消').fire('click');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(root.querySelector('.mh-oauth-wait-bar'),null);assert.equal([...timers].some(timer=>timer.delay===1200),false);
+});
+
+test("OAuth completion keeps AI sync confirmation visible when its connectivity probe returns tools", async (t) => {
+  const {installFixtureDom,FixtureElement}=await import('./dom-fixture.mjs');installFixtureDom(t);
+  let poll;t.mock.method(globalThis,'setInterval',(fn,delay)=>{if(delay===1200)poll=fn;return {delay};});t.mock.method(globalThis,'clearInterval',()=>{});
+  const server={id:'a',name:'demo',enabled:true,transport:{type:'http'},targets:[]};
+  let reads=0,probes=0;const root=new FixtureElement('root'),abort=new AbortController();
+  const unmount=await mount(root,{locale:'zh-CN',signal:abort.signal,onLocaleChange:()=>()=>{},onColorSchemeChange:()=>()=>{},backend:{invoke:async(method)=>{
+    if(method==='overview')return {features:{oauthEnabled:true},targets:[],servers:[reads++===0?{...server,oauthPending:{status:'pending',authUrl:'https://auth.example.com/authorize',expiresAt:Date.now()+120000}}:{...server,oauth:{authenticated:true,hasRefreshToken:true}}]};
+    if(method==='oauth/status')return {pending:{status:'completed'}};
+    assert.equal(method,'servers/probe');probes++;return {ok:true,tools:[{name:'demo-tool'}]};
+  }}});t.after(()=>{abort.abort();unmount();});
+  await poll();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(probes,1);assert.ok(root.querySelector('.mh-modal-oauth-sync'));assert.equal(root.querySelector('.mh-modal-test-result'),null);
 });
 
 test("AI detail paths prefer directory-boundary soft breaks without changing copied text",async(t)=>{
@@ -4528,4 +5016,127 @@ test("AI detail paths prefer directory-boundary soft breaks without changing cop
   const target={id:'ai',name:'AI',nativeServers:[],configPath:'C:/Users/Demo/AppData/Roaming/mcp_config.json'};
   const tree=renderTargetsTab({state:{overview:{}},t:createTranslator('en'),sortedTargets:()=>[target]});
   const path=tree.querySelector('.mh-detail-path');assert.equal(path.textContent,target.configPath);assert.equal(path.getAttribute('title'),target.configPath);assert.ok(path.querySelector('wbr'));
+});
+
+test("AI targets preview eight non-builtin MCPs and keep expansion per client", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const targets = [40, 9, 8].map((count, index) => ({
+    id: String(index), name: `Client ${index + 1}`, detected: true,
+    configPath: `C:/Demo/${index}.json`,
+    nativeServers: [{ name: "built-in tool", isBuiltin: true }, ...Array.from({ length: count }, (_, i) => ({ name: `Tool ${i + 1}` }))],
+  }));
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "en", signal: abort.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async () => ({ targets, servers: [] }) },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+  await findButton(root, "AI Targets").fire("click");
+
+  const detail = () => root.querySelector(".mh-client-detail");
+  const chips = () => detail().querySelector(".mh-chips").children.map(chip => chip.textContent);
+  const select = (index) => root.querySelectorAll(".mh-client-select")[index].fire("click");
+  assert.equal(chips().length, 8);
+  assert.match(detail().textContent, /40 total/);
+  await findButton(detail(), "Show all").fire("click");
+  assert.equal(chips().length, 40);
+  assert.ok(!chips().includes("built-in tool"));
+  await select(1);
+  assert.equal(chips().length, 8);
+  assert.ok(findButton(detail(), "Show all"));
+  await select(2);
+  assert.equal(chips().length, 8);
+  assert.equal(findButton(detail(), "Show all"), undefined);
+  await select(0);
+  assert.equal(chips().length, 40);
+  await findButton(detail(), "Show less").fire("click");
+  assert.equal(chips().length, 8);
+  await findButton(detail(), "Edit Path").fire("click");
+  const input = detail().querySelector(".mh-path-input");
+  input.value = "C:/Demo/unsaved.json";
+  await input.fire("input");
+  await findButton(detail(), "Show all").fire("click");
+  assert.equal(detail().querySelector(".mh-path-input").value, "C:/Demo/unsaved.json");
+  await findButton(detail(), "Cancel").fire("click");
+  assert.equal(detail().querySelector(".mh-detail-path").textContent, targets[0].configPath);
+});
+
+test("AI targets custom add and both native edit buttons open their existing dialogs", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const targets = ["A", "B"].map(id => ({ id, name: `Client ${id}`, detected: true, configPath: `C:/Demo/${id}.json` }));
+  const calls = [];
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: abort.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async (method, args) => {
+      if (method === "overview") return { targets, servers: [] };
+      calls.push({ method, args });
+      const target = targets.find(({ id }) => id === args?.targetId);
+      return { targetId: target.id, targetName: target.name, configPath: target.configPath, rawText: `{"client":"${target.id}"}`, exists: true };
+    } },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+  await findButton(root, "AI 配置").fire("click");
+
+  const addButtons = root.querySelectorAll("button").filter(button => button.textContent === "+ 添加");
+  assert.equal(addButtons.length, 1);
+  await addButtons[0].fire("click");
+  const dialog = () => root.querySelector('[role="dialog"]');
+  assert.match(dialog().textContent, /添加自定义目标/);
+  await findButton(dialog(), "取消").fire("click");
+  await findButton(root.querySelector(".mh-client-detail"), "编辑").fire("click");
+  assert.equal(dialog().querySelector("textarea").value, '{"client":"A"}');
+  await findButton(dialog(), "取消").fire("click");
+  await root.querySelectorAll(".mh-client-edit")[1].fire("click");
+  assert.equal(dialog().querySelector("textarea").value, '{"client":"B"}');
+  assert.deepEqual(calls, ["A", "B"].map(targetId => ({ method: "targets/read-raw", args: { targetId } })));
+});
+
+test("Shared header keeps both configuration shortcuts usable across all four modules", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const overview = {
+    servers: [{ id: "demo", name: "demo", enabled: true, transport: { type: "stdio", command: "demo" } }],
+    targets: [],
+    features: { autoSyncEnabled: false },
+    autoSync: { enabled: true, targetIds: [] },
+  };
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "zh-CN", signal: abort.signal, onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async method => {
+      if (method === "backups/list") return { backups: [] };
+      assert.equal(method, "overview");
+      return overview;
+    } },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+  const dialog = () => root.querySelector('[role="dialog"]');
+
+  for (const label of ["MCP 服务", "AI 配置", "自动同步", "项目与备份"]) {
+    const tab = () => root.querySelectorAll('[role="tab"]').find(node => node.textContent === label);
+    const shortcut = text => findButton(root.querySelector(".mh-header-actions"), text);
+    await tab().fire("click");
+    assert.equal(tab().getAttribute("aria-selected"), "true");
+    assert.equal(root.querySelector("h1").textContent, "MCP 统一中心");
+    const sync = root.querySelector(".mh-nav-sync");
+    assert.equal(sync.textContent, "自动同步");
+    assert.equal(sync.querySelector(".mh-status-pill").getAttribute("title"), "自动同步已关闭");
+    assert.equal(sync.querySelector("time"), null);
+
+    assert.equal(shortcut("快速配置").disabled, false);
+    await shortcut("快速配置").fire("click");
+    assert.match(dialog().textContent, /demo/);
+    await findButton(dialog(), "取消").fire("click");
+
+    await shortcut("添加 MCP").fire("click");
+    assert.ok(dialog().querySelector(".mh-code-input"));
+    await findButton(dialog(), "取消").fire("click");
+    assert.equal(tab().getAttribute("aria-selected"), "true");
+  }
 });

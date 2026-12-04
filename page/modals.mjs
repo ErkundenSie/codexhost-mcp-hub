@@ -8,7 +8,7 @@ import {
   resolveTransportForTarget,
   transportSignature,
 } from "../shared/models.mjs";
-import { el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor } from "./dom.mjs";
+import { el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor, pathText } from "./dom.mjs";
 
 function makeWizardBoltIcon() {
   return svgEl(
@@ -53,6 +53,15 @@ function buildTransportFromForm(m) {
   return transport;
 }
 
+function renderAiTargetGrid(managed, selectedTargets, render, busy = false) {
+  return el("div", { className: "mh-ai-grid" }, managed.map(tg => {
+    const selected = selectedTargets.has(tg.id);
+    return el("button", { className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`, "aria-pressed": String(selected), disabled: busy,
+      onClick: () => { selected ? selectedTargets.delete(tg.id) : selectedTargets.add(tg.id); render(); },
+    }, [el("span", { text: tg.shortName || tg.name }), el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" })]);
+  }));
+}
+
 function renderServerFormFields(ctx, m, targetSetKey) {
   const { t, render, managedTargets } = ctx;
   const managed = managedTargets();
@@ -65,11 +74,10 @@ function renderServerFormFields(ctx, m, targetSetKey) {
   ]);
   return el("div", { className: "mh-form-grid" }, [
     m.type === "edit-server" ? el("div", { className: "mh-editor-identity" }, [
-      el("span", { className: "mh-avatar is-blue", text: m.name.charAt(0).toUpperCase() }),
+      el("span", { className: "mh-avatar", text: m.name.charAt(0).toUpperCase() }),
       el("div", {}, [el("strong", { text: m.name }), el("small", { text: m.transportType === "stdio" ? "stdio" : "HTTP / Streamable HTTP" })]),
     ]) : null,
     field("name", "fieldName"),
-    field("alias", "fieldAlias"),
     field("description", "fieldDesc"),
     el("label", { className: "mh-field" }, [el("span", { text: t("fieldTransport") }),
       el("select", { className: "mh-select", value: m.transportType,
@@ -77,9 +85,8 @@ function renderServerFormFields(ctx, m, targetSetKey) {
         [el("option", { value: "stdio", text: "stdio" }), el("option", { value: "http", text: "HTTP / Streamable HTTP" }), el("option", { value: "sse", text: "SSE" })]),
     ]),
     ...(m.transportType === "stdio" ? [field("command", "fieldCommand"), field("argsText", "fieldArgs", true)] : [field("url", "fieldUrl")]),
-    el("details", { className: "mh-advanced", open: m.advancedOpen,
-      onToggle: e => { m.advancedOpen = e.target.open; } }, [
-      el("summary", {}, [icon("shield", 16), el("span", { text: t("advancedAuth") }), icon("chevron")]),
+    el("section", { className: "mh-advanced", "aria-label": t("advancedAuth") }, [
+      el("div", { className: "mh-advanced-title" }, [icon("shield", 16), el("span", { text: t("advancedAuth") })]),
       el("div", { className: "mh-form-grid" }, m.transportType === "stdio"
         ? [field("envText", "fieldEnv", true, "API_KEY=xxx"), field("cwd", "fieldCwd")]
         : [field("headersText", "fieldHeaders", true, "Authorization: Bearer xxx"), field("bearerTokenEnvVar", "fieldBearerEnv")]),
@@ -91,12 +98,7 @@ function renderServerFormFields(ctx, m, targetSetKey) {
           el("button", { className: "mh-btn-link", text: t("btnSelectNone"), onClick: () => { m[targetSetKey] = new Set(); render(); } }),
         ]),
       ]),
-      el("div", { className: "mh-ai-grid" }, managed.map(tg => {
-        const selected = targetsSet.has(tg.id);
-        return el("button", { className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`, "aria-pressed": String(selected),
-          onClick: () => { selected ? targetsSet.delete(tg.id) : targetsSet.add(tg.id); render(); } },
-          [el("span", { text: tg.shortName || tg.name }), el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" })]);
-      })),
+      renderAiTargetGrid(managed, targetsSet, render),
     ]),
   ]);
 }
@@ -202,6 +204,7 @@ export function renderModal(ctx) {
   const { state, api, t, render, showToast, managedTargets } = ctx;
   const m = state.modal;
   if (!m) return null;
+  const isDrawer = m.type === "edit-server" || m.type === "test-result";
 
   const close = () => {
     if (m.busy || state.syncing) return;
@@ -215,7 +218,105 @@ export function renderModal(ctx) {
   let body = [];
   let footer = [];
 
-  if (m.type === "batch-apply") {
+  if (m.type === "add-custom-target") {
+    const custom = state.customTargetDraft ||= { name: "", configPath: "", rootKey: "mcpServers" };
+    title = t("modalAddCustomTargetTitle");
+    body = [el("div", { className: "mh-form-grid" }, [
+      ...[["name", "customTargetName"], ["rootKey", "customTargetRootKey"], ["configPath", "customTargetPath"]].map(([key, label]) => el("label", { className: "mh-field" }, [
+        el("span", { text: t(label) }),
+        el("input", { className: "mh-input", value: custom[key], disabled: m.busy, "data-keep-focus": `custom-${key}`,
+          onInput: e => { custom[key] = e.target.value; } }),
+      ])),
+      m.error ? el("div", { className: "mh-probe-bar is-err", role: "alert", text: m.error }) : null,
+    ])];
+    footer = [
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
+      el("button", { className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`, text: t("btnSave"), disabled: m.busy, "aria-busy": String(Boolean(m.busy)),
+        onClick: async () => {
+          if (m.busy) return;
+          m.busy = true;
+          m.error = null;
+          render();
+          try {
+            state.overview = await api.backend.invoke("targets/custom-add", { ...custom });
+            state.customTargetDraft = null;
+            state.modal = null;
+          } catch (err) {
+            m.error = err instanceof Error ? err.message : String(err);
+          } finally {
+            m.busy = false;
+            render();
+          }
+        },
+      }),
+    ];
+  } else if (m.type === "server-targets") {
+    const managed = managedTargets();
+    const variants = (state.overview?.servers ?? []).filter(s => m.variantIds.includes(s.id));
+    const server = variants.find(s => s.id === m.serverId);
+    title = t("manageServerTargets");
+    body = [
+      el("p", { className: "mh-desc", text: t("serverTargetsHint") }),
+      variants.length > 1 ? el("label", { className: "mh-field" }, [
+        el("span", { text: t("serverTargetsVariant") }),
+        el("select", { className: "mh-select", value: m.serverId, disabled: m.busy,
+          onChange: e => {
+            m.serverId = e.target.value;
+            m.targets = new Set(variants.find(s => s.id === m.serverId)?.targets ?? []);
+            m.error = null;
+            m.results = [];
+            render();
+          },
+        }, variants.map(s => el("option", { value: s.id, text: `${s.name} · ${s.alias || t("variantDefaultLabel")}` }))),
+      ]) : el("strong", { text: server?.name || "" }),
+      server ? el("p", { className: "mh-desc", text: formatTransportPreview(server.transport) }) : null,
+      el("div", { className: "mh-ai-panel-head" }, [
+        el("strong", { text: t("fieldTargets") }),
+        el("div", { className: "mh-actions" }, [
+          el("small", { text: t("selectedTargetCount", { count: managed.filter(tg => m.targets.has(tg.id)).length, total: managed.length }) }),
+          el("button", { className: "mh-btn-link", text: t("btnSelectAll"), disabled: m.busy,
+            onClick: () => { managed.forEach(tg => m.targets.add(tg.id)); render(); } }),
+          el("button", { className: "mh-btn-link", text: t("btnSelectNone"), disabled: m.busy,
+            onClick: () => { managed.forEach(tg => m.targets.delete(tg.id)); render(); } }),
+        ]),
+      ]),
+      renderAiTargetGrid(managed, m.targets, render, m.busy),
+      m.error ? el("p", { className: "mh-probe-bar is-err", role: "alert", text: m.error }) : null,
+      ...(m.results ?? []).filter(r => r.status === "error").map(r => el("p", { className: "mh-probe-bar is-err", text: `${r.targetName}: ${r.error}` })),
+    ];
+    footer = [
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
+      el("button", { className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`, text: t("btnApplyNow"), "aria-busy": String(Boolean(m.busy)),
+        disabled: m.busy || state.syncing || !server || !managed.length,
+        onClick: async () => {
+          if (m.busy || state.syncing) return;
+          m.busy = true;
+          state.syncing = true;
+          m.error = null;
+          m.results = [];
+          render();
+          try {
+            state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: true });
+            const res = await api.backend.invoke("servers/apply-single", { id: m.serverId });
+            state.overview = res.overview;
+            if (res.errorCount > 0) {
+              m.error = t("syncPartialErr", { count: res.errorCount });
+              m.results = res.results;
+            } else {
+              state.modal = null;
+              showToast(t("syncDone", { count: res.updatedCount }));
+            }
+          } catch (err) {
+            m.error = err instanceof Error ? err.message : String(err);
+          } finally {
+            m.busy = false;
+            state.syncing = false;
+            render();
+          }
+        },
+      }),
+    ];
+  } else if (m.type === "batch-apply") {
     const managed = managedTargets();
     const allServers = state.overview?.servers ?? [];
     const isStep1 = m.step === 1;
@@ -268,7 +369,7 @@ export function renderModal(ctx) {
         ]),
         el(
           "div",
-          { className: "mh-list", style: "gap:8px" },
+          { className: "mh-list mh-wizard-list", style: "gap:8px", "data-scroll-region": "wizard-mcp-list", role: "group", "aria-label": t("modalBatchStep1Hint"), tabindex: "0" },
           allServers.filter(s => !m.search || `${s.name} ${s.alias || ""}`.toLowerCase().includes(m.search.toLowerCase())).map((s) => {
             const picked = selectedSet.has(s.id);
             const togglePick = () => {
@@ -427,9 +528,10 @@ export function renderModal(ctx) {
           : null,
         el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
         el("button", {
-          className: `mh-btn ${isAdd ? "mh-btn-apply" : "mh-btn-danger"}`,
+          className: `mh-btn ${isAdd ? "mh-btn-apply" : "mh-btn-danger"} ${state.syncing ? "is-busy" : ""}`,
+          "aria-busy": String(state.syncing),
           disabled: state.syncing || m.targets.size === 0,
-          text: state.syncing ? t("btnSyncing") : isAdd ? t("btnApplyNow") : t("removeShort"),
+          text: isAdd ? t("btnApplyNow") : t("removeShort"),
           onClick: async () => {
             state.syncing = true;
             render();
@@ -893,13 +995,18 @@ export function renderModal(ctx) {
   } else if (m.type === "oauth-accounts") {
     const server = (state.overview?.servers || []).find(s => s.id === m.serverId);
     title = t("manageOAuth");
-    body = [el("p", { text: `${server?.name || ""} · ${server?.alias || t("variantDefaultLabel")}` }),
+    body = [el("div", { className: "mh-oauth-account" }, [
+      el("div", { className: "mh-editor-identity" }, [
+        el("span", { className: "mh-avatar", text: server?.name?.charAt(0).toUpperCase() || "" }),
+        el("div", {}, [el("strong", { text: server?.name || "" }), el("small", { text: server?.alias || t("variantDefaultLabel") })]),
+      ]),
       el("div", { className: "mh-actions" }, [
         el("button", { className: "mh-btn", text: t("oauthMenuLogin"), onClick: () => server && ctx.openOAuthConfirmModal(server) }),
         server?.oauth?.hasRefreshToken ? el("button", { className: "mh-btn", text: t("oauthMenuRefresh"), disabled: state.oauthBusyIds.has(m.serverId), onClick: () => void ctx.refreshOAuthToken(server) }) : null,
         server?.oauth?.authenticated ? el("button", { className: "mh-btn mh-btn-danger", text: t("oauthMenuLogout"), disabled: state.oauthBusyIds.has(m.serverId), onClick: () => void ctx.logoutOAuth(server) }) : null,
         server ? el("button", { className: "mh-btn", text: t("addVariant"), onClick: () => ctx.openCloneServerModal(server) }) : null,
-      ])];
+      ]),
+    ])];
     footer = [el("button", { className: "mh-btn", text: t("btnClose"), onClick: close })];
   } else if (m.type === "oauth-no-dcr") {
     title = t("oauthNoDcrTitle", { name: m.serverName });
@@ -1019,11 +1126,10 @@ export function renderModal(ctx) {
         onClick: close,
       }),
       el("button", {
-        className: "mh-btn mh-btn-primary",
+        className: `mh-btn mh-btn-primary ${state.syncing ? "is-busy" : ""}`,
+        "aria-busy": String(state.syncing),
         disabled: state.syncing || m.targets.size === 0,
-        text: state.syncing
-          ? t("oauthModalApplying")
-          : t("oauthModalApplyBtn", { count: m.targets.size }),
+        text: t("oauthModalApplyBtn", { count: m.targets.size }),
         onClick: () => ctx.applyOAuthHeaderToTargets(m.serverId, m.serverName, [...m.targets]),
       }),
     ];
@@ -1054,8 +1160,8 @@ export function renderModal(ctx) {
     const editError = (res) => res.code === "CONFIG_CONFLICT" ? t("configEditConflict")
       : res.code === "CONFIG_PROTECTED" ? t("configEditProtected") : res.error;
     const saveButton = el("button", {
-      className: "mh-btn mh-btn-primary",
-      text: m.busy ? t("configEditSaving") : t("btnSave"),
+      className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
+      text: t("btnSave"), "aria-busy": String(Boolean(m.busy)),
       disabled: m.busy || m.draft === m.rawText,
       onClick: async () => {
         if (m.busy || state.syncing) return;
@@ -1085,36 +1191,40 @@ export function renderModal(ctx) {
       },
     });
     body = [
-      el("div", { className: "mh-path-readonly", style: "margin-top:0;margin-bottom:10px" }, [
-        el("span", { className: "mh-path-readonly-text", title: m.configPath, text: m.configPath }),
+      el("div", { className: "mh-path-readonly" }, [
+        el("span", { className: "mh-path-label", text: t("configFile") }),
+        el("span", { className: "mh-path-readonly-text", title: m.configPath }, pathText(m.configPath)),
       ]),
-      el("div", { className: "mh-ai-panel-head" }, [el("strong", { text: t("fullConfig") }), el("span", { className: "mh-tag", text: fmtLabel })]),
       m.error ? el("div", { className: "mh-probe-bar is-err", style: "margin:0 0 10px", text: m.error }) : null,
       !m.exists ? el("p", { className: "mh-desc", text: t("targetConfigEmpty") }) : null,
-      codeEditor({
-        value: m.draft, disabled: m.busy,
-        spellcheck: "false", wrap: "off", "aria-label": t("targetEditConfig"),
-        "data-keep-focus": `config-editor-${m.targetId}`,
-        onInput: (event) => {
-          m.draft = event.target.value;
-          saveButton.disabled = m.busy || m.draft === m.rawText;
-        },
-      }),
-      el("div", { className: "mh-notice" }, [icon("shield", 16), el("div", {}, [el("span", { text: t("saveSyncNotice") }), el("small", { text: t("configEditHint") })])]),
-    ];
-    footer = [
-      el("button", {
-            className: "mh-btn",
-            text: t("btnCopyContent"),
-            onClick: async () => {
+      el("div", { className: "mh-config-editor-panel" }, [
+        el("div", { className: "mh-config-editor-toolbar" }, [
+          el("strong", { text: t("fullConfig") }),
+          el("div", { className: "mh-config-editor-tools" }, [
+            el("span", { className: "mh-tag", text: fmtLabel }),
+            el("button", { className: "mh-btn-link mh-config-copy", onClick: async () => {
               try {
                 await navigator.clipboard.writeText(m.draft);
                 showToast(t("btnCopied"));
               } catch (err) {
                 showToast(err instanceof Error ? err.message : String(err), true);
               }
-            },
-      }),
+            } }, [icon("copy", 14), el("span", { text: t("btnCopyContent") })]),
+          ]),
+        ]),
+        codeEditor({
+          value: m.draft, disabled: m.busy,
+          spellcheck: "false", wrap: "off", "aria-label": t("targetEditConfig"),
+          "data-keep-focus": `config-editor-${m.targetId}`,
+          onInput: (event) => {
+            m.draft = event.target.value;
+            saveButton.disabled = m.busy || m.draft === m.rawText;
+          },
+        }),
+      ]),
+      el("div", { className: "mh-notice mh-config-edit-notice" }, [icon("shield", 16), el("div", {}, [el("span", { text: t("saveSyncNotice") }), el("small", { text: t("configEditHint") })])]),
+    ];
+    footer = [
       el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
       saveButton,
     ];
@@ -1163,8 +1273,8 @@ export function renderModal(ctx) {
     footer = [
       el("button", { className: "mh-btn", text: m.finished ? t("btnClose") : t("configEditOnlyCurrent"), disabled: m.busy, onClick: close }),
       !m.finished ? el("button", {
-        className: "mh-btn mh-btn-primary",
-        text: m.busy ? t("configEditSyncing") : t("configEditConfirmSync", { count: m.selected.size }),
+        className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
+        text: t("configEditConfirmSync", { count: m.selected.size }), "aria-busy": String(Boolean(m.busy)),
         disabled: m.busy || !m.selected.size || !m.syncToken,
         onClick: async () => {
           if (m.busy || state.syncing) return;
@@ -1217,23 +1327,23 @@ export function renderModal(ctx) {
   return el(
     "div",
     {
-      className: `mh-modal-backdrop ${m.type === "edit-server" || m.type === "test-result" ? "is-drawer" : ""}`,
+      className: `mh-modal-backdrop ${isDrawer ? "is-drawer" : ""}`,
       onClick: (e) => {
-        if (e.target === e.currentTarget && m.type !== "edit-server" && m.type !== "test-result") close();
+        if (e.target === e.currentTarget && !isDrawer) close();
       },
     },
     [
-      el("div", { className: `mh-modal mh-modal-${m.type}`, role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: "-1" }, [
+      el("div", { className: `mh-modal mh-modal-${m.type} ${m.type === "batch-apply" && m.step === 1 ? "is-picking" : ""}`, role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: "-1" }, [
         el("div", { className: "mh-modal-head" }, [
           el("div", { className: "mh-modal-heading" }, [
             el("span", { className: "mh-modal-title-wrap", id: "mh-dialog-title" }, [titleIcon, el("span", { text: title })]),
             el("p", { className: "mh-desc", text: m.type === "edit-server" ? t("editServerSubtitle") : m.type === "batch-apply" ? t("wizardSubtitle") : m.type === "add-unified" ? t("addSubtitle") : m.type === "edit-config" ? `${m.targetName || m.targetId} · ${t("backupBeforeWrite")}` : "" }),
           ]),
-          el("button", { className: "mh-btn mh-btn-sm", text: "×", "aria-label": t("btnClose"), disabled: m.busy || state.syncing, onClick: close }),
+          !isDrawer ? el("button", { className: "mh-btn mh-modal-close", text: "×", "aria-label": t("btnClose"), disabled: m.busy || state.syncing, onClick: close }) : null,
         ]),
         modalTabs,
         el("div", { className: "mh-modal-body", "data-scroll-region": `${m.type}-${m.step || ""}` }, body),
-        el("div", { className: `mh-modal-foot ${(m.type === "confirm-config-sync" && !m.finished) || m.type === "edit-config" || (m.type === "batch-apply" && m.fromWizard && m.step === 2) ? "has-leading-action" : ""}` }, [
+        el("div", { className: `mh-modal-foot ${(m.type === "confirm-config-sync" && !m.finished) || (m.type === "batch-apply" && m.fromWizard && m.step === 2) ? "has-leading-action" : ""}` }, [
           m.type === "edit-server" ? el("span", { className: "mh-footer-note" }, [icon("shield"), el("span", { text: t("backupBeforeWrite") })]) : null,
           ...footer,
         ]),
