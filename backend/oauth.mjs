@@ -126,9 +126,17 @@ function parseResourceMetadataUrl(wwwAuthHeader) {
   return null;
 }
 
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000) {
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000, externalSignal = null) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), Math.max(50, timeoutMs));
   try {
     const resp = await fetch(url, { ...options, signal: controller.signal });
     const text = await resp.text();
@@ -141,52 +149,70 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000) {
     return { ok: resp.ok, status: resp.status, headers: resp.headers, json, text };
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
-export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
+export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options = {}) {
   const targetUrl = new URL(serverUrl);
   const origin = targetUrl.origin;
   const pathNoSlash = targetUrl.pathname.replace(/\/+$/, "");
+  const totalBudgetMs = Math.max(500, Number(timeoutMs) || 5000);
+  const deadline =
+    typeof options?.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? options.deadlineMs
+      : Date.now() + totalBudgetMs;
+  const remaining = (capMs) => {
+    const left = deadline - Date.now();
+    if (left <= 80) return 0;
+    return Math.min(left, Math.max(200, capMs));
+  };
+  const stepCap = Math.min(2500, Math.max(500, Math.floor(totalBudgetMs * 0.4)));
 
   // 1. Inspect WWW-Authenticate for RFC 9728 resource_metadata hint (POST, with GET fallback for SSE)
   let resourceMetaFromHeader = null;
-  try {
-    const probe = await fetchJsonWithTimeout(
-      serverUrl,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "codexhost-mcp-hub", version: readClientVersion() },
-          },
-        }),
-      },
-      Math.min(timeoutMs, 4000),
-    );
-    resourceMetaFromHeader = parseResourceMetadataUrl(probe.headers.get("www-authenticate"));
-    if (!resourceMetaFromHeader && (probe.status === 405 || probe.status === 404 || probe.status === 400)) {
-      const getProbe = await fetchJsonWithTimeout(
+  const probeBudget = remaining(stepCap);
+  if (probeBudget > 0) {
+    try {
+      const probe = await fetchJsonWithTimeout(
         serverUrl,
         {
-          method: "GET",
-          headers: { Accept: "text/event-stream, application/json" },
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2024-11-05",
+              capabilities: {},
+              clientInfo: { name: "codexhost-mcp-hub", version: readClientVersion() },
+            },
+          }),
         },
-        Math.min(timeoutMs, 3000),
+        probeBudget,
       );
-      resourceMetaFromHeader = parseResourceMetadataUrl(getProbe.headers.get("www-authenticate"));
+      resourceMetaFromHeader = parseResourceMetadataUrl(probe.headers.get("www-authenticate"));
+      const getBudget = remaining(Math.min(stepCap, 2000));
+      if (!resourceMetaFromHeader && getBudget > 0 && (probe.status === 405 || probe.status === 404 || probe.status === 400)) {
+        const getProbe = await fetchJsonWithTimeout(
+          serverUrl,
+          {
+            method: "GET",
+            headers: { Accept: "text/event-stream, application/json" },
+          },
+          getBudget,
+        );
+        resourceMetaFromHeader = parseResourceMetadataUrl(getProbe.headers.get("www-authenticate"));
+      }
+    } catch {
+      // Continue to well-known fallback discovery
     }
-  } catch {
-    // Continue to well-known fallback discovery
   }
 
   // 2. Fetch RFC 9728 Protected Resource Metadata
@@ -199,8 +225,10 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
 
   let protectedMeta = null;
   for (const url of [...new Set(prmCandidates)]) {
+    const budget = remaining(stepCap);
+    if (budget <= 0) break;
     try {
-      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, timeoutMs);
+      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget);
       if (res.ok && res.json && typeof res.json === "object") {
         protectedMeta = res.json;
         break;
@@ -229,8 +257,10 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000) {
 
   let authMeta = null;
   for (const url of [...new Set(asCandidates)]) {
+    const budget = remaining(stepCap);
+    if (budget <= 0) break;
     try {
-      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, timeoutMs);
+      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget);
       if (
         res.ok &&
         res.json &&
@@ -321,10 +351,11 @@ function buildTokenFormBody(params) {
 }
 
 export class OAuthManager {
-  constructor({ dataDir, onChange = null }) {
+  constructor({ dataDir, onChange = null, onTokenRefreshed = null }) {
     this.dataDir = dataDir;
     this.tokensPath = path.join(dataDir, TOKENS_FILE);
     this.onChange = onChange;
+    this.onTokenRefreshed = onTokenRefreshed;
     /** @type {Map<string, object>} keyed by server.id */
     this.sessions = new Map();
     /** @type {Map<string, Promise<object>>} keyed by normalized serverKey to prevent double refresh */
@@ -357,7 +388,7 @@ export class OAuthManager {
 
   async _saveTokens(map) {
     this._cache = map;
-    await atomicWriteText(this.tokensPath, JSON.stringify(map, null, 2) + "\n");
+    await atomicWriteText(this.tokensPath, JSON.stringify(map, null, 2) + "\n", { mode: 0o600 });
     if (process.platform !== "win32") {
       await chmod(this.tokensPath, 0o600).catch(() => {});
     }
@@ -491,6 +522,14 @@ export class OAuthManager {
   _cleanupSession(serverId, finalStatus = null, error = null) {
     const sess = this.sessions.get(serverId);
     if (!sess) return;
+    if (finalStatus !== "completed") {
+      sess.cancelled = true;
+      try {
+        sess.abortController?.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
     if (sess.timer) {
       clearTimeout(sess.timer);
       sess.timer = null;
@@ -521,6 +560,9 @@ export class OAuthManager {
   }
 
   async _exchangeCode(sess, code) {
+    if (sess.cancelled || this.sessions.get(sess.serverId) !== sess) {
+      throw new Error("OAuth login was cancelled");
+    }
     const payload = buildTokenFormBody({
       grant_type: "authorization_code",
       code,
@@ -541,14 +583,21 @@ export class OAuthManager {
         body: payload,
       },
       8000,
+      sess.abortController?.signal ?? null,
     );
+    if (sess.cancelled || this.sessions.get(sess.serverId) !== sess) {
+      throw new Error("OAuth login was cancelled while exchanging authorization code");
+    }
     if (!res.ok || !res.json || typeof res.json.access_token !== "string" || !res.json.access_token) {
       const errMsg = res.json?.error_description || res.json?.error || `HTTP ${res.status}`;
       throw new Error(`Token exchange failed: ${errMsg}`);
     }
     const expiresIn = Number(res.json.expires_in);
     const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : null;
-    await this._withTokenLock(async () => {
+    const committed = await this._withTokenLock(async () => {
+      if (sess.cancelled || this.sessions.get(sess.serverId) !== sess) {
+        return false;
+      }
       const tokens = await this._loadTokens();
       const storageKey = makeOAuthTokenKey(sess.serverId, sess.serverUrl);
       tokens[storageKey] = {
@@ -569,7 +618,11 @@ export class OAuthManager {
         obtainedAt: new Date().toISOString(),
       };
       await this._saveTokens(tokens);
+      return true;
     });
+    if (!committed) {
+      throw new Error("OAuth login was cancelled before saving token");
+    }
   }
 
   async startLogin(server, timeoutMs = 5000) {
@@ -611,9 +664,12 @@ export class OAuthManager {
 
     let meta;
     let client;
+    const totalDeadline = Date.now() + Math.max(2000, Math.round((Number(timeoutMs) || 5000) * 1.4));
     try {
-      meta = await discoverOAuthMetadata(url, timeoutMs);
-      client = await registerDynamicClient(meta.registrationEndpoint, redirectUri, timeoutMs, meta.authOrigin);
+      const discoveryDeadline = Date.now() + Math.max(1200, Number(timeoutMs) || 5000);
+      meta = await discoverOAuthMetadata(url, timeoutMs, { deadlineMs: Math.min(discoveryDeadline, totalDeadline) });
+      const dcrTimeout = Math.max(500, totalDeadline - Date.now());
+      client = await registerDynamicClient(meta.registrationEndpoint, redirectUri, dcrTimeout, meta.authOrigin);
     } catch (err) {
       try {
         httpServer.close();
@@ -655,6 +711,8 @@ export class OAuthManager {
       httpServer,
       status: "pending",
       exchanging: false,
+      cancelled: false,
+      abortController: new AbortController(),
       error: null,
       createdAt: Date.now(),
       expiresAt: Date.now() + SESSION_TTL_MS,
@@ -709,6 +767,17 @@ export class OAuthManager {
 
         sess.exchanging = true;
         await this._exchangeCode(sess, code);
+        if (sess.cancelled || this.sessions.get(server.id) !== sess) {
+          res.writeHead(409, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            renderCallbackHtml({
+              ok: false,
+              title: "OAuth Cancelled",
+              detail: "Authorization was cancelled before completion.",
+            }),
+          );
+          return;
+        }
         this._cleanupSession(server.id, "completed", null);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(
@@ -721,10 +790,12 @@ export class OAuthManager {
         this.onChange?.();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        this._cleanupSession(server.id, "error", msg);
+        if (this.sessions.get(server.id) === sess && !sess.cancelled) {
+          this._cleanupSession(server.id, "error", msg);
+        }
         if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(renderCallbackHtml({ ok: false, title: "OAuth Error", detail: msg }));
+          res.writeHead(sess.cancelled ? 409 : 500, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(renderCallbackHtml({ ok: false, title: sess.cancelled ? "OAuth Cancelled" : "OAuth Error", detail: msg }));
         }
         this.onChange?.();
       }
@@ -929,6 +1000,13 @@ export class OAuthManager {
       try {
         const refreshed = await this.refreshTokenWithDetails(serverUrl, timeoutMs, serverId);
         if (refreshed?.accessToken) {
+          if (typeof this.onTokenRefreshed === "function") {
+            try {
+              await this.onTokenRefreshed(refreshed);
+            } catch {
+              // Do not fail probe when propagating refreshed token to native targets
+            }
+          }
           return { accessToken: refreshed.accessToken, tokenType: refreshed.tokenType || "Bearer" };
         }
       } catch {
@@ -941,9 +1019,12 @@ export class OAuthManager {
   }
 
   async logout(serverUrl, serverId = null) {
+    const id = typeof serverId === "string" ? serverId.trim() : "";
+    if (id) {
+      this._cleanupSession(id, null);
+    }
     return this._withTokenLock(async () => {
       const tokens = await this._loadTokens();
-      const id = typeof serverId === "string" ? serverId.trim() : "";
       let removed = false;
       if (id && `card:${id}` in tokens) {
         delete tokens[`card:${id}`];
@@ -966,6 +1047,7 @@ export class OAuthManager {
   async deleteCardToken(serverId) {
     const id = typeof serverId === "string" ? serverId.trim() : "";
     if (!id) return { ok: true };
+    this._cleanupSession(id, null);
     return this._withTokenLock(async () => {
       const tokens = await this._loadTokens();
       if (`card:${id}` in tokens) {

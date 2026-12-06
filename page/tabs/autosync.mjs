@@ -38,14 +38,38 @@ export function renderAutoSyncTab(ctx) {
   const selectedTargetSet = new Set(cfg.targetIds ?? []);
   const primaryTarget = managed.find((x) => x.id === cfg.primaryTargetId) || managed[0];
 
-  async function patchConfig(patch) {
-    if (state.overview?.features?.autoSyncEnabled === false) return;
-    try {
-      state.overview = await api.backend.invoke("autosync/set-config", patch);
+  function patchConfig(patch) {
+    if (state.overview?.features?.autoSyncEnabled === false) return Promise.resolve();
+    if (state.overview) {
+      state.overview = {
+        ...state.overview,
+        autoSync: {
+          ...(state.overview.autoSync ?? cfg),
+          ...patch,
+        },
+      };
       render();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
     }
+    const seq = (state._autoSyncSeq = (state._autoSyncSeq || 0) + 1);
+    const prevQueue = state._autoSyncQueue || Promise.resolve();
+    const run = prevQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const nextOverview = await api.backend.invoke("autosync/set-config", patch);
+          if (state._autoSyncSeq === seq) {
+            state.overview = nextOverview;
+            render();
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+          if (state._autoSyncSeq === seq) {
+            await ctx.refreshOverview?.().catch(() => {});
+          }
+        }
+      });
+    state._autoSyncQueue = run;
+    return run;
   }
 
   const featureDisabledBySetting = state.overview?.features?.autoSyncEnabled === false;
@@ -266,9 +290,11 @@ export function renderAutoSyncTab(ctx) {
               className: `mh-as-ai-pill ${on ? "is-on" : ""}`,
               "aria-pressed": String(on),
               onClick: () => {
-                const next = on
-                  ? [...selectedTargetSet].filter((id) => id !== tg.id)
-                  : [...selectedTargetSet, tg.id];
+                const liveIds = state.overview?.autoSync?.targetIds ?? [...selectedTargetSet];
+                const liveSet = new Set(liveIds);
+                const next = liveSet.has(tg.id)
+                  ? [...liveSet].filter((id) => id !== tg.id)
+                  : [...liveSet, tg.id];
                 void patchConfig({ targetIds: next });
               },
             },
@@ -342,9 +368,11 @@ export function renderAutoSyncTab(ctx) {
                       "aria-pressed": String(active),
                       title: name,
                       onClick: () => {
-                        const next = active
-                          ? [...selectedMcpSet].filter((x) => x !== name)
-                          : [...selectedMcpSet, name];
+                        const liveNames = state.overview?.autoSync?.selectedMcpNames ?? [...selectedMcpSet];
+                        const liveSet = new Set(liveNames);
+                        const next = liveSet.has(name)
+                          ? [...liveSet].filter((x) => x !== name)
+                          : [...liveSet, name];
                         void patchConfig({ selectedMcpNames: next });
                       },
                     },

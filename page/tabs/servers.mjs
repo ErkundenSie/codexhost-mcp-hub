@@ -39,10 +39,10 @@ export function hasManualAuth(server) {
 
 export function connectionState(server, probe, oauthEnabled) {
   if (server.enabled === false) return { key: "statusDisabled", tone: "muted" };
+  if (probe?.needsAuth) return { key: "statusLogin", tone: "warn" };
   if (probe?.ok) {
     return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
   }
-  if (probe?.needsAuth) return { key: "statusLogin", tone: "warn" };
   if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
   if (server.oauth?.authenticated && !server.oauth?.expired) {
     return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };

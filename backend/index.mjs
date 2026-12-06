@@ -25,6 +25,7 @@ import {
   getProjectTargetDescriptors,
   readTargetConfig,
   parseTargetConfigText,
+  supportsNativeDisable,
 } from "./adapters.mjs";
 import { configEditError, configRevision, diffConfigServers, planConfigEditTarget, sameNativeServer } from "./config-edit.mjs";
 import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthError, OAuthManager } from "./oauth.mjs";
@@ -87,6 +88,7 @@ export function createHubController({
     onChange: () => {
       revision++;
     },
+    onTokenRefreshed: (item) => propagateRefreshedOAuthToken(item),
   });
 
   let lastKnownFeatures = { autoSyncEnabled: null, oauthEnabled: null };
@@ -172,13 +174,14 @@ export function createHubController({
     if (!fresh.error) {
       baselineByTarget.set(target.id, makeNativeSnapshot(fresh.servers));
     }
+    return fresh;
   }
 
   async function writeTargetSafe(target, upserts, removals) {
     watcher.markSelfWrite(target.id, 1800);
     const res = await applyTargetMutations(target, upserts, removals);
     await refreshBaselineForTarget(target);
-    watcher.markSelfWrite(target.id, 1800);
+    watcher.markSelfWrite(target.id, 1800, res.nextText);
     revision++;
     return res;
   }
@@ -294,6 +297,13 @@ export function createHubController({
     }));
   }
 
+  function isProtectedBuiltinForTarget(native, targetId) {
+    return Boolean(
+      native?.isBuiltin &&
+        (!native.builtinOwnerTargetId || native.builtinOwnerTargetId === targetId),
+    );
+  }
+
   function computeTargetDiff(state, targetScan, includeDisabled = false) {
     const desired = {};
     if (targetScan.enabled || includeDisabled) {
@@ -322,6 +332,11 @@ export function createHubController({
     if (targetScan.enabled || includeDisabled) {
       for (const [name, server] of Object.entries(desired)) {
         const existing = nativeByName.get(name);
+        if (existing && isProtectedBuiltinForTarget(existing, targetScan.id)) {
+          delete desired[name];
+          preservedUnmanaged.push(name);
+          continue;
+        }
         if (!existing) {
           adds.push(name);
         } else if (
@@ -900,6 +915,15 @@ export function createHubController({
 
         let action = "unchanged";
         if (desired) {
+          if (native && isProtectedBuiltinForTarget(native, target.id)) {
+            results.push({
+              targetId: target.id,
+              targetName: target.name,
+              status: "error",
+              error: `Built-in MCP "${nativeName}" is protected on ${target.name}`,
+            });
+            continue;
+          }
           if (!native) action = legacyOwned ? "update" : "add";
           else if (
             transportSignature(native.transport) !== transportSignature(effectiveTransport) ||
@@ -912,11 +936,7 @@ export function createHubController({
           (ownerId === server.id || legacyOwned) &&
           !siblingWantsTarget &&
           (native || legacyNative) &&
-          !(
-            (native || legacyNative)?.isBuiltin &&
-            (!(native || legacyNative).builtinOwnerTargetId ||
-              (native || legacyNative).builtinOwnerTargetId === target.id)
-          )
+          !isProtectedBuiltinForTarget(native || legacyNative, target.id)
         ) {
           action = "remove";
         }
@@ -1045,6 +1065,10 @@ export function createHubController({
           const currentTargets = new Set(Array.isArray(server.targets) ? server.targets : []);
 
           if (mode === "add") {
+            if (native && isProtectedBuiltinForTarget(native, target.id)) {
+              skippedCount++;
+              continue;
+            }
             if (native) {
               const sameConfig =
                 native.enabled !== false &&
@@ -1079,11 +1103,14 @@ export function createHubController({
               server.enabled = false;
             }
             server.updatedAt = now;
-            if (
-              native &&
-              !(native.isBuiltin && (!native.builtinOwnerTargetId || native.builtinOwnerTargetId === target.id))
-            ) {
-              if (!removals.includes(nativeName)) removals.push(nativeName);
+            if (native && !isProtectedBuiltinForTarget(native, target.id)) {
+              const nativeOwnerId = getNativeOwnerId(state, targetScan, native);
+              const ownsNative = nativeOwnerId
+                ? nativeOwnerId === server.id
+                : transportSignature(native.transport) === transportSignature(effectiveTransport);
+              if (ownsNative && !removals.includes(nativeName)) {
+                removals.push(nativeName);
+              }
             }
             if (legacyOwned && !removals.includes(server.name)) {
               removals.push(server.name);
@@ -1828,8 +1855,8 @@ export function createHubController({
       });
       const restoredTarget = targets.find((t) => t.id === meta.targetId);
       if (restoredTarget) {
-        await refreshBaselineForTarget(restoredTarget);
-        watcher.markSelfWrite(restoredTarget.id, 1800);
+        const restoredFresh = await refreshBaselineForTarget(restoredTarget);
+        watcher.markSelfWrite(restoredTarget.id, 1800, restoredFresh?.rawText);
       }
       revision++;
       return { restored: meta, overview: await buildOverview() };
@@ -1868,6 +1895,7 @@ export function createHubController({
         return { propagated: 0, blocked: "parse-error" };
       }
 
+      const invalidSet = new Set(fresh.invalidEntries ?? []);
       const nextSnap = makeNativeSnapshot(fresh.servers);
       const prevSnap = baselineByTarget.get(sourceTargetId);
       if (!prevSnap) {
@@ -1879,6 +1907,7 @@ export function createHubController({
       const updated = [];
       const removed = [];
       const skippedProtected = [];
+      const blockedInvalid = [];
 
       for (const [name, cur] of nextSnap.entries()) {
         const prev = prevSnap.get(name);
@@ -1899,18 +1928,56 @@ export function createHubController({
 
       for (const [name, prev] of prevSnap.entries()) {
         if (!nextSnap.has(name) && !prev.isBuiltin && !prev.isLoopback) {
-          removed.push({ name, prev });
+          if (invalidSet.has(name)) {
+            blockedInvalid.push(name);
+            // Keep previous valid entry in baseline so repairing it later triggers update instead of delete
+            nextSnap.set(name, prev);
+          } else {
+            removed.push({ name, prev });
+          }
         }
+      }
+
+      for (const name of invalidSet) {
+        if (!blockedInvalid.includes(name)) blockedInvalid.push(name);
       }
 
       const totalChanges = added.length + updated.length + removed.length + skippedProtected.length;
       if (totalChanges === 0) {
+        if (blockedInvalid.length > 0) {
+          for (const name of blockedInvalid) {
+            pushAutoSyncLog({
+              action: "blocked",
+              mcpName: name,
+              sourceTargetId,
+              sourceName: sourceTarget.shortName || sourceTarget.name,
+              destNames: [],
+              status: "blocked",
+              detail: "invalid-entry",
+            });
+          }
+          revision++;
+          await logPersistChain;
+          return { propagated: 0, blocked: "invalid-entry" };
+        }
         return { propagated: 0 };
       }
 
       // Update baseline immediately so late OS events won't re-trigger
       baselineByTarget.set(sourceTargetId, nextSnap);
       revision++;
+
+      for (const name of blockedInvalid) {
+        pushAutoSyncLog({
+          action: "blocked",
+          mcpName: name,
+          sourceTargetId,
+          sourceName: sourceTarget.shortName || sourceTarget.name,
+          destNames: [],
+          status: "blocked",
+          detail: "invalid-entry",
+        });
+      }
 
       for (const sk of skippedProtected) {
         pushAutoSyncLog({
@@ -2043,6 +2110,7 @@ export function createHubController({
             const destName = resolveTargetServerName(hubSrv.name, plan.target);
             // Do not clobber an existing differently-configured same-name MCP on add
             if (plan.nativeByName.has(destName)) continue;
+            if (hubSrv.enabled === false && !supportsNativeDisable(plan.target.format)) continue;
             plan.upserts[destName] = {
               ...hubSrv,
               transport: resolveTransportForTarget(hubSrv.transport, plan.target, home),
@@ -2065,6 +2133,8 @@ export function createHubController({
             const destTransport = resolveTransportForTarget(hubSrv.transport, plan.target, home);
             const destSig = transportSignature(destTransport);
             const destNative = plan.nativeByName.get(destName);
+            if (destNative && isProtectedBuiltinForTarget(destNative, destId)) continue;
+            if (hubSrv.enabled === false && !supportsNativeDisable(plan.target.format)) continue;
             const destOwnerId = getManagedOwnerId(state, destId, destName);
             // Respect intentional same-name variant isolation
             if (destOwnerId && destOwnerId !== hubSrv.id) continue;
@@ -2223,7 +2293,7 @@ export function createHubController({
       }
       await atomicWriteText(target.configPath, rawText);
       baselineByTarget.set(targetId, makeNativeSnapshot(draft.servers));
-      watcher.markSelfWrite(targetId, 1800);
+      watcher.markSelfWrite(targetId, 1800, rawText);
       const now = new Date().toISOString();
       for (const change of changes) {
         const previous = state.servers.find((s) => s.id === change.previousOwnerId);
@@ -2385,8 +2455,9 @@ export function createHubController({
   }) {
     if (!serverKey || !accessToken) return { updatedTargets: 0 };
     return serialize(async () => {
-      const { oauthEnabled } = await readFeatureFlags();
+      const { oauthEnabled, settings } = await readFeatureFlags();
       if (!oauthEnabled) return { updatedTargets: 0 };
+      const autoBackup = settings.autoBackup !== false;
       const state = await store.load();
       const scanned = await scanTargets(state);
       const targetsById = new Map(resolveTargets(state).map((t) => [t.id, t]));
@@ -2442,6 +2513,7 @@ export function createHubController({
           const nativeName = resolveTargetServerName(updatedSrv.name, tg);
           const native = scan.nativeServers.find((ns) => ns.name === nativeName);
           if (!native) continue; // Only rotate already-synced AIs; never push to unapplied targets
+          if (isProtectedBuiltinForTarget(native, targetId)) continue;
           const ownerId = getManagedOwnerId(state, targetId, nativeName);
           const nativeAuth = getAuthHeaderValue(native.transport?.headers);
           const nativeMatchesPrev = Boolean(previousAccessToken && nativeAuth.endsWith(` ${previousAccessToken}`));
@@ -2452,6 +2524,9 @@ export function createHubController({
               ...updatedSrv,
               transport: resolveTransportForTarget(updatedSrv.transport, tg, home),
             };
+            if (scan.exists) {
+              await backupTargetIfNeeded(tg, autoBackup);
+            }
             await writeTargetSafe(tg, { [nativeName]: effectiveSrv }, []);
             setManagedOwner(state, targetId, nativeName, updatedSrv.id);
             updatedTargets++;

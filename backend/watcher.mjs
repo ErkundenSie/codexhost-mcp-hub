@@ -6,7 +6,9 @@
  * Windows or macOS. Includes per-target debouncing and self-write echo suppression.
  */
 
+import { createHash } from "node:crypto";
 import { watch } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 const IS_WIN = process.platform === "win32";
@@ -15,31 +17,52 @@ function normName(name) {
   return IS_WIN ? String(name).toLowerCase() : String(name);
 }
 
+function hashText(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
 export class McpFileWatcher {
   constructor({ onTargetChanged, debounceMs = 750 } = {}) {
     this.onTargetChanged = onTargetChanged;
     this.debounceMs = Math.max(50, Number(debounceMs) || 750);
     /** @type {Map<string, { watcher: import("node:fs").FSWatcher, targets: Map<string, string> }>} */
     this.dirWatchers = new Map();
+    /** @type {Map<string, string>} */
+    this.targetPaths = new Map();
     /** @type {Map<string, ReturnType<typeof setTimeout>>} */
     this.pendingTimers = new Map();
+    /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+    this.recheckTimers = new Map();
     /** @type {Map<string, number>} */
     this.suppressedUntil = new Map();
+    /** @type {Map<string, string>} */
+    this.selfWriteHashes = new Map();
     this.disposed = false;
   }
 
   /**
    * Suppress watch notifications for `targetId` briefly while MCP Sync Hub itself writes the file.
+   * When `expectedContent` is supplied, any fs event arriving during the suppression window
+   * schedules a post-window content-hash check so real external edits made within the window
+   * are never silently swallowed.
    */
-  markSelfWrite(targetId, holdMs = 1500) {
+  markSelfWrite(targetId, holdMs = 1500, expectedContent = undefined) {
     if (!targetId) return;
     const until = Date.now() + Math.max(200, holdMs);
     const prev = this.suppressedUntil.get(targetId) ?? 0;
     if (until > prev) this.suppressedUntil.set(targetId, until);
+    if (typeof expectedContent === "string") {
+      this.selfWriteHashes.set(targetId, hashText(expectedContent));
+    }
     const pending = this.pendingTimers.get(targetId);
     if (pending) {
       clearTimeout(pending);
       this.pendingTimers.delete(targetId);
+    }
+    const recheck = this.recheckTimers.get(targetId);
+    if (recheck) {
+      clearTimeout(recheck);
+      this.recheckTimers.delete(targetId);
     }
   }
 
@@ -58,10 +81,12 @@ export class McpFileWatcher {
     if (this.disposed) return;
     /** @type {Map<string, { rawDir: string, targets: Map<string, string> }>} */
     const desiredDirs = new Map();
+    const nextPaths = new Map();
 
     for (const tg of targets ?? []) {
       if (!tg?.id || !tg?.configPath) continue;
       const abs = path.resolve(tg.configPath);
+      nextPaths.set(tg.id, abs);
       const rawDir = path.dirname(abs);
       const dirKey = normName(rawDir);
       const baseKey = normName(path.basename(abs));
@@ -72,6 +97,7 @@ export class McpFileWatcher {
       }
       entry.targets.set(tg.id, baseKey);
     }
+    this.targetPaths = nextPaths;
 
     // Close watchers for directories no longer needed
     for (const [dirKey, rec] of [...this.dirWatchers.entries()]) {
@@ -118,16 +144,61 @@ export class McpFileWatcher {
 
     for (const [targetId, expectedBase] of rec.targets.entries()) {
       if (changedName && changedName !== expectedBase) continue;
-      if (this.isSuppressed(targetId)) continue;
+      if (this.isSuppressed(targetId)) {
+        this.#scheduleSuppressedRecheck(targetId);
+        continue;
+      }
       this.#scheduleTarget(targetId);
     }
+  }
+
+  #scheduleSuppressedRecheck(targetId) {
+    const until = this.suppressedUntil.get(targetId) ?? 0;
+    const delayMs = Math.max(40, until - Date.now() + 25);
+    const prev = this.recheckTimers.get(targetId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(async () => {
+      this.recheckTimers.delete(targetId);
+      if (this.disposed || this.isSuppressed(targetId)) return;
+      const expectedHash = this.selfWriteHashes.get(targetId);
+      if (!expectedHash) return;
+      this.selfWriteHashes.delete(targetId);
+      const filePath = this.targetPaths.get(targetId);
+      if (!filePath) return;
+      try {
+        const currentText = await readFile(filePath, "utf8");
+        if (hashText(currentText) === expectedHash) return;
+      } catch {
+        // File removed or unreadable — let controller handle the change safely
+      }
+      if (this.disposed || this.isSuppressed(targetId)) return;
+      Promise.resolve(this.onTargetChanged?.(targetId)).catch(() => {
+        // Errors are captured and logged inside controller
+      });
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    this.recheckTimers.set(targetId, timer);
   }
 
   #scheduleTarget(targetId) {
     const prev = this.pendingTimers.get(targetId);
     if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       this.pendingTimers.delete(targetId);
+      if (this.disposed || this.isSuppressed(targetId)) return;
+      const expectedHash = this.selfWriteHashes.get(targetId);
+      if (expectedHash) {
+        this.selfWriteHashes.delete(targetId);
+        const filePath = this.targetPaths.get(targetId);
+        if (filePath) {
+          try {
+            const currentText = await readFile(filePath, "utf8");
+            if (hashText(currentText) === expectedHash) return;
+          } catch {
+            // Fall through so controller handles file state
+          }
+        }
+      }
       if (this.disposed || this.isSuppressed(targetId)) return;
       Promise.resolve(this.onTargetChanged?.(targetId)).catch(() => {
         // Errors are captured and logged inside controller
@@ -142,6 +213,10 @@ export class McpFileWatcher {
       clearTimeout(timer);
     }
     this.pendingTimers.clear();
+    for (const timer of this.recheckTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.recheckTimers.clear();
     for (const rec of this.dirWatchers.values()) {
       try {
         rec.watcher.close();
@@ -154,5 +229,7 @@ export class McpFileWatcher {
     this.disposed = true;
     this.stopAll();
     this.suppressedUntil.clear();
+    this.selfWriteHashes.clear();
+    this.targetPaths.clear();
   }
 }

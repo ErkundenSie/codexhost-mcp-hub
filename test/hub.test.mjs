@@ -9,11 +9,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { crc32, inflateRawSync } from "node:zlib";
 
-import { applyTargetMutations, atomicWriteText, getBuiltinTargets, parseJsonc, readTargetConfig } from "../backend/adapters.mjs";
+import { applyTargetMutations, atomicWriteText, getBuiltinTargets, parseJsonc, parseTargetConfigText, readTargetConfig } from "../backend/adapters.mjs";
 import { parseDshCordisMcpServers, updateDshCordisYaml } from "../backend/dsh-yaml.mjs";
 import { parseHermesMcpServers, updateHermesYaml } from "../backend/hermes-yaml.mjs";
 import { activate, createHubController } from "../backend/index.mjs";
-import { OAuthManager } from "../backend/oauth.mjs";
+import { discoverOAuthMetadata, OAuthManager } from "../backend/oauth.mjs";
 import { probeMcpServer } from "../backend/probe.mjs";
 import { HubStore } from "../backend/store.mjs";
 import { parseCodexMcpServers, updateCodexToml } from "../backend/toml.mjs";
@@ -4633,15 +4633,32 @@ test("Figma quick configuration keeps action mode in step 2 and sends the select
   assert.equal(calls[0].method,'servers/batch-apply');assert.deepEqual(calls[0].args,{ids:['mcp'],targetIds:['ai'],mode:'remove',skipExisting:false});assert.equal(state.modal,null);
 });
 
-test("Figma editor drawer ignores backdrop clicks and JSON import has four methods and live parsing", async(t)=>{
+test("Figma editor drawer saves cleanly, closes on backdrop click, and JSON import has four methods and live parsing", async(t)=>{
   const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
   const {renderModal}=await import('../page/modals.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
-  const fields={name:'Jina',alias:'',description:'',transportType:'http',url:'https://example.com',headersText:'',bearerTokenEnvVar:'',targets:new Set(),envText:'',argsText:'',cwd:'',command:''};
+  const fields={id:'srv-jina',name:'Jina',alias:'',description:'',transportType:'http',url:'https://example.com',headersText:'',bearerTokenEnvVar:'',targets:new Set(['ai']),envText:'',argsText:'',cwd:'',command:''};
+  const calls=[];const toasts=[];
   const state={overview:{servers:[]},modal:{type:'edit-server',...fields},syncing:false};let tree;
-  const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex'}],render:()=>{tree=renderModal(ctx);}};
+  const ctx={state,t:createTranslator('zh-CN'),managedTargets:()=>[{id:'ai',name:'Codex'}],render:()=>{tree=renderModal(ctx);},
+    showToast:(msg,isErr)=>toasts.push({msg,isErr:Boolean(isErr)}),
+    api:{backend:{invoke:async(method,args)=>{calls.push({method,args});return {servers:[]};}}}};
   ctx.render();assert.ok(tree.classList.contains('is-drawer'));assert.equal(tree.querySelector('[role="dialog"]').getAttribute('aria-modal'),'true');
   assert.equal(tree.querySelector('.mh-modal-head').querySelector('button'),null);
-  await tree.fire('click');assert.equal(state.modal.type,'edit-server');
+  // Saving a normal edit drawer must succeed without ReferenceError (managed scope regression)
+  await findButton(tree,'保存').fire('click');
+  assert.equal(calls.length,1);assert.equal(calls[0].method,'servers/save');
+  assert.equal(calls[0].args.id,'srv-jina');assert.equal(calls[0].args.enabled,true);
+  assert.deepEqual(calls[0].args.targets,['ai']);assert.equal(state.modal,null);
+  assert.equal(toasts.at(-1)?.isErr,false);
+  // Clicking non-drawer backdrop closes drawer (edit-server and test-result), while dragging from inside does not
+  state.modal={type:'edit-server',...fields};ctx.render();
+  await tree.fire('mousedown',{target:tree.querySelector('[role="dialog"]'),currentTarget:tree});
+  await tree.fire('click',{target:tree,currentTarget:tree});
+  assert.equal(state.modal?.type,'edit-server','drag-select released on backdrop should not close');
+  await tree.fire('click');assert.equal(state.modal,null,'clicking drawer backdrop closes edit drawer');
+  state.modal={type:'test-result',serverId:'srv-jina'};state.probes={};state.probingIds=new Set();ctx.render();
+  assert.ok(tree.classList.contains('is-drawer'));
+  await tree.fire('click');assert.equal(state.modal,null,'clicking drawer backdrop closes test-result drawer');
   state.modal={type:'add-unified',mode:'json',...fields,jsonText:'',jsonTargets:new Set(),formTargets:new Set(),importSelected:new Set()};ctx.render();
   assert.equal(tree.querySelector('.mh-modal-tabs').children.length,4);
   const input=tree.querySelector('.mh-code-input');input.value='{"mcpServers":{"jina":{"url":"https://example.com"}}}';await input.fire('input');
@@ -5435,4 +5452,542 @@ test("Individual MCP test shows live spinner + Testing status while probing and 
   resolveProbe({ ok: false, error: "Timeout after 4000ms" });
   await new Promise((r) => setImmediate(r));
   assert.match(root.querySelector(".mh-toast-wrap").textContent, /remote-fail 测试失败：连接超时 · 4 秒/);
+});
+
+test("v2.7.1 P1: batch remove respects variant ownership and builtin MCPs cannot be overwritten", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const pi = targets.get("pi");
+  const cursor = targets.get("cursor");
+  const codex = targets.get("codex");
+  await writeConfig(pi.configPath, createJsonConfig({ shared: { command: "cmd-a" } }));
+  await writeConfig(cursor.configPath, createJsonConfig({ shared: { command: "cmd-b" } }));
+  await writeConfig(
+    codex.configPath,
+    '[mcp_servers.node_repl]\ncommand = "/opt/cua_node/bin/node_repl"\nargs = []\n',
+  );
+  await hub.importFromTarget({ sourceTargetId: "all" });
+
+  // #1: Batch remove variant A from Cursor (owned by variant B) must NOT delete Cursor's B
+  const ov = await hub.buildOverview();
+  const varA = ov.servers.find((s) => s.name === "shared" && s.transport.command === "cmd-a");
+  const varB = ov.servers.find((s) => s.name === "shared" && s.transport.command === "cmd-b");
+  assert.ok(varA && varB);
+  const removeRes = await hub.batchApplyTargets({
+    ids: [varA.id],
+    targetIds: ["cursor"],
+    mode: "remove",
+  });
+  assert.equal(removeRes.updatedCount, 0, "must not remove another variant's config on Cursor");
+  const cursorAfter = await readTargetConfig(cursor);
+  assert.equal(cursorAfter.servers.shared?.transport?.command, "cmd-b");
+
+  // #2: Builtin MCP overwrite protection across applySingleServer, batchApplyTargets, and applySync
+  await hub.saveServer({
+    name: "node_repl",
+    enabled: true,
+    transport: { type: "stdio", command: "custom-replacement", args: [] },
+    targets: ["codex"],
+  });
+  const ov2 = await hub.buildOverview();
+  const spoof = ov2.servers.find((s) => s.name === "node_repl");
+  assert.ok(spoof);
+  const singleRes = await hub.applySingleServer({ id: spoof.id });
+  assert.equal(singleRes.errorCount, 1);
+  assert.equal((await readTargetConfig(codex)).servers.node_repl.transport.command, "/opt/cua_node/bin/node_repl");
+
+  const batchRes = await hub.batchApplyTargets({
+    ids: [spoof.id],
+    targetIds: ["codex"],
+    mode: "add",
+    skipExisting: false,
+  });
+  assert.equal(batchRes.updatedCount, 0);
+  assert.equal(batchRes.skippedCount, 1);
+  assert.equal((await readTargetConfig(codex)).servers.node_repl.transport.command, "/opt/cua_node/bin/node_repl");
+
+  await hub.applySync({ targetIds: ["codex"] });
+  assert.equal((await readTargetConfig(codex)).servers.node_repl.transport.command, "/opt/cua_node/bin/node_repl");
+});
+
+test("v2.7.1 P1/P2: TOML multiline strings, extension fields, strict validation, Copilot tools:[], JSON disabled, and Hermes YAML alias guard", async (t) => {
+  const { targets } = await createTemporaryHub(t);
+  const codex = targets.get("codex");
+  const copilot = targets.get("copilot");
+  const cursor = targets.get("cursor");
+  const vscode = targets.get("vscode");
+
+  // #3 & #4: Multiline string containing [mcp_servers.demo] + extra fields & unknown subtable preserved
+  const originalToml = [
+    'notes = """',
+    "[mcp_servers.demo]",
+    'example = "inside-multiline"',
+    '"""',
+    "",
+    "[mcp_servers.demo]",
+    'command = "old-cmd"',
+    "startup_timeout_sec = 45",
+    'enabled_tools = ["read"]',
+    "",
+    "[mcp_servers.demo.custom_meta]",
+    'region = "cn"',
+    "",
+  ].join("\n");
+  const updatedToml = updateCodexToml(
+    originalToml,
+    { demo: { enabled: true, transport: { type: "stdio", command: "new-cmd", args: ["--fast"] } } },
+    [],
+  );
+  assert.match(updatedToml, /notes = """\n\[mcp_servers\.demo\]\nexample = "inside-multiline"\n"""/);
+  assert.match(updatedToml, /command = "new-cmd"/);
+  assert.match(updatedToml, /startup_timeout_sec = 45/);
+  assert.match(updatedToml, /enabled_tools = \["read"\]/);
+  assert.match(updatedToml, /\[mcp_servers\.demo\.custom_meta\]\nregion = "cn"/);
+  const reparsed = parseCodexMcpServers(updatedToml, { strict: true });
+  assert.equal(reparsed.demo.transport.command, "new-cmd");
+
+  // #6: Strict TOML rejects missing value and duplicate keys
+  assert.ok(parseTargetConfigText(codex, 'model =\n', { strict: true }).error);
+  assert.ok(parseTargetConfigText(codex, 'model = "a"\nmodel = "b"\n', { strict: true }).error);
+  assert.ok(
+    parseTargetConfigText(codex, '[mcp_servers.a]\ncommand = "x"\n[mcp_servers.a]\ncommand = "y"\n', { strict: true })
+      .error,
+  );
+
+  // #5: Copilot empty tools: [] preserved instead of widening to ["*"]
+  await writeConfig(
+    copilot.configPath,
+    JSON.stringify({ mcpServers: { demo: { type: "local", command: "old", tools: [] } } }, null, 2),
+  );
+  await applyTargetMutations(
+    copilot,
+    { demo: { enabled: true, transport: { type: "stdio", command: "new", args: [] } } },
+    [],
+  );
+  const copilotDoc = JSON.parse(await readFile(copilot.configPath, "utf8"));
+  assert.deepEqual(copilotDoc.mcpServers.demo.tools, [], "empty Copilot tools allowlist must remain []");
+
+  // #8: standard-json preserves disabled state; vscode-json refuses silent re-enable
+  await applyTargetMutations(
+    cursor,
+    { offSrv: { enabled: false, transport: { type: "stdio", command: "off-cmd", args: [] } } },
+    [],
+  );
+  const cursorRead = await readTargetConfig(cursor);
+  assert.equal(cursorRead.servers.offSrv.enabled, false);
+  await assert.rejects(
+    () =>
+      applyTargetMutations(
+        vscode,
+        { offSrv: { enabled: false, transport: { type: "stdio", command: "off-cmd", args: [] } } },
+        [],
+      ),
+    /does not support disabled/,
+  );
+
+  // #16: Hermes YAML refuses rewriting mcp_servers containing YAML aliases/anchors
+  const hermesWithAlias = [
+    "defaults: &allowed",
+    "  - read",
+    "mcp_servers:",
+    "  demo:",
+    "    command: old-cmd",
+    "    tools: *allowed",
+    "",
+  ].join("\n");
+  assert.throws(
+    () =>
+      updateHermesYaml(
+        hermesWithAlias,
+        { demo: { enabled: true, transport: { type: "stdio", command: "new-cmd", args: [] } } },
+        [],
+      ),
+    /anchors or aliases/,
+  );
+});
+
+test("v2.7.1 P1: Auto-Sync blocks malformed single entry deletion and watcher rechecks external edits during suppression", async (t) => {
+  const { hub, targets } = await createTemporaryHub(t);
+  const pi = targets.get("pi");
+  const cursor = targets.get("cursor");
+  await writeConfig(
+    pi.configPath,
+    createJsonConfig({ keep: { command: "keep-cmd" }, demo: { command: "demo-cmd" } }),
+  );
+  await writeConfig(
+    cursor.configPath,
+    createJsonConfig({ keep: { command: "keep-cmd" }, demo: { command: "demo-cmd" } }),
+  );
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  await hub.setAutoSyncConfig({
+    enabled: true,
+    targetIds: ["pi", "cursor"],
+    syncAdditions: true,
+    syncUpdates: true,
+    syncRemovals: true,
+  });
+
+  // #7: Corrupt only `demo` into `{ args: [] }` while `keep` stays valid
+  await writeFile(pi.configPath, createJsonConfig({ keep: { command: "keep-cmd" }, demo: { args: [] } }), "utf8");
+  const syncRes = await hub.handleWatchedTargetChange("pi");
+  assert.equal(syncRes.propagated, 0);
+  assert.equal(syncRes.blocked, "invalid-entry");
+  assert.equal((await readTargetConfig(cursor)).servers.demo?.transport?.command, "demo-cmd");
+
+  // #11: Watcher rechecks real external edit written inside suppression window
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-watch-recheck-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const watchedFile = path.join(tmpDir, "mcp.json");
+  await writeFile(watchedFile, '{"v":1}', "utf8");
+  const events = [];
+  const watcher = new McpFileWatcher({ debounceMs: 50, onTargetChanged: (id) => events.push(id) });
+  t.after(() => watcher.dispose());
+  watcher.setTargets([{ id: "alpha", configPath: watchedFile }]);
+
+  // Self-write with matching expectedContent stays silent even after window
+  watcher.markSelfWrite("alpha", 220, '{"v":2}');
+  await atomicWriteText(watchedFile, '{"v":2}');
+  await new Promise((r) => setTimeout(r, 320));
+  assert.deepEqual(events, [], "pure self-write echo should not trigger");
+
+  // Real external edit inside suppression window MUST trigger after window expires
+  watcher.markSelfWrite("alpha", 220, '{"v":3}');
+  await atomicWriteText(watchedFile, '{"v":3}');
+  await new Promise((r) => setTimeout(r, 40));
+  await atomicWriteText(watchedFile, '{"v":4,"external":true}');
+  const start = Date.now();
+  while (events.length === 0 && Date.now() - start < 1500) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.deepEqual(events, ["alpha"], "external edit inside suppression window must be detected");
+});
+
+test("v2.7.1 P1/P2: OAuth cancel aborts in-flight code exchange, probe refresh propagates with backup, and discovery respects total timeout", async (t) => {
+  // #9 & #10 & #15
+  let releaseExchange;
+  let slowHits = 0;
+  let tokenCount = 0;
+  const mockSrv = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+    if (reqUrl.pathname === "/slow-mcp") {
+      slowHits++;
+      setTimeout(() => {
+        res.writeHead(404);
+        res.end();
+      }, 600);
+      return;
+    }
+    if (reqUrl.pathname.startsWith("/.well-known/")) {
+      if (reqUrl.pathname.includes("slow-mcp")) {
+        slowHits++;
+        setTimeout(() => {
+          res.writeHead(404);
+          res.end();
+        }, 600);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          authorization_endpoint: `http://127.0.0.1:${port}/authorize`,
+          token_endpoint: `http://127.0.0.1:${port}/token`,
+          registration_endpoint: `http://127.0.0.1:${port}/register`,
+        }),
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/register") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ client_id: "cid-1" }));
+      return;
+    }
+    if (reqUrl.pathname === "/token") {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        if (body.includes("grant_type=authorization_code")) {
+          releaseExchange = () => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ access_token: "leaked-tok", token_type: "Bearer", expires_in: 3600 }));
+            }
+          };
+          return;
+        }
+        tokenCount++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: `fresh-tok-${tokenCount}`,
+            refresh_token: "rt-2",
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+        );
+      });
+      return;
+    }
+    if (reqUrl.pathname === "/mcp") {
+      const auth = req.headers.authorization || "";
+      if (auth === "Bearer fresh-tok-1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }));
+        return;
+      }
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const port = await listenSafePort(mockSrv);
+  t.after(() => mockSrv.close());
+
+  // #9: Cancelling OAuth while code exchange is in flight must not commit token
+  const tmpData = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-oauth-cancel-"));
+  t.after(() => rm(tmpData, { recursive: true, force: true }));
+  const oauth = new OAuthManager({ dataDir: tmpData });
+  t.after(() => oauth.dispose());
+  const started = await oauth.startLogin({ id: "s1", transport: { type: "http", url: `http://127.0.0.1:${port}/mcp` } });
+  const cbUrl = new URL(started.redirectUri);
+  const authUrl = new URL(started.authUrl);
+  cbUrl.searchParams.set("code", "abc");
+  cbUrl.searchParams.set("state", authUrl.searchParams.get("state"));
+  const cbPromise = fetch(cbUrl.toString()).catch(() => {});
+  const waitStart = Date.now();
+  while (!releaseExchange && Date.now() - waitStart < 1500) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(releaseExchange, "code exchange request should be in flight");
+  oauth.cancelLogin("s1");
+  releaseExchange();
+  await cbPromise;
+  const st = await oauth.getPublicStatus(`http://127.0.0.1:${port}/mcp`, "s1");
+  assert.equal(st.authenticated, false, "cancelled OAuth exchange must not save token");
+
+  // #15: Discovery total timeout stays bounded within budget
+  const t0 = Date.now();
+  await assert.rejects(() =>
+    discoverOAuthMetadata(`http://127.0.0.1:${port}/slow-mcp`, 900),
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 2200, `discovery should obey total budget, took ${elapsed}ms (hits=${slowHits})`);
+
+  // #10: Probe-triggered refresh propagates new token to synced AI and creates backup
+  const { hub, store, home, targets } = await createTemporaryHub(t);
+  const cursor = targets.get("cursor");
+  await writeConfig(
+    cursor.configPath,
+    createJsonConfig({
+      remote: { type: "http", url: `http://127.0.0.1:${port}/mcp`, headers: { Authorization: "Bearer old-tok" } },
+    }),
+  );
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  const storedState = await store.load();
+  const srv = storedState.servers.find((s) => s.name === "remote");
+  srv.oauthHeaderManaged = true;
+  await store.save(storedState);
+  await writeFile(
+    path.join(store.dataDir, "oauth-tokens.json"),
+    JSON.stringify(
+      {
+        [`card:${srv.id}`]: {
+          serverId: srv.id,
+          serverUrl: `http://127.0.0.1:${port}/mcp`,
+          accessToken: "old-tok",
+          refreshToken: "rt-1",
+          tokenType: "Bearer",
+          expiresAt: Date.now() - 10_000,
+          tokenEndpoint: `http://127.0.0.1:${port}/token`,
+          clientId: "cid-1",
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const hubOAuth = createHubController({
+    dataDir: store.dataDir,
+    readSettings: async () => ({ autoBackup: true, enableBuiltinOAuth: true }),
+    home,
+    platform: "win32",
+    watchDebounceMs: 5000,
+  });
+  t.after(() => hubOAuth.dispose());
+  const probeRes = await hubOAuth.probeServer({ id: srv.id });
+  assert.equal(probeRes.ok, true);
+  const cursorAfter = await readTargetConfig(cursor);
+  assert.equal(cursorAfter.servers.remote.transport.headers.Authorization, "Bearer fresh-tok-1");
+  const { backups } = await hubOAuth.listBackups();
+  assert.ok(backups.some((b) => b.targetId === "cursor"), "OAuth refresh propagation should back up target");
+});
+
+test("v2.7.1 P2: frontend 401/403 needsAuth priority, modal busy/stale-close guard, Auto-Sync rapid toggles, and project sync error reporting", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { connectionState } = await import("../page/tabs/servers.mjs");
+  const { renderModal } = await import("../page/modals.mjs");
+  const { renderAutoSyncTab } = await import("../page/tabs/autosync.mjs");
+  const { renderProjectAndBackupsTab } = await import("../page/tabs/project-backups.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+  const tr = createTranslator("zh-CN");
+
+  // #13: needsAuth takes priority over ok:true
+  const cs = connectionState(
+    { id: "s1", enabled: true, transport: { type: "http", url: "https://x.test/mcp" } },
+    { ok: true, needsAuth: true, status: 401 },
+    true,
+  );
+  assert.equal(cs.key, "statusLogin");
+  assert.equal(cs.tone, "warn");
+
+  // #14: Edit-server busy guard prevents duplicate saves and stale completion never closes a newer modal
+  let resolveSave;
+  const saveCalls = [];
+  const modal1 = {
+    type: "edit-server",
+    id: "s1",
+    name: "Jina",
+    alias: "",
+    description: "",
+    transportType: "http",
+    url: "https://example.com",
+    headersText: "",
+    bearerTokenEnvVar: "",
+    targets: new Set(["ai"]),
+    envText: "",
+    argsText: "",
+    cwd: "",
+    command: "",
+  };
+  const mState = { overview: { servers: [] }, modal: modal1, syncing: false, probes: {}, probingIds: new Set() };
+  let mTree;
+  const mCtx = {
+    state: mState,
+    t: tr,
+    managedTargets: () => [{ id: "ai", name: "Codex" }],
+    render: () => {
+      mTree = renderModal(mCtx);
+    },
+    showToast() {},
+    api: {
+      backend: {
+        invoke: (method, args) => {
+          saveCalls.push({ method, args });
+          return new Promise((resolve) => {
+            resolveSave = () => resolve({ servers: [] });
+          });
+        },
+      },
+    },
+  };
+  mCtx.render();
+  const saveBtn = findButton(mTree, "保存");
+  const p1 = saveBtn.fire("click");
+  await saveBtn.fire("click"); // second click while busy must be ignored
+  assert.equal(saveCalls.length, 1);
+  // Simulate another modal replacing state.modal before old request settles
+  const modal2 = { type: "test-result", serverId: "s1" };
+  mState.modal = modal2;
+  resolveSave();
+  await p1;
+  assert.equal(mState.modal, modal2, "stale save completion must not clear newer modal");
+
+  // #17: Auto-Sync rapid sequential target clicks accumulate instead of clobbering
+  const asResolvers = [];
+  const asPayloads = [];
+  const asState = {
+    overview: {
+      features: { autoSyncEnabled: true },
+      servers: [],
+      autoSync: { enabled: true, mode: "bidirectional", updateScope: "existing-only", mcpScope: "all", targetIds: [], selectedMcpNames: [] },
+      autoSyncLogs: [],
+    },
+  };
+  let asTree;
+  const asCtx = {
+    state: asState,
+    t: tr,
+    managedTargets: () => [
+      { id: "pi", name: "Pi", shortName: "Pi" },
+      { id: "cursor", name: "Cursor", shortName: "Cursor" },
+    ],
+    render: () => {
+      asTree = renderAutoSyncTab(asCtx);
+    },
+    showToast() {},
+    api: {
+      backend: {
+        invoke: (_m, patch) => {
+          asPayloads.push(patch);
+          return new Promise((resolve) => {
+            asResolvers.push(() =>
+              resolve({
+                ...asState.overview,
+                autoSync: { ...asState.overview.autoSync, ...patch },
+              }),
+            );
+          });
+        },
+      },
+    },
+  };
+  asCtx.render();
+  await findButton(asTree, "Pi").fire("click");
+  await findButton(asTree, "Cursor").fire("click");
+  assert.deepEqual(asState.overview.autoSync.targetIds, ["pi", "cursor"]);
+  asResolvers.shift()();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(asPayloads.length, 2);
+  assert.deepEqual(asPayloads[0].targetIds, ["pi"]);
+  assert.deepEqual(asPayloads[1].targetIds, ["pi", "cursor"]);
+  asResolvers.shift()();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asState.overview.autoSync.targetIds, ["pi", "cursor"]);
+
+  // #18: Project sync reports partial errors, duplicate names, and refreshes backups
+  const projToasts = [];
+  const pState = {
+    overview: { servers: [{ id: "s1", name: "demo", enabled: true, transport: { type: "stdio", command: "node" } }] },
+    projectDir: "/tmp/demo",
+    projectFormats: new Set(["project-mcp-json", "project-codex"]),
+    projectScan: null,
+    backups: [],
+  };
+  let pTree;
+  const pCtx = {
+    state: pState,
+    t: tr,
+    render: () => {
+      pTree = renderProjectAndBackupsTab(pCtx);
+    },
+    showToast: (msg, isErr) => projToasts.push({ msg, isErr: Boolean(isErr) }),
+    api: {
+      backend: {
+        invoke: async (method) => {
+          if (method === "project/sync") {
+            return {
+              results: [
+                { id: "project-mcp-json", configPath: "/tmp/demo/.mcp.json", status: "updated", count: 1 },
+                { id: "project-codex", configPath: "/tmp/demo/.codex/config.toml", status: "error", error: "TOML parse error" },
+              ],
+              duplicateNames: ["shared"],
+              scan: { items: [] },
+            };
+          }
+          if (method === "backups/list") {
+            return { backups: [{ id: "b1", targetId: "project-mcp-json", targetName: ".mcp.json", configPath: "/tmp/demo/.mcp.json", createdAt: new Date().toISOString(), sizeBytes: 120 }] };
+          }
+          return {};
+        },
+      },
+    },
+  };
+  pCtx.render();
+  await findButton(pTree, "应用").fire("click");
+  assert.equal(projToasts.at(-1)?.isErr, true);
+  assert.match(pTree.textContent, /TOML parse error/);
+  assert.match(pTree.textContent, /shared/);
+  assert.equal(pState.backups.length, 1, "backups list refreshed after project sync");
 });

@@ -475,7 +475,9 @@ export async function mount(root, api) {
     }
     const result = await pending;
     if (showResult && !api.signal.aborted) {
-      if (result?.ok) {
+      if (result?.needsAuth) {
+        showToast(t("toastProbeAuth", { name: server.name }), true);
+      } else if (result?.ok) {
         if (Array.isArray(result.tools) && result.tools.length > 0) {
           showToast(t("toastProbeOkTools", { name: server.name, count: result.tools.length }));
           state.expandedToolIds.add(server.id);
@@ -484,8 +486,6 @@ export async function mount(root, api) {
         } else {
           showToast(t(server.transport?.type === "stdio" ? "toastProbePathOk" : "toastProbeOk", { name: server.name }));
         }
-      } else if (result?.needsAuth) {
-        showToast(t("toastProbeAuth", { name: server.name }), true);
       } else {
         const timeout = result?.error?.match(/^Timeout after (\d+)ms$/);
         const reason = timeout ? t("connectionTimeout", { seconds: Number(timeout[1]) / 1000 }) : result?.error || t("statusFailed");
@@ -506,7 +506,7 @@ export async function mount(root, api) {
       while (next < queue.length && !api.signal.aborted) {
         const result = await probeServer(queue[next++], { showResult: false });
         progress.completed++;
-        if (!result?.ok) progress.failed++;
+        if (!result?.ok || result?.needsAuth) progress.failed++;
         render();
       }
     };

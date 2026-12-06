@@ -1,4 +1,4 @@
-/** Native configuration editing: revisions, MCP-only diffs, and isolated cross-client plans. */
+import { supportsNativeDisable } from "./adapters.mjs";
 import { createHash } from "node:crypto";
 import {
   detectBuiltinMcp,
@@ -70,6 +70,10 @@ export function planConfigEditTarget(changes, target, snapshot, ownerFor, home) 
     if (next && sameNativeServer(native, next)) continue;
     if (change.action === "add" ? Boolean(native) : !sameNativeServer(native, previous)) {
       if (native) skippedCount++;
+      continue;
+    }
+    if (next && next.enabled === false && !supportsNativeDisable(target.format)) {
+      skippedCount++;
       continue;
     }
     if (next) upserts[name] = next;

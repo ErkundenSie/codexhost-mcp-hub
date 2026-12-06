@@ -58,20 +58,42 @@ export function renderProjectAndBackupsTab(ctx) {
   ).length;
 
   const writeButton = el("button", {
-    className: "mh-btn mh-btn-primary mh-project-write mh-project-action",
-    disabled: !state.projectDir.trim() || state.projectFormats.size === 0,
+    className: `mh-btn mh-btn-primary mh-project-write mh-project-action ${state.projectSyncing ? "is-busy" : ""}`,
+    disabled: Boolean(state.projectSyncing) || !state.projectDir.trim() || state.projectFormats.size === 0,
+    "aria-busy": String(Boolean(state.projectSyncing)),
     onClick: async () => {
+      if (state.projectSyncing) return;
+      state.projectSyncing = true;
+      render();
       try {
         const res = await api.backend.invoke("project/sync", {
           projectDir: state.projectDir,
           formatIds: [...state.projectFormats],
         });
         state.projectScan = res.scan;
-        const okCount = (res.results ?? []).filter((r) => r.status === "updated").length;
-        showToast(t("syncDone", { count: okCount }));
-        render();
+        const results = res.results ?? [];
+        const duplicateNames = res.duplicateNames ?? [];
+        state.projectSyncResult = { results, duplicateNames };
+        const okCount = results.filter((r) => r.status === "updated").length;
+        const errors = results.filter((r) => r.status === "error");
+        if (okCount > 0) {
+          try {
+            const b = await api.backend.invoke("backups/list");
+            if (Array.isArray(b?.backups)) state.backups = b.backups;
+          } catch {
+            // Keep existing backups list if refresh fails
+          }
+        }
+        if (errors.length > 0) {
+          showToast(t("syncPartialErr", { count: errors.length }), true);
+        } else {
+          showToast(t("syncDone", { count: okCount }));
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.projectSyncing = false;
+        render();
       }
     },
   }, [icon("fileCheck", 14), el("span", { text: t("projectSyncBtn") })]);
@@ -133,6 +155,23 @@ export function renderProjectAndBackupsTab(ctx) {
           }),
         ),
       ]),
+      ...(state.projectSyncResult?.results ?? [])
+        .filter((r) => r.status === "error")
+        .map((r) =>
+          el("div", {
+            className: "mh-probe-bar is-err",
+            role: "alert",
+            style: "margin-top:10px",
+            text: `${r.configPath || r.id}: ${r.error}`,
+          }),
+        ),
+      (state.projectSyncResult?.duplicateNames?.length ?? 0) > 0
+        ? el("div", {
+            className: "mh-notice",
+            style: "margin-top:10px",
+            text: t("projectDuplicateNotice", { names: state.projectSyncResult.duplicateNames.join("、") }),
+          })
+        : null,
       scanRows.length > 0 ? el("div", { className: "mh-scan-list" }, scanRows) : null,
     ]),
   ]);

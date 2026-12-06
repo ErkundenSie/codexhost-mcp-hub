@@ -5,7 +5,7 @@
  * CodexHost strips `process.env` in `ExtensionBackendProcess`.
  */
 
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
@@ -459,20 +459,51 @@ async function pathExists(p) {
   }
 }
 
-export async function atomicWriteText(filePath, content) {
+export async function atomicWriteText(filePath, content, options = {}) {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.mcphub.tmp.${process.pid}.${Date.now()}`;
-  await writeFile(tempPath, content, "utf8");
-  try {
-    await rename(tempPath, filePath);
-  } catch {
-    // Fallback on Windows if rename collides with a locked file
+  let mode = options.mode;
+  if (mode === undefined) {
     try {
-      await writeFile(filePath, content, "utf8");
-    } finally {
-      await rm(tempPath, { force: true }).catch(() => {});
+      const st = await stat(filePath);
+      mode = st.mode & 0o777;
+    } catch {
+      // New file: use OS default permissions
     }
   }
+  const tempPath = `${filePath}.mcphub.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  await writeFile(tempPath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+  if (mode !== undefined && process.platform !== "win32") {
+    await chmod(tempPath, mode).catch(() => {});
+  }
+  const retryable = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await rename(tempPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!retryable.has(err?.code) || attempt === 4) break;
+      await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+    }
+  }
+  await rm(tempPath, { force: true }).catch(() => {});
+  throw lastErr;
+}
+
+/**
+ * Whether a target format can natively represent a disabled (`enabled: false`) MCP entry
+ * without silently turning it back into an enabled entry on write.
+ */
+export function supportsNativeDisable(format) {
+  return (
+    format === "codex-toml" ||
+    format === "dsh-cordis-yaml" ||
+    format === "hermes-yaml" ||
+    format === "opencode-json" ||
+    format === "standard-json" ||
+    format === "antigravity-json"
+  );
 }
 
 /**
@@ -500,10 +531,10 @@ function serializeJsonEntry(server, format, existingEntry = null) {
   }
 
   if (format === "copilot-json") {
-    const preservedTools =
-      Array.isArray(existingEntry?.tools) && existingEntry.tools.length > 0
-        ? existingEntry.tools
-        : ["*"];
+    if (server.enabled === false) {
+      throw new Error(`Target format "${format}" does not support disabled MCP entries`);
+    }
+    const preservedTools = Array.isArray(existingEntry?.tools) ? existingEntry.tools : ["*"];
     if (t.type === "stdio") {
       const env = cleanStringMap(t.env);
       return {
@@ -525,6 +556,12 @@ function serializeJsonEntry(server, format, existingEntry = null) {
   }
 
   if (format === "antigravity-json") {
+    const disabledField =
+      server.enabled === false
+        ? existingEntry && Object.hasOwn(existingEntry, "enabled")
+          ? { enabled: false }
+          : { disabled: true }
+        : {};
     if (t.type === "stdio") {
       const env = cleanStringMap(t.env);
       return {
@@ -532,16 +569,21 @@ function serializeJsonEntry(server, format, existingEntry = null) {
         ...(t.args?.length ? { args: t.args } : {}),
         ...(Object.keys(env).length ? { env } : {}),
         ...(t.cwd ? { cwd: t.cwd } : {}),
+        ...disabledField,
       };
     }
     const headers = cleanStringMap(t.headers);
     return {
       serverUrl: t.url,
       ...(Object.keys(headers).length ? { headers } : {}),
+      ...disabledField,
     };
   }
 
   if (format === "vscode-json") {
+    if (server.enabled === false) {
+      throw new Error(`Target format "${format}" does not support disabled MCP entries`);
+    }
     const preserved = {};
     if (existingEntry && typeof existingEntry === "object" && !Array.isArray(existingEntry)) {
       for (const k of ["gallery", "version", "envFile", "oauth", "sandbox", "dev"]) {
@@ -569,6 +611,9 @@ function serializeJsonEntry(server, format, existingEntry = null) {
   }
 
   if (format === "zcode-json") {
+    if (server.enabled === false) {
+      throw new Error(`Target format "${format}" does not support disabled MCP entries`);
+    }
     if (t.type === "stdio") {
       const env = cleanStringMap(t.env);
       return {
@@ -588,6 +633,12 @@ function serializeJsonEntry(server, format, existingEntry = null) {
   }
 
   // standard-json (Claude Code, Cursor, CodeBuddy, Claude Desktop, Qwen, Gemini, Kiro, Kimi, OMP, Devin, Qoder, etc.)
+  const disabledField =
+    server.enabled === false
+      ? existingEntry && Object.hasOwn(existingEntry, "enabled")
+        ? { enabled: false }
+        : { disabled: true }
+      : {};
   if (t.type === "stdio") {
     const env = cleanStringMap(t.env);
     return {
@@ -595,6 +646,7 @@ function serializeJsonEntry(server, format, existingEntry = null) {
       ...(t.args?.length ? { args: t.args } : {}),
       ...(Object.keys(env).length ? { env } : {}),
       ...(t.cwd ? { cwd: t.cwd } : {}),
+      ...disabledField,
     };
   }
   const headers = cleanStringMap(t.headers);
@@ -602,6 +654,7 @@ function serializeJsonEntry(server, format, existingEntry = null) {
     type: t.type === "sse" ? "sse" : "http",
     url: t.url,
     ...(Object.keys(headers).length ? { headers } : {}),
+    ...disabledField,
   };
 }
 
@@ -649,12 +702,16 @@ export async function readTargetConfig(target) {
 
 /** Parse an editor draft without writing it to disk. Existing readers remain tolerant of invalid entries. */
 export function parseTargetConfigText(target, rawText, { strict = false } = {}) {
+  const invalidEntries = [];
+  const onInvalidEntry = (name) => invalidEntries.push(name);
+
   if (target.format === "codex-toml") {
     try {
       return {
         exists: true,
         detected: true,
-        servers: parseCodexMcpServers(rawText),
+        servers: parseCodexMcpServers(rawText, { strict, onInvalidEntry }),
+        invalidEntries,
         rawText,
         error: null,
       };
@@ -663,6 +720,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
         exists: true,
         detected: true,
         servers: {},
+        invalidEntries,
         rawText,
         error: err instanceof Error ? err.message : String(err),
       };
@@ -674,7 +732,8 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
       return {
         exists: true,
         detected: true,
-        servers: parseDshCordisMcpServers(rawText),
+        servers: parseDshCordisMcpServers(rawText, { strict, onInvalidEntry }),
+        invalidEntries,
         rawText,
         error: null,
       };
@@ -683,6 +742,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
         exists: true,
         detected: true,
         servers: {},
+        invalidEntries,
         rawText,
         error: err instanceof Error ? err.message : String(err),
       };
@@ -694,7 +754,8 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
       return {
         exists: true,
         detected: true,
-        servers: parseHermesMcpServers(rawText),
+        servers: parseHermesMcpServers(rawText, { strict, onInvalidEntry }),
+        invalidEntries,
         rawText,
         error: null,
       };
@@ -703,6 +764,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
         exists: true,
         detected: true,
         servers: {},
+        invalidEntries,
         rawText,
         error: err instanceof Error ? err.message : String(err),
       };
@@ -717,6 +779,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
         exists: true,
         detected: true,
         servers: {},
+        invalidEntries,
         rawText,
         error: "Config file root is not a JSON object",
       };
@@ -742,6 +805,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
           };
         } catch (err) {
           if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
+          invalidEntries.push(name);
           // Ignore malformed single entry without breaking the rest of the file
         }
       }
@@ -750,6 +814,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
       exists: true,
       detected: true,
       servers,
+      invalidEntries,
       rawText,
       error: null,
     };
@@ -758,6 +823,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
       exists: true,
       detected: true,
       servers: {},
+      invalidEntries,
       rawText,
       error: `JSON parse error: ${err instanceof Error ? err.message : String(err)}`,
     };

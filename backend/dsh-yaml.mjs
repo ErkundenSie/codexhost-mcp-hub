@@ -675,7 +675,47 @@ function normalizeDshEntry(name, entry, parentDisabled = false) {
  * Returns `{ [name]: { name, enabled, transport } }`.
  * Throws on invalid YAML root / malformed MCP blocks so Auto-Sync syntax breaker can protect the file.
  */
-export function parseDshCordisMcpServers(yamlText) {
+/**
+ * Detect unquoted YAML anchors (`&name`) or aliases (`*name`) in a YAML block.
+ * Strips inline comments and quoted strings before scanning so URLs/args/comments never false-positive.
+ */
+export function containsYamlAnchorOrAlias(blockLines) {
+  for (const rawLine of blockLines ?? []) {
+    const noComment = stripYamlInlineComment(String(rawLine ?? ""));
+    let stripped = "";
+    let inDouble = false;
+    let inSingle = false;
+    let escaped = false;
+    for (let i = 0; i < noComment.length; i++) {
+      const ch = noComment[i];
+      if (inDouble) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inDouble = false;
+      } else if (inSingle) {
+        if (ch === "'" && noComment[i + 1] === "'") i++;
+        else if (ch === "'") inSingle = false;
+      } else {
+        if (ch === '"') {
+          inDouble = true;
+          stripped += '""';
+        } else if (ch === "'") {
+          inSingle = true;
+          stripped += "''";
+        } else {
+          stripped += ch;
+        }
+      }
+    }
+    if (/(?:^|[:\-,\[\{\s])[&*][A-Za-z0-9_-]+/.test(stripped)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseDshCordisMcpServers(yamlText, options = {}) {
+  const { strict = false, onInvalidEntry = null } = options ?? {};
   const { items } = splitTopLevelCordisItems(yamlText);
   const servers = {};
 
@@ -692,7 +732,9 @@ export function parseDshCordisMcpServers(yamlText) {
         if (!name) continue;
         try {
           servers[name] = normalizeDshEntry(name, sub.config, sub.disabled === true);
-        } catch {
+        } catch (err) {
+          if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
+          if (typeof onInvalidEntry === "function") onInvalidEntry(name);
           // Skip malformed single server entry without breaking the rest
         }
       }
@@ -705,7 +747,9 @@ export function parseDshCordisMcpServers(yamlText) {
       if (name) {
         try {
           servers[name] = normalizeDshEntry(name, item.config, item.disabled === true);
-        } catch {
+        } catch (err) {
+          if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
+          if (typeof onInvalidEntry === "function") onInvalidEntry(name);
           // Skip malformed single entry
         }
       }
@@ -717,10 +761,16 @@ export function parseDshCordisMcpServers(yamlText) {
       const map = item.config?.servers;
       if (map && typeof map === "object" && !Array.isArray(map)) {
         for (const [name, entry] of Object.entries(map)) {
-          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            if (strict) throw new Error(`Invalid MCP "${name}": entry must be an object`);
+            if (typeof onInvalidEntry === "function") onInvalidEntry(name);
+            continue;
+          }
           try {
             servers[name] = normalizeDshEntry(name, entry, item.disabled === true);
-          } catch {
+          } catch (err) {
+            if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
+            if (typeof onInvalidEntry === "function") onInvalidEntry(name);
             // Skip malformed single entry
           }
         }
@@ -1078,6 +1128,11 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
     }
 
     if (seg.modified) {
+      if (seg.rawLines.length > 0 && containsYamlAnchorOrAlias(seg.rawLines)) {
+        throw new Error(
+          "YAML update refused: target MCP section contains YAML anchors or aliases (&/*) that cannot be rewritten losslessly",
+        );
+      }
       outLines.push(...serializeYamlNode([seg.parsed], 0));
     } else {
       outLines.push(...seg.rawLines);

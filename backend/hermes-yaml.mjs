@@ -7,6 +7,7 @@
 
 import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
 import {
+  containsYamlAnchorOrAlias,
   isDashItemStart,
   measureIndent,
   parseYamlBlock,
@@ -118,20 +119,28 @@ function locateHermesMcpSection(yamlText) {
  * Parse all `mcp_servers.<name>` entries from a Hermes `~/.hermes/config.yaml` file.
  * Returns `{ [name]: { name, enabled, transport } }`.
  */
-export function parseHermesMcpServers(yamlText) {
+export function parseHermesMcpServers(yamlText, options = {}) {
+  const { strict = false, onInvalidEntry = null } = options ?? {};
   const { lines, sectionStart, sectionEnd } = locateHermesMcpSection(yamlText);
   if (sectionStart === -1) return {};
 
   const blockLines = lines.slice(sectionStart, sectionEnd);
   const parsed = parseYamlBlock(blockLines, 0, sectionStart + 1);
   const section = parsed.value?.mcp_servers;
+  if (strict && section !== undefined && section !== null && (typeof section !== "object" || Array.isArray(section))) {
+    throw new Error("YAML parse error: mcp_servers must be a mapping");
+  }
   if (!section || typeof section !== "object" || Array.isArray(section)) {
     return {};
   }
 
   const servers = {};
   for (const [name, entry] of Object.entries(section)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      if (strict) throw new Error(`Invalid MCP "${name}": entry must be a mapping`);
+      if (typeof onInvalidEntry === "function") onInvalidEntry(name);
+      continue;
+    }
     try {
       const transport = normalizeTransport({
         type: typeof entry.type === "string" ? entry.type : entry.transport,
@@ -147,7 +156,9 @@ export function parseHermesMcpServers(yamlText) {
         enabled: entry.enabled !== false && entry.disabled !== true,
         transport,
       };
-    } catch {
+    } catch (err) {
+      if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
+      if (typeof onInvalidEntry === "function") onInvalidEntry(name);
       // Skip malformed single server entry without breaking the rest
     }
   }
@@ -234,6 +245,12 @@ export function updateHermesYaml(originalText, upserts, removals) {
   }
   if (!changed && sectionStart === -1) {
     return lines.length > 0 ? lines.join(eol) + eol : `{}${eol}`;
+  }
+
+  if (sectionStart !== -1 && containsYamlAnchorOrAlias(lines.slice(sectionStart, sectionEnd))) {
+    throw new Error(
+      "YAML update refused: Hermes mcp_servers section contains YAML anchors or aliases (&/*) that cannot be rewritten losslessly",
+    );
   }
 
   const nextSectionLines = serializeYamlNode({ mcp_servers: existingMap }, 0);

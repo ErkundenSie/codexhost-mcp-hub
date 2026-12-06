@@ -701,11 +701,16 @@ export function renderModal(ctx) {
         ]),
       ];
       footer = [
-        el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+        el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
         el("button", {
-          className: "mh-btn mh-btn-primary",
+          className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
           text: t("importAction"),
+          disabled: m.busy,
+          "aria-busy": String(Boolean(m.busy)),
           onClick: async () => {
+            if (m.busy) return;
+            m.busy = true;
+            render();
             try {
               const res = await api.backend.invoke("servers/import-json", {
                 jsonText: m.jsonText,
@@ -714,11 +719,13 @@ export function renderModal(ctx) {
               });
               state.overview = res.overview;
               showToast(t("toastImported", { added: res.added, updated: res.updated }));
-              state.modal = null;
-              render();
+              if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err), true);
+            } finally {
+              m.busy = false;
+              render();
             }
           },
         }),
@@ -726,15 +733,20 @@ export function renderModal(ctx) {
     } else if (m.mode === "form" || m.mode === "http") {
       body = [renderServerFormFields(ctx, m, "formTargets")];
       footer = [
-        el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+        el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
         el("button", {
-          className: "mh-btn mh-btn-primary",
+          className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
           text: t("btnSave"),
+          disabled: m.busy,
+          "aria-busy": String(Boolean(m.busy)),
           onClick: async () => {
+            if (m.busy) return;
             if (m.transportType !== "stdio" && /[=\s]/.test(m.bearerTokenEnvVar.trim())) {
               showToast(t("errInvalidBearerEnv"), true);
               return;
             }
+            m.busy = true;
+            render();
             try {
               state.overview = await api.backend.invoke("servers/save", {
                 name: m.name,
@@ -745,11 +757,13 @@ export function renderModal(ctx) {
                 targets: [...m.formTargets],
               });
               showToast(t("toastSaved", { name: m.name.trim() }));
-              state.modal = null;
-              render();
+              if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err), true);
+            } finally {
+              m.busy = false;
+              render();
             }
           },
         }),
@@ -829,12 +843,16 @@ export function renderModal(ctx) {
           : null,
       ];
       footer = [
-        el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+        el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
         el("button", {
-          className: "mh-btn mh-btn-primary",
-          disabled: m.importSelected.size === 0,
+          className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
+          disabled: m.busy || m.importSelected.size === 0,
+          "aria-busy": String(Boolean(m.busy)),
           text: t("importAction", { count: m.importSelected.size }),
           onClick: async () => {
+            if (m.busy) return;
+            m.busy = true;
+            render();
             try {
               const res = await api.backend.invoke("servers/import-from-target", {
                 sourceTargetId: "all",
@@ -851,17 +869,20 @@ export function renderModal(ctx) {
                     })
                   : t("toastImported", { added: res.added, updated: res.updated }),
               );
-              state.modal = null;
-              render();
+              if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err), true);
+            } finally {
+              m.busy = false;
+              render();
             }
           },
         }),
       ];
     }
   } else if (m.type === "edit-server") {
+    const managed = managedTargets();
     const isAccountClone = Boolean(m.isClone && m.isAccountMode);
     const isOAuthClone = Boolean(isAccountClone && m.cloneAuthMode === "oauth");
     title = !m.isClone
@@ -892,7 +913,6 @@ export function renderModal(ctx) {
       : null;
 
     if (isOAuthClone) {
-      const managed = managedTargets();
       body = [
         modeSwitcher,
         el("p", { className: "mh-desc", text: t("cloneOAuthHint") }),
@@ -969,15 +989,20 @@ export function renderModal(ctx) {
     }
 
     footer = [
-      el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
       el("button", {
-        className: "mh-btn mh-btn-primary",
+        className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
         text: isOAuthClone ? t("cloneOAuthSubmitBtn") : t("btnSave"),
+        disabled: m.busy,
+        "aria-busy": String(Boolean(m.busy)),
         onClick: async () => {
+          if (m.busy) return;
           if (!isOAuthClone && m.transportType !== "stdio" && /[=\s]/.test(m.bearerTokenEnvVar.trim())) {
             showToast(t("errInvalidBearerEnv"), true);
             return;
           }
+          m.busy = true;
+          render();
           try {
             const prevIds = new Set((state.overview?.servers ?? []).map((s) => s.id));
             const transport = isOAuthClone
@@ -1004,8 +1029,7 @@ export function renderModal(ctx) {
                 state.activeVariantByName[savedName] = created.id;
               }
             }
-            state.modal = null;
-            render();
+            if (state.modal === m) state.modal = null;
             if (isOAuthClone && created) {
               void ctx.startOAuthLogin(created);
             } else {
@@ -1014,6 +1038,9 @@ export function renderModal(ctx) {
             }
           } catch (err) {
             showToast(err instanceof Error ? err.message : String(err), true);
+          } finally {
+            m.busy = false;
+            render();
           }
         },
       }),
@@ -1023,7 +1050,10 @@ export function renderModal(ctx) {
     const probe = state.probes[m.serverId];
     title = t("testResultTitle");
     body = [el("p", { className: "mh-desc", text: `${server?.name || ""} / ${server?.transport?.type || ""}` }),
-      el("span", { className: `mh-status-pill ${probe?.ok ? "is-ok" : "is-danger"}`, text: probe?.ok ? t("statusConnected") : t("statusFailed") }),
+      el("span", {
+        className: `mh-status-pill ${probe?.needsAuth ? "is-warn" : probe?.ok ? "is-ok" : "is-danger"}`,
+        text: probe?.needsAuth ? t("statusLogin") : probe?.ok ? t("statusConnected") : t("statusFailed"),
+      }),
       el("p", { className: "mh-desc", text: probe?.error || `${probe?.status ? "HTTP " + probe.status + " · " : ""}${t("toolCount", { count: probe?.toolCount ?? probe?.tools?.length ?? 0 })}` }),
       el("h3", { text: t("availableTools") }),
       ...(probe?.tools || []).map(tool => el("div", { className: "mh-tool-card" }, [el("strong", { text: tool.name }), el("p", { text: tool.description || "" })])),
@@ -1175,18 +1205,25 @@ export function renderModal(ctx) {
     title = t("btnDelete");
     body = [el("p", { text: t("confirmDelete", { name: m.server.name }) })];
     footer = [
-      el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
       el("button", {
-        className: "mh-btn mh-btn-danger",
+        className: `mh-btn mh-btn-danger ${m.busy ? "is-busy" : ""}`,
         text: t("btnDelete"),
+        disabled: m.busy,
+        "aria-busy": String(Boolean(m.busy)),
         onClick: async () => {
+          if (m.busy) return;
+          m.busy = true;
+          render();
           try {
             state.overview = await api.backend.invoke("servers/delete", { id: m.server.id });
             showToast(t("toastDeleted", { name: m.server.name }));
-            state.modal = null;
-            render();
+            if (state.modal === m) state.modal = null;
           } catch (err) {
             showToast(err instanceof Error ? err.message : String(err), true);
+          } finally {
+            m.busy = false;
+            render();
           }
         },
       }),
@@ -1343,31 +1380,44 @@ export function renderModal(ctx) {
       el("div", { className: "mh-code-line", text: m.backup.configPath }),
     ];
     footer = [
-      el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+      el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
       el("button", {
-        className: "mh-btn mh-btn-primary",
+        className: `mh-btn mh-btn-primary ${m.busy ? "is-busy" : ""}`,
         text: t("btnRestore"),
+        disabled: m.busy,
+        "aria-busy": String(Boolean(m.busy)),
         onClick: async () => {
+          if (m.busy) return;
+          m.busy = true;
+          render();
           try {
             const res = await api.backend.invoke("backups/restore", { backupId: m.backup.id });
             state.overview = res.overview;
             showToast(t("toastRestored", { path: res.restored.configPath }));
-            state.modal = null;
-            render();
+            if (state.modal === m) state.modal = null;
           } catch (err) {
             showToast(err instanceof Error ? err.message : String(err), true);
+          } finally {
+            m.busy = false;
+            render();
           }
         },
       }),
     ];
   }
 
+  let backdropPointerDown = true;
   return el(
     "div",
     {
       className: `mh-modal-backdrop ${isDrawer ? "is-drawer" : ""}`,
+      onMousedown: (e) => {
+        backdropPointerDown = e.target === e.currentTarget;
+      },
       onClick: (e) => {
-        if (e.target === e.currentTarget && !isDrawer) close();
+        const allowClose = backdropPointerDown;
+        backdropPointerDown = true;
+        if (allowClose && e.target === e.currentTarget) close();
       },
     },
     [
