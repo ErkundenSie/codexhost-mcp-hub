@@ -129,32 +129,42 @@ export function icon(name, size = 14) {
 /** Vector match for `assets/icon.png` so the in-page brand icon stays consistent with the host plugin icon. */
 export function brandIcon(size = 46) {
   const nodes = [
-    [64, 74, "#60a5fa"],
-    [192, 74, "#34d399"],
-    [60, 178, "#fbbf24"],
-    [196, 178, "#a78bfa"],
+    [76, 76],
+    [180, 76],
+    [76, 180],
+    [180, 180],
   ];
   return svgEl(
     "svg",
     { width: size, height: size, viewBox: "0 0 256 256", fill: "none", "aria-hidden": "true" },
     [
       svgEl("defs", {}, [
-        svgEl("linearGradient", { id: "mh-brand-bg", x1: "0", y1: "0", x2: "0", y2: "256", gradientUnits: "userSpaceOnUse" }, [
-          svgEl("stop", { offset: "0%", "stop-color": "#12265c" }),
-          svgEl("stop", { offset: "100%", "stop-color": "#2256aa" }),
+        svgEl("linearGradient", { id: "mh-brand-bg", x1: "16", y1: "0", x2: "240", y2: "256", gradientUnits: "userSpaceOnUse" }, [
+          svgEl("stop", { offset: "0%", "stop-color": "#2563eb" }),
+          svgEl("stop", { offset: "100%", "stop-color": "#1e3a8a" }),
+        ]),
+        svgEl("radialGradient", {
+          id: "mh-brand-glow",
+          cx: "0",
+          cy: "0",
+          r: "1",
+          gradientUnits: "userSpaceOnUse",
+          gradientTransform: "translate(76 42) rotate(50) scale(170)",
+        }, [
+          svgEl("stop", { offset: "0%", "stop-color": "#93c5fd", "stop-opacity": "0.34" }),
+          svgEl("stop", { offset: "100%", "stop-color": "#93c5fd", "stop-opacity": "0" }),
         ]),
       ]),
-      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 52, fill: "url(#mh-brand-bg)" }),
+      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: "url(#mh-brand-bg)" }),
+      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: "url(#mh-brand-glow)" }),
+      svgEl("rect", { x: 2, y: 2, width: 252, height: 252, rx: 56, stroke: "#ffffff", "stroke-opacity": "0.18", "stroke-width": 4 }),
+      svgEl("circle", { cx: 128, cy: 128, r: 74, stroke: "#ffffff", "stroke-opacity": "0.26", "stroke-width": 10 }),
       ...nodes.map(([nx, ny]) =>
-        svgEl("line", { x1: 128, y1: 128, x2: nx, y2: ny, stroke: "#e2e8f0", "stroke-opacity": "0.82", "stroke-width": 10, "stroke-linecap": "round" }),
+        svgEl("line", { x1: 128, y1: 128, x2: nx, y2: ny, stroke: "#ffffff", "stroke-opacity": "0.72", "stroke-width": 11, "stroke-linecap": "round" }),
       ),
-      ...nodes.flatMap(([nx, ny, fill]) => [
-        svgEl("circle", { cx: nx, cy: ny, r: 24, fill: "#ffffff" }),
-        svgEl("circle", { cx: nx, cy: ny, r: 16, fill }),
-      ]),
-      svgEl("circle", { cx: 128, cy: 128, r: 42, fill: "#ffffff" }),
-      svgEl("circle", { cx: 128, cy: 128, r: 32, fill: "#2563eb" }),
-      svgEl("circle", { cx: 128, cy: 128, r: 13, fill: "#ffffff" }),
+      ...nodes.map(([cx, cy]) => svgEl("circle", { cx, cy, r: 18, fill: "#ffffff" })),
+      svgEl("circle", { cx: 128, cy: 128, r: 32, fill: "#ffffff" }),
+      svgEl("circle", { cx: 128, cy: 128, r: 13, fill: "#2563eb" }),
     ],
   );
 }

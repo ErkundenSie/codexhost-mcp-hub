@@ -19,7 +19,7 @@ function makeWizardBoltIcon() {
       viewBox: "0 0 24 24",
       fill: "none",
       stroke: "currentColor",
-      "stroke-width": 2.2,
+      "stroke-width": 1.8,
       "stroke-linecap": "round",
       "stroke-linejoin": "round",
       "aria-hidden": "true",
@@ -69,7 +69,10 @@ function renderServerFormFields(ctx, m, targetSetKey) {
   const field = (key, label, multiline = false, placeholder = "") => el("label", { className: "mh-field" }, [
     el("span", { text: t(label) }), el(multiline ? "textarea" : "input", {
       className: multiline ? "mh-textarea" : "mh-input", value: m[key] || "", placeholder,
-      "data-keep-focus": `server-field-${key}`, onInput: e => { m[key] = e.target.value; },
+      "data-keep-focus": `server-field-${key}`, onInput: e => {
+        m[key] = e.target.value;
+        if (m.error) { m.error = null; render(); }
+      },
     }),
   ]);
   return el("div", { className: "mh-form-grid" }, [
@@ -81,7 +84,7 @@ function renderServerFormFields(ctx, m, targetSetKey) {
     field("description", "fieldDesc"),
     el("label", { className: "mh-field" }, [el("span", { text: t("fieldTransport") }),
       el("select", { className: "mh-select", value: m.transportType,
-        onChange: e => { m.transportType = e.target.value; render(); } },
+        onChange: e => { m.transportType = e.target.value; m.error = null; render(); } },
         [el("option", { value: "stdio", text: "stdio" }), el("option", { value: "http", text: "HTTP / Streamable HTTP" }), el("option", { value: "sse", text: "SSE" })]),
     ]),
     ...(m.transportType === "stdio" ? [field("command", "fieldCommand"), field("argsText", "fieldArgs", true)] : [field("url", "fieldUrl")]),
@@ -912,9 +915,14 @@ export function renderModal(ctx) {
         ])
       : null;
 
+    const editErrorBanner = m.error
+      ? el("div", { className: "mh-probe-bar is-err", role: "alert", style: "margin-bottom:14px", text: m.error })
+      : null;
+
     if (isOAuthClone) {
       body = [
         modeSwitcher,
+        editErrorBanner,
         el("p", { className: "mh-desc", text: t("cloneOAuthHint") }),
         el("div", { className: "mh-form-grid" }, [
           el("div", { className: "mh-field" }, [
@@ -923,8 +931,13 @@ export function renderModal(ctx) {
               className: "mh-input",
               placeholder: t("cloneAccountAliasPlaceholder"),
               value: m.alias || "",
+              "data-keep-focus": "server-field-alias",
               onInput: (e) => {
                 m.alias = e.target.value;
+                if (m.error) {
+                  m.error = null;
+                  render();
+                }
               },
             }),
           ]),
@@ -978,6 +991,7 @@ export function renderModal(ctx) {
     } else {
       body = [
         modeSwitcher,
+        editErrorBanner,
         m.isClone
           ? el("p", {
               className: "mh-desc",
@@ -998,9 +1012,12 @@ export function renderModal(ctx) {
         onClick: async () => {
           if (m.busy) return;
           if (!isOAuthClone && m.transportType !== "stdio" && /[=\s]/.test(m.bearerTokenEnvVar.trim())) {
-            showToast(t("errInvalidBearerEnv"), true);
+            m.error = t("errInvalidBearerEnv");
+            showToast(m.error, true);
+            render();
             return;
           }
+          m.error = null;
           m.busy = true;
           render();
           try {
@@ -1037,7 +1054,9 @@ export function renderModal(ctx) {
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             }
           } catch (err) {
-            showToast(err instanceof Error ? err.message : String(err), true);
+            const msg = err instanceof Error ? err.message : String(err);
+            m.error = msg;
+            showToast(msg, true);
           } finally {
             m.busy = false;
             render();
@@ -1417,7 +1436,8 @@ export function renderModal(ctx) {
       onClick: (e) => {
         const allowClose = backdropPointerDown;
         backdropPointerDown = true;
-        if (allowClose && e.target === e.currentTarget) close();
+        const hasUnsavedConfigDraft = m.type === "edit-config" && m.draft !== m.rawText;
+        if (allowClose && !hasUnsavedConfigDraft && e.target === e.currentTarget) close();
       },
     },
     [

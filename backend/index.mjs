@@ -93,6 +93,9 @@ export function createHubController({
 
   let lastKnownFeatures = { autoSyncEnabled: null, oauthEnabled: null };
   let backgroundInitialized = false;
+  let backgroundInitRequested = false;
+  let backgroundInitPromise = null;
+  let disposed = false;
   const sessionFailedAuthProbeUrls = new Set();
   let authHintCheckInFlight = null;
 
@@ -187,10 +190,18 @@ export function createHubController({
   }
 
   async function syncWatchers(state, scannedTargets, featureEnabledOverride = null) {
+    if (disposed) {
+      watcher.stopAll();
+      return;
+    }
     const featureEnabled =
       typeof featureEnabledOverride === "boolean"
         ? featureEnabledOverride
         : (await readFeatureFlags()).autoSyncEnabled;
+    if (disposed) {
+      watcher.stopAll();
+      return;
+    }
     const cfg = resolveAutoSyncView(state, scannedTargets, featureEnabled);
     if (!featureEnabled || !cfg.enabled) {
       watcher.stopAll();
@@ -206,6 +217,10 @@ export function createHubController({
         const byName = Object.fromEntries((tg.nativeServers ?? []).map((ns) => [ns.name, ns]));
         baselineByTarget.set(tg.id, makeNativeSnapshot(byName));
       }
+    }
+    if (disposed) {
+      watcher.stopAll();
+      return;
     }
     watcher.setTargets(toWatch);
   }
@@ -555,6 +570,9 @@ export function createHubController({
   }
 
   async function buildOverview() {
+    if (backgroundInitRequested && !backgroundInitialized && !disposed && !backgroundInitPromise) {
+      void startBackgroundInit();
+    }
     await ensureAutoSyncLogsLoaded();
     const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
     const state = await store.load();
@@ -2435,7 +2453,7 @@ export function createHubController({
   }
 
   function syncOAuthAutoRefresh(oauthEnabled) {
-    if (oauthEnabled) {
+    if (!disposed && oauthEnabled) {
       oauth.startAutoRefresh({
         intervalMs: oauthRefreshIntervalMs,
         thresholdMs: oauthRefreshThresholdMs,
@@ -2560,26 +2578,57 @@ export function createHubController({
   }
 
   async function initAutoSync() {
-    backgroundInitialized = true;
-    await ensureAutoSyncLogsLoaded();
-    const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
-    const state = await store.load();
-    if (oauthEnabled) {
-      await oauth.migrateLegacyTokens(state.servers);
-    }
-    const scanned = await scanTargets(state);
-    if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
-      await store.save(state);
-    }
-    lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
-    await syncWatchers(state, scanned, autoSyncEnabled);
-    syncOAuthAutoRefresh(oauthEnabled);
+    if (disposed || backgroundInitialized) return;
+    if (backgroundInitPromise) return backgroundInitPromise;
+    const task = serialize(async () => {
+      if (disposed || backgroundInitialized) return;
+      await ensureAutoSyncLogsLoaded();
+      if (disposed) return;
+      const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
+      if (disposed) return;
+      const state = await store.load();
+      if (disposed) return;
+      if (oauthEnabled) {
+        await oauth.migrateLegacyTokens(state.servers);
+        if (disposed) return;
+      }
+      const scanned = await scanTargets(state);
+      if (disposed) return;
+      let changed = false;
+      if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
+        await store.save(state);
+        changed = true;
+        if (disposed) return;
+      }
+      lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
+      await syncWatchers(state, scanned, autoSyncEnabled);
+      if (disposed) {
+        watcher.stopAll();
+        return;
+      }
+      syncOAuthAutoRefresh(oauthEnabled);
+      backgroundInitialized = true;
+      if (changed || watcher.dirWatchers.size > 0) {
+        revision++;
+      }
+    });
+    backgroundInitPromise = task.finally(() => {
+      if (backgroundInitPromise === task) {
+        backgroundInitPromise = null;
+      }
+    });
+    return backgroundInitPromise;
+  }
+
+  function startBackgroundInit() {
+    backgroundInitRequested = true;
+    if (disposed || backgroundInitialized) return Promise.resolve();
+    return initAutoSync().catch(() => {});
   }
 
   async function setAutoSyncConfig(patch) {
-    backgroundInitialized = true;
     return serialize(async () => {
-      const { autoSyncEnabled } = await readFeatureFlags();
+      const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
       const state = await store.load();
       const prev = normalizeAutoSyncConfig(state.autoSync);
       const next = normalizeAutoSyncConfig({
@@ -2595,6 +2644,11 @@ export function createHubController({
         baselineByTarget.clear();
       }
       await syncWatchers(state, scanned, autoSyncEnabled);
+      if (!backgroundInitialized) {
+        lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
+        syncOAuthAutoRefresh(oauthEnabled);
+        backgroundInitialized = true;
+      }
       revision++;
       return buildOverview();
     });
@@ -2728,6 +2782,9 @@ export function createHubController({
   }
 
   async function getRevision() {
+    if (backgroundInitRequested && !backgroundInitialized && !disposed && !backgroundInitPromise) {
+      void startBackgroundInit();
+    }
     const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
     if (
       lastKnownFeatures.autoSyncEnabled !== null &&
@@ -2752,6 +2809,7 @@ export function createHubController({
   }
 
   function dispose() {
+    disposed = true;
     pendingConfigEdits.clear();
     watcher.dispose();
     oauth.dispose();
@@ -2760,6 +2818,7 @@ export function createHubController({
   return {
     buildOverview,
     initAutoSync,
+    startBackgroundInit,
     setAutoSyncConfig,
     clearAutoSyncLogs,
     getRevision,
@@ -2805,7 +2864,6 @@ export async function activate(ctx) {
     dataDir: ctx.dataDir,
     readSettings: () => ctx.readSettings(),
   });
-  await controller.initAutoSync();
 
   ctx.handle("overview", () => controller.buildOverview());
   ctx.handle("overview/revision", () => controller.getRevision());
@@ -2864,7 +2922,23 @@ export async function activate(ctx) {
   ctx.handle("backups/list", () => controller.listBackups());
   ctx.handle("backups/restore", (params) => controller.restoreBackup(params ?? {}));
 
-  return () => {
+  // Defer background watcher & OAuth refresh initialization until after activate()
+  // returns so cold-start I/O or slow settings IPC never hits CodexHost's 5s timeout.
+  let initPromise = Promise.resolve();
+  const initTimer = setTimeout(() => {
+    initPromise = controller.startBackgroundInit();
+  }, 0);
+  initTimer.unref?.();
+
+  return async () => {
+    clearTimeout(initTimer);
     controller.dispose();
+    await Promise.race([
+      initPromise,
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        timer.unref?.();
+      }),
+    ]);
   };
 }

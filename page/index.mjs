@@ -101,13 +101,15 @@ export async function mount(root, api) {
   let toastContainer = null;
   function renderToasts() {
     if (!toastContainer) {
-      toastContainer = el("div", { className: "mh-toast-wrap" });
+      toastContainer = el("div", { className: "mh-toast-wrap", role: "region", "aria-live": "polite" });
       rootEl.appendChild(toastContainer);
     }
     toastContainer.replaceChildren(
       ...state.toasts.map((item) =>
         el("div", {
           className: `mh-toast ${item.isError ? "is-error" : ""}`,
+          role: item.isError ? "alert" : "status",
+          "aria-live": item.isError ? "assertive" : "polite",
           text: item.msg,
         }),
       ),
@@ -733,7 +735,7 @@ export async function mount(root, api) {
         viewBox: "0 0 24 24",
         fill: "none",
         stroke: "currentColor",
-        "stroke-width": 2.2,
+        "stroke-width": 1.8,
         "stroke-linecap": "round",
         "stroke-linejoin": "round",
         "aria-hidden": "true",
@@ -751,7 +753,7 @@ export async function mount(root, api) {
         viewBox: "0 0 24 24",
         fill: "none",
         stroke: "currentColor",
-        "stroke-width": 2.1,
+        "stroke-width": 1.8,
         "stroke-linecap": "round",
         "stroke-linejoin": "round",
         "aria-hidden": "true",
@@ -830,9 +832,16 @@ export async function mount(root, api) {
         ),
       ),
       hasSyncStatus ? el("div", { className: "mh-nav-sync" }, [
-        el("span", {
-          className: `mh-status-pill ${autoSyncOn ? "is-ok" : "is-muted"}`,
+        el("button", {
+          type: "button",
+          className: `mh-status-pill mh-nav-sync-pill ${autoSyncOn ? "is-ok" : "is-muted"}`,
           title: t(autoSyncOn ? "navAutoSyncOn" : "navAutoSyncOff"),
+          onClick: () => {
+            if (state.tab !== "autosync") {
+              state.tab = "autosync";
+              render();
+            }
+          },
         }, [
           el("span", { className: "mh-dot" }),
           t("navAutoSync"),
@@ -906,10 +915,51 @@ export async function mount(root, api) {
 
   const panelScroll = new Map();
   let lastRenderedModal = null;
+  let modalOpenerDesc = null;
+
+  function describeShellControl(shellEl, node) {
+    if (!shellEl || !node || !node.closest?.(".mh-shell")) return null;
+    const tag = (node.tagName || node.tag || "").toLowerCase();
+    if (!tag) return null;
+    const keepFocus = node.getAttribute?.("data-keep-focus") || null;
+    const ariaLabel = node.getAttribute?.("aria-label") || null;
+    const className = node.className || "";
+    const text = (node.textContent || "").trim();
+    const candidates = Array.from(shellEl.querySelectorAll(tag)).filter(
+      (n) => (n.className || "") === className && (n.textContent || "").trim() === text,
+    );
+    const index = Math.max(0, candidates.indexOf(node));
+    return { tag, keepFocus, ariaLabel, className, text, index };
+  }
+
+  function findShellControl(shellEl, desc) {
+    if (!shellEl || !desc) return null;
+    if (desc.keepFocus) {
+      const byKey = Array.from(shellEl.querySelectorAll("[data-keep-focus]")).find(
+        (n) => n.getAttribute("data-keep-focus") === desc.keepFocus,
+      );
+      if (byKey && !byKey.disabled) return byKey;
+    }
+    if (desc.ariaLabel) {
+      const byLabel = Array.from(shellEl.querySelectorAll(desc.tag)).find(
+        (n) => n.getAttribute("aria-label") === desc.ariaLabel && !n.disabled,
+      );
+      if (byLabel) return byLabel;
+    }
+    const candidates = Array.from(shellEl.querySelectorAll(desc.tag)).filter(
+      (n) => (n.className || "") === desc.className && (n.textContent || "").trim() === desc.text && !n.disabled,
+    );
+    return candidates[desc.index] || candidates[0] || null;
+  }
 
   function render() {
     if (api.signal.aborted) return;
     const focusInfo = captureFocusState();
+    const prevModal = lastRenderedModal;
+    if (!prevModal && state.modal) {
+      const active = root.activeElement || document.activeElement;
+      modalOpenerDesc = describeShellControl(rootEl.querySelector(".mh-shell"), active);
+    }
     const modalScroll = new Map();
     for (const node of rootEl.querySelectorAll("[data-scroll-region]")) {
       const key = node.getAttribute("data-scroll-region");
@@ -941,6 +991,30 @@ export async function mount(root, api) {
     toastContainer = null;
     renderToasts();
     restoreFocusState(focusInfo);
+    if (state.pendingFocusKey) {
+      const key = state.pendingFocusKey;
+      state.pendingFocusKey = null;
+      const pendingTarget = Array.from(rootEl.querySelectorAll("[data-keep-focus]")).find(
+        (n) => n.getAttribute("data-keep-focus") === key,
+      );
+      if (pendingTarget) {
+        pendingTarget.focus({ preventScroll: true });
+        if (typeof pendingTarget.value === "string" && typeof pendingTarget.setSelectionRange === "function") {
+          try {
+            const len = pendingTarget.value.length;
+            pendingTarget.setSelectionRange(len, len);
+          } catch {
+            // Ignore input types that reject setSelectionRange
+          }
+        }
+      }
+    } else if (prevModal && !state.modal) {
+      const opener = findShellControl(shell, modalOpenerDesc) || shell.querySelector('[role="tab"]');
+      modalOpenerDesc = null;
+      if (opener && !focusInfo) {
+        opener.focus({ preventScroll: true });
+      }
+    }
     // On open or a step transition, place focus inside the dialog without stealing
     // a preserved editor/search caret on subsequent renders.
     if (modalEl && (!focusInfo || !(root.activeElement || document.activeElement)?.isConnected)) {

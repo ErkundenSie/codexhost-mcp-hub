@@ -13,6 +13,17 @@ function formatBytes(bytes) {
 export function renderProjectAndBackupsTab(ctx) {
   const { state, api, t, render, showToast } = ctx;
 
+  async function runScan() {
+    try {
+      state.projectScan = await api.backend.invoke("project/scan", {
+        projectDir: state.projectDir,
+      });
+      render();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
   const dirInput = el("input", {
     className: "mh-input",
     placeholder: t("projectDirPlaceholder"),
@@ -20,6 +31,12 @@ export function renderProjectAndBackupsTab(ctx) {
     onInput: (e) => {
       state.projectDir = e.target.value;
       writeButton.disabled = !state.projectDir.trim() || state.projectFormats.size === 0;
+    },
+    onKeydown: (e) => {
+      if (e.key === "Enter" && !e.isComposing && state.projectDir.trim()) {
+        e.preventDefault();
+        return runScan();
+      }
     },
   });
 
@@ -111,16 +128,7 @@ export function renderProjectAndBackupsTab(ctx) {
         dirInput,
         el("button", {
           className: "mh-btn mh-project-action",
-          onClick: async () => {
-            try {
-              state.projectScan = await api.backend.invoke("project/scan", {
-                projectDir: state.projectDir,
-              });
-              render();
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err), true);
-            }
-          },
+          onClick: () => runScan(),
         }, [icon("folderSearch", 14), el("span", { text: t("projectScanBtn") })]),
       ]),
       el("div", { className: "mh-field", style: "margin-top:20px" }, [

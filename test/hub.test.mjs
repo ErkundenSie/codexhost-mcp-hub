@@ -5991,3 +5991,249 @@ test("v2.7.1 P2: frontend 401/403 needsAuth priority, modal busy/stale-close gua
   assert.match(pTree.textContent, /shared/);
   assert.equal(pState.backups.length, 1, "backups list refreshed after project sync");
 });
+
+test("activate() registers handlers without waiting for slow readSettings, handles mid-flight dispose, and retries transient startup failures", async (t) => {
+  // 1. Slow readSettings must NOT block activate() past CodexHost's 5s timeout, and dispose() must stay bounded
+  const tmp1 = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-activate-slow-"));
+  t.after(() => rm(tmp1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const slowSettings = Promise.withResolvers();
+  let readSettingsCalls = 0;
+  const handlers1 = new Map();
+  const startedAt = performance.now();
+  const dispose1 = await activate({
+    extensionId: "mcp-sync-hub",
+    extensionDir: rootDir,
+    dataDir: path.join(tmp1, "data"),
+    readSettings: () => {
+      readSettingsCalls++;
+      return slowSettings.promise;
+    },
+    handle: (method, fn) => handlers1.set(method, fn),
+  });
+  const activateMs = performance.now() - startedAt;
+  assert.ok(activateMs < 500, `activate() should resolve immediately without awaiting readSettings (took ${activateMs}ms)`);
+  assert.ok(handlers1.has("overview"));
+  assert.ok(handlers1.has("overview/revision"));
+  assert.equal(readSettingsCalls, 0, "deferred background init has not blocked activate()");
+
+  // Let setTimeout(0) kick off background init so it is mid-flight awaiting slowSettings
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(readSettingsCalls, 1);
+
+  // Dispose while readSettings is still pending -> must return promptly (<= 500ms) and not hang
+  const disposeStart = performance.now();
+  await dispose1();
+  assert.ok(performance.now() - disposeStart < 600, "dispose() should not hang on stuck readSettings");
+
+  // Resolving slowSettings after dispose must not throw or leak watchers/files
+  slowSettings.resolve({ enableAutoSync: true, enableBuiltinOAuth: false });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  // 2. Transient startup readSettings failure must not crash activate(), and subsequent overview recovers background init
+  const tmp2 = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-activate-retry-"));
+  t.after(() => rm(tmp2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  let attempt = 0;
+  const handlers2 = new Map();
+  const dispose2 = await activate({
+    extensionId: "mcp-sync-hub",
+    extensionDir: rootDir,
+    dataDir: path.join(tmp2, "data"),
+    readSettings: async () => {
+      attempt++;
+      if (attempt === 1) throw new Error("Transient IPC settings error");
+      return { enableAutoSync: false, enableBuiltinOAuth: false };
+    },
+    handle: (method, fn) => handlers2.set(method, fn),
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(attempt, 1, "first background init attempt ran and caught error cleanly");
+    const ov = await handlers2.get("overview")();
+    assert.ok(ov && Array.isArray(ov.servers));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(attempt >= 2, "subsequent overview call retried background init after transient startup failure");
+  } finally {
+    await dispose2();
+  }
+});
+
+test("UI/UX interactions: target whole-card toggle, inline Enter/Escape shortcuts, edit-config dirty guard, edit-server inline errors, tree last-child, real scope header, toast live regions & modal focus restore", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { renderTargetsTab } = await import("../page/tabs/targets.mjs");
+  const { renderProjectAndBackupsTab } = await import("../page/tabs/project-backups.mjs");
+  const { renderServersTab } = await import("../page/tabs/servers.mjs");
+  const { renderAutoSyncTab } = await import("../page/tabs/autosync.mjs");
+  const { renderModal } = await import("../page/modals.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+  const tr = createTranslator("zh-CN");
+
+  // 1. AI Targets: whole-card click toggle + unmanaged stays non-interactive + path Enter/Escape
+  const tgCalls = [];
+  const srvA = { id: "srv-a", name: "alpha", enabled: true, transport: { type: "http", url: "https://a.example" }, targets: [], targetStatuses: {} };
+  const tgCodex = { id: "codex", name: "Codex", enabled: true, detected: true, exists: true, format: "codex-toml", configPath: "/tmp/codex.toml", nativeServers: [{ name: "unmanaged-x", transport: { type: "stdio" } }], nativeCount: 1 };
+  const tgState = { overview: { targets: [tgCodex], servers: [srvA], features: {} }, selectedTargetId: "codex", applyingServerIds: new Set(), syncing: false };
+  let tgTree;
+  const tgCtx = {
+    state: tgState, t: tr, sortedTargets: () => [tgCodex], managedTargets: () => [tgCodex],
+    render: () => { tgTree = renderTargetsTab(tgCtx); }, showToast: () => {},
+    api: {
+      backend: {
+        invoke: async (method, args) => {
+          tgCalls.push({ method, args });
+          if (method === "servers/apply-single") return { overview: tgState.overview, updatedCount: 1, errorCount: 0 };
+          return tgState.overview;
+        },
+      },
+    },
+  };
+  tgCtx.render();
+  const cards = tgTree.querySelectorAll(".mh-target-mcp-card");
+  assert.equal(cards.length, 2);
+  const managedCard = cards.find((c) => c.classList.contains("is-interactive"));
+  const unmanagedCard = cards.find((c) => !c.classList.contains("is-interactive"));
+  assert.ok(managedCard && unmanagedCard);
+  await unmanagedCard.fire("click");
+  assert.equal(tgCalls.length, 0, "unmanaged card click does nothing");
+  await managedCard.fire("click");
+  assert.deepEqual(tgCalls.map((c) => c.method), ["servers/set-targets", "servers/apply-single"]);
+  assert.equal(tgCalls[0].args.id, "srv-a");
+  assert.deepEqual(tgCalls[0].args.targets, ["codex"]);
+  let stopped = false;
+  tgCalls.length = 0;
+  await managedCard.querySelector('[role="switch"]').fire("click", { stopPropagation: () => { stopped = true; } });
+  assert.equal(stopped, true, "inner switch stops propagation to avoid double toggle");
+  assert.deepEqual(tgCalls.map((c) => c.method), ["servers/set-targets", "servers/apply-single"]);
+
+  // Path editor pendingFocusKey + Escape cancel + Enter save
+  tgCalls.length = 0;
+  await findButton(tgTree, tr("targetEditPath")).fire("click");
+  assert.equal(tgState.editingTargetPathId, "codex");
+  assert.equal(tgState.pendingFocusKey, "target-path-codex");
+  let escStopped = false;
+  await tgTree.querySelector(".mh-path-input").fire("keydown", { key: "Escape", stopPropagation: () => { escStopped = true; } });
+  assert.equal(escStopped, true);
+  assert.equal(tgState.editingTargetPathId, null);
+
+  await findButton(tgTree, tr("targetEditPath")).fire("click");
+  const pathInput = tgTree.querySelector(".mh-path-input");
+  pathInput.value = "/tmp/custom-codex.toml";
+  await pathInput.fire("keydown", { key: "Enter" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(tgCalls[0].method, "targets/set-path");
+  assert.equal(tgCalls[0].args.configPath, "/tmp/custom-codex.toml");
+  assert.equal(tgState.editingTargetPathId, null);
+
+  // 2. Project & Backups: Enter in projectDir input runs project/scan
+  const projCalls = [];
+  const projState = { projectDir: "/workspace/demo", projectFormats: new Set(["project-mcp-json"]), backups: [], overview: { servers: [] } };
+  const projTree = renderProjectAndBackupsTab({
+    state: projState, t: tr, render: () => {}, showToast: () => {},
+    api: { backend: { invoke: async (method, args) => { projCalls.push({ method, args }); return { items: [] }; } } },
+  });
+  await projTree.querySelector(".mh-input").fire("keydown", { key: "Enter" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(projCalls.length, 1);
+  assert.equal(projCalls[0].method, "project/scan");
+  assert.equal(projCalls[0].args.projectDir, "/workspace/demo");
+
+  // 3. edit-config backdrop click guard when dirty, allowed when clean
+  const cfgState = { syncing: false, modal: { type: "edit-config", targetId: "codex", targetName: "Codex", format: "codex-toml", rawText: "a = 1", draft: "a = 2", exists: true } };
+  let cfgTree;
+  const cfgCtx = { state: cfgState, t: tr, render: () => { cfgTree = renderModal(cfgCtx); }, showToast: () => {} };
+  cfgCtx.render();
+  await cfgTree.fire("click");
+  assert.equal(cfgState.modal?.type, "edit-config", "dirty edit-config ignores backdrop click");
+  cfgState.modal.draft = "a = 1";
+  cfgCtx.render();
+  await cfgTree.fire("click");
+  assert.equal(cfgState.modal, null, "clean edit-config closes on backdrop click");
+
+  // 4. edit-server inline error banner on validation & backend failure, cleared on input
+  const editState = {
+    overview: { servers: [] }, syncing: false,
+    modal: { type: "edit-server", id: "srv-a", name: "alpha", alias: "", description: "", transportType: "http", url: "https://a.example", headersText: "", bearerTokenEnvVar: "BAD TOKEN", targets: new Set(["codex"]), envText: "", argsText: "", cwd: "", command: "" },
+  };
+  let editTree;
+  const editCtx = {
+    state: editState, t: tr, managedTargets: () => [tgCodex],
+    render: () => { editTree = renderModal(editCtx); }, showToast: () => {},
+    api: { backend: { invoke: async () => { throw new Error("Duplicate MCP name"); } } },
+  };
+  editCtx.render();
+  await findButton(editTree, tr("btnSave")).fire("click");
+  assert.equal(editState.modal?.type, "edit-server");
+  assert.ok(editTree.querySelector('[role="alert"]'), "validation error shown inline");
+  const bearerInput = editTree.querySelector('[data-keep-focus="server-field-bearerTokenEnvVar"]');
+  bearerInput.value = "GOOD_TOKEN";
+  await bearerInput.fire("input");
+  assert.equal(editTree.querySelector('[role="alert"]'), null, "inline error clears on edit");
+  await findButton(editTree, tr("btnSave")).fire("click");
+  assert.match(editTree.querySelector('[role="alert"]')?.textContent || "", /Duplicate MCP name/);
+  assert.equal(editState.modal.url, "https://a.example", "form inputs preserved on save error");
+
+  // 5. Servers tab last child class + Auto-Sync real scope card header
+  const srvState = {
+    overview: {
+      features: { oauthEnabled: false },
+      servers: [
+        { id: "v1", name: "notion", alias: "work", enabled: true, transport: { type: "http", url: "https://w.example" }, targets: ["codex"], targetStatuses: { codex: "synced" } },
+        { id: "v2", name: "notion", alias: "personal", enabled: true, transport: { type: "http", url: "https://p.example" }, targets: [], targetStatuses: {} },
+      ],
+    },
+    selectedServerIds: new Set(), expandedGroups: new Set(["notion"]), statusFilter: "all", transportFilter: "all", search: "",
+    probes: {}, probingIds: new Set(), applyingServerIds: new Set(), oauthPendingById: {},
+  };
+  const srvTree = renderServersTab({ state: srvState, t: tr, managedTargets: () => [tgCodex] });
+  const childRows = srvTree.querySelectorAll(".is-child");
+  assert.equal(childRows.length, 2);
+  assert.equal(childRows[0].classList.contains("is-child-last"), false);
+  assert.equal(childRows[1].classList.contains("is-child-last"), true);
+
+  const asTree = renderAutoSyncTab({
+    state: { overview: { targets: [tgCodex], servers: [srvA], features: {}, autoSync: { enabled: true, targetIds: ["codex"] }, autoSyncLogs: [] } },
+    t: tr, sortedTargets: () => [tgCodex], managedTargets: () => [tgCodex], render: () => {}, showToast: () => {},
+  });
+  const scopeHead = asTree.querySelector(`[aria-label="${tr("autoSyncScopeTitle")}"] .mh-as-card-head`);
+  assert.ok(scopeHead || asTree.querySelectorAll(".mh-as-card-head").some((h) => h.textContent === tr("autoSyncScopeTitle")), "scopeCard uses a real DOM header");
+
+  // 6. Mounted page: toast ARIA live attributes & modal close restores focus to opener
+  const controller = new AbortController();
+  const root = new FixtureElement("root");
+  const unmount = await mount(root, {
+    locale: "zh-CN",
+    signal: controller.signal,
+    onLocaleChange: () => () => {},
+    onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async (method) => {
+        if (method === "overview") return { servers: [srvA], targets: [tgCodex], features: { oauthEnabled: false } };
+        throw new Error("Simulated backend failure");
+      },
+    },
+  });
+  try {
+    const toastWrap = root.querySelector(".mh-toast-wrap");
+    assert.equal(toastWrap.getAttribute("role"), "region");
+    assert.equal(toastWrap.getAttribute("aria-live"), "polite");
+    const addLabel = tr("btnAddUnified").replace(/^\+\s*/, "");
+    const addBtn = findButton(root, addLabel);
+    addBtn.focus();
+    await addBtn.fire("click");
+    assert.ok(root.querySelector('[role="dialog"]'), "modal opened");
+    await root.querySelector(".mh-modal-close").fire("click");
+    assert.equal(root.querySelector('[role="dialog"]'), null, "modal closed");
+    assert.equal(document.activeElement?.textContent, addLabel, "focus restored to opener button");
+    // Trigger an error toast (probing throws Simulated backend failure) and verify alert live region
+    const testBtn = findButton(root, tr("btnTest"));
+    await testBtn.fire("click");
+    await new Promise((r) => setTimeout(r, 10));
+    const errToast = root.querySelectorAll(".mh-toast").find((n) => n.classList.contains("is-error"));
+    assert.ok(errToast, "error toast rendered");
+    assert.equal(errToast.getAttribute("role"), "alert");
+    assert.equal(errToast.getAttribute("aria-live"), "assertive");
+  } finally {
+    controller.abort();
+    unmount();
+  }
+});

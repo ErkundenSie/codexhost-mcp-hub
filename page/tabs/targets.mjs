@@ -130,8 +130,27 @@ export function renderTargetsTab(ctx) {
   }
 
   const chipsId = `target-mcp-${tg.id}`;
+  const savePath = () =>
+    run("targets/set-path", { targetId: tg.id, configPath: pathInput.value }, () => {
+      state.editingTargetPathId = null;
+    });
+  const cancelPath = () => {
+    state.editingTargetPathId = null;
+    render();
+  };
   const pathInput = editing ? el("input", { className: "mh-input mh-path-input", value: state.editingTargetPathDraft ?? tg.configPath,
     onInput: e => { state.editingTargetPathDraft = e.target.value; },
+    onKeydown: e => {
+      if (e.isComposing) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        return savePath();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelPath();
+      }
+    },
     "aria-label": t("customTargetPath"), "data-keep-focus": `target-path-${tg.id}` }) : null;
   const detail = el("div", { className: "mh-panel mh-client-detail" }, [
     el("div", { className: "mh-client-detail-body", "data-scroll-region": `target-detail-${tg.id}` }, [
@@ -147,12 +166,12 @@ export function renderTargetsTab(ctx) {
       el("div", { className: "mh-detail-section" }, [
         el("div", { className: "mh-detail-section-head" }, [
           el("span", { text: t("configFile") }),
-          !editing ? el("button", { className: "mh-btn-link", text: t("targetEditPath"), onClick: () => { state.editingTargetPathId = tg.id; state.editingTargetPathDraft = tg.configPath; render(); } }) : null,
+          !editing ? el("button", { className: "mh-btn-link", text: t("targetEditPath"), onClick: () => { state.editingTargetPathId = tg.id; state.editingTargetPathDraft = tg.configPath; state.pendingFocusKey = `target-path-${tg.id}`; render(); } }) : null,
         ]),
         editing ? el("div", { className: "mh-path-editor" }, [pathInput, el("div", { className: "mh-actions mh-path-edit-actions" }, [
           tg.overridden ? el("button", { className: "mh-btn mh-path-reset", text: t("targetResetPath"), onClick: () => void run("targets/set-path", { targetId: tg.id, configPath: "" }, () => { state.editingTargetPathId = null; }) }) : null,
-          el("button", { className: "mh-btn", text: t("btnCancel"), onClick: () => { state.editingTargetPathId = null; render(); } }),
-          el("button", { className: "mh-btn mh-btn-primary", text: t("btnSave"), onClick: () => void run("targets/set-path", { targetId: tg.id, configPath: pathInput.value }, () => { state.editingTargetPathId = null; }) }),
+          el("button", { className: "mh-btn", text: t("btnCancel"), onClick: cancelPath }),
+          el("button", { className: "mh-btn mh-btn-primary", text: t("btnSave"), onClick: savePath }),
         ])]) : el("div", { className: "mh-detail-path", title: tg.configPath }, pathText(tg.configPath)),
       ]),
       el("div", { className: "mh-detail-section mh-detail-section-head" }, [el("span", { text: t("configFormat") }), el("strong", { text: targetFormat(tg) })]),
@@ -165,7 +184,16 @@ export function renderTargetsTab(ctx) {
           : el("div", { className: "mh-chips mh-target-chips", id: chipsId, "data-scroll-region": chipsId },
               mcpItems.map(item => {
                 const busy = Boolean(item.server && (state.applyingServerIds?.has(item.server.id) || state.syncing));
-                return el("div", { className: `mh-target-mcp-card ${item.isOn ? "is-on" : ""}`, title: item.unmanaged ? `${item.label} · ${t("badgeUnmanaged")}` : item.label }, [
+                const interactive = Boolean(item.server && !item.unmanaged);
+                return el("div", {
+                  className: `mh-target-mcp-card ${item.isOn ? "is-on" : ""} ${interactive ? "is-interactive" : ""}`,
+                  title: item.unmanaged ? `${item.label} · ${t("badgeUnmanaged")}` : item.label,
+                  onClick: interactive
+                    ? () => {
+                        if (!busy) return toggleTargetMcp(item.server, !item.isOn);
+                      }
+                    : undefined,
+                }, [
                   el("div", { className: "mh-target-mcp-meta" }, [
                     el("span", { className: "mh-target-mcp-name", text: item.label }),
                     item.transportLabel ? el("span", { className: "mh-target-mcp-type", text: item.transportLabel }) : null,
@@ -177,7 +205,12 @@ export function renderTargetsTab(ctx) {
                     "aria-label": `${item.label} · ${tg.name}`,
                     disabled: item.unmanaged || busy,
                     title: item.unmanaged ? t("badgeUnmanaged") : undefined,
-                    onClick: item.server ? () => toggleTargetMcp(item.server, !item.isOn) : undefined,
+                    onClick: item.server
+                      ? (e) => {
+                          e?.stopPropagation?.();
+                          return toggleTargetMcp(item.server, !item.isOn);
+                        }
+                      : undefined,
                   }, [el("span", { className: "mh-toggle-thumb" })]),
                 ]);
               })),

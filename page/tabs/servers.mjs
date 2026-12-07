@@ -163,7 +163,7 @@ export function renderServersTab(ctx) {
         : connectionState(s, state.probes[s.id], oauthEnabled);
     return el("span", { className: `mh-status-pill is-${st.tone} ${probing ? "is-pulsing" : ""}` }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
   }
-  function row(s, variants = null, child = false) {
+  function row(s, variants = null, child = false, isLastChild = false) {
     const grouped = variants?.length > 1;
     const changes = computeServerCardChanges(s, managed);
     const error = !state.probes[s.id]?.ok ? state.probes[s.id]?.error : null;
@@ -187,7 +187,7 @@ export function renderServersTab(ctx) {
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
     const description = grouped ? t("groupDescription") : s.description || transportPreview;
     const descriptionTip = transportPreview && transportPreview !== description ? `${description}\n${transportPreview}` : description;
-    return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${grouped ? "is-group" : ""} ${state.selectedServerIds.has(s.id) ? "is-checked" : ""}`, role: "row" }, [
+    return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${isLastChild ? "is-child-last" : ""} ${grouped ? "is-group" : ""} ${state.selectedServerIds.has(s.id) ? "is-checked" : ""}`, role: "row" }, [
       el("div", { className: "mh-cell-check", role: "cell" }, [checkbox(grouped ? variants : [s], s.alias || s.name)]),
       el("div", { className: "mh-cell-name", role: "cell" }, [
         !child ? el("span", { className: "mh-avatar", text: s.name.toLowerCase().includes("ssh") ? ">" : s.name.charAt(0).toUpperCase() }) : null,
@@ -281,7 +281,7 @@ export function renderServersTab(ctx) {
   return el("div", { className: "mh-servers" }, [toolbar, batchBar, visible.length ? el("div", { className: "mh-server-table", role: "table", "aria-label": t("tabServers") }, [
     el("div", { className: "mh-table-head", role: "row" }, [el("div", { role: "columnheader" }, [checkbox(filtered, t("btnSelectAll"))]),
       ...["columnService", "columnTransport", "columnStatus", "columnSynced", "columnEnabled", "columnActions"].map(key => el("div", { role: "columnheader", text: t(key) }))]),
-    ...visible.flatMap(v => [row(v[0], v), ...(v.length > 1 && state.expandedGroups.has(v[0].name) ? v.map(s => row(s, null, true)) : [])]),
+    ...visible.flatMap(v => [row(v[0], v), ...(v.length > 1 && state.expandedGroups.has(v[0].name) ? v.map((s, idx) => row(s, null, true, idx === v.length - 1)) : [])]),
     el("div", { className: "mh-table-foot", text: t("totalMcps", { count: visible.length }) }),
   ]) : state.loading ? el("div", { className: "mh-empty", role: "status", text: t("loading") }) : empty, safety]);
 }

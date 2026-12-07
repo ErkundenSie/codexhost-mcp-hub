@@ -260,6 +260,9 @@ export function renderAutoSyncTab(ctx) {
 
   // 3. Scope Card (AI Pill Chips + MCP Scope Filter)
   const scopeCard = el("div", { className: `mh-as-card ${cfg.enabled ? "" : "is-paused"}`, "aria-label": t("autoSyncScopeTitle") }, [
+    el("div", { className: "mh-as-card-head" }, [
+      el("span", { className: "mh-as-card-title", text: t("autoSyncScopeTitle") }),
+    ]),
     el("div", { className: "mh-as-scope-section" }, [
       el("div", { className: "mh-as-scope-head" }, [
         el("div", { className: "mh-as-card-title" }, [
