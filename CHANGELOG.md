@@ -2,6 +2,17 @@
 
 本项目记录每个正式版本的主要新增功能、优化与问题修复。
 
+## [v2.7.4] - 2026-12-08
+
+### 🛠️ Codex TOML 重复键修复
+- **修复 Codex `config.toml` 受管子表键泄漏导致 `duplicate key` 的严重问题**：修复 `updateCodexToml()` 在更新含 `[mcp_servers.<name>.http_headers]` 或 `[mcp_servers.<name>.env]` 的 MCP 服务时未区分主表与受管子表，将子表中的 `Authorization` / 环境变量等键误判为扩展字段并复制回 `[mcp_servers.<name>]` 主表的问题（如 Notion OAuth 令牌连续刷新两次后产生重复 `Authorization` 导致 Codex 无法启动）。
+- **增强写回校验与自愈能力**：对每个生成的 Codex MCP 表块逐块执行严格 TOML 校验（`strict: true`），并对历史已存在的重复根级扩展键按 key path 去重，同时继续完整保留 `startup_timeout_sec` 等扩展字段与未知子表。
+
+### ✨ 同步目标状态可视化升级
+- **区分待新增 / 待更新 / 待移除 AI 状态**：在「管理已同步 AI」弹窗与 MCP 列表同步列中以独立色彩徽章和实时计数清晰区分「已生效 / 待新增 / 待更新 / 待移除」状态，并支持直接点击待处理计数打开管理弹窗（包含 95 项自动化测试全部通过）。
+
+---
+
 ## [v2.7.3] - 2026-12-07
 
 ### 🎨 品牌图标更新与全新构建发布

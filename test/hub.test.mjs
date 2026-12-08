@@ -6326,3 +6326,138 @@ test("Manage synced AIs modal & table tooltips distinguish synced, pending-add, 
   assert.match(diffText(), /2 待新增/);
   assert.match(diffText(), /2 待移除/);
 });
+
+test("v2.7.4: updateCodexToml never leaks managed http_headers/env subtable keys into root MCP table across repeated updates", () => {
+  // 1. Repeated OAuth token rotations on HTTP MCP with [mcp_servers.notion.http_headers]
+  let toml = [
+    'model = "gpt-6.1-sol"',
+    "",
+    "[mcp_servers.notion]",
+    'url = "https://mcp.notion.com/mcp"',
+    "startup_timeout_sec = 30",
+    "",
+    "[mcp_servers.notion.http_headers]",
+    'Authorization = "bearer token-v1"',
+    'X-Workspace = "ws-1"',
+    "",
+  ].join("\n");
+
+  for (const token of ["bearer token-v2", "bearer token-v3", "bearer token-v4"]) {
+    toml = updateCodexToml(
+      toml,
+      {
+        notion: {
+          enabled: true,
+          transport: {
+            type: "http",
+            url: "https://mcp.notion.com/mcp",
+            headers: { Authorization: token, "X-Workspace": "ws-1" },
+          },
+        },
+      },
+      [],
+    );
+    const parsedStrict = parseCodexMcpServers(toml, { strict: true });
+    assert.equal(parsedStrict.notion.transport.headers.Authorization, token);
+    assert.equal(parsedStrict.notion.transport.headers["X-Workspace"], "ws-1");
+  }
+
+  // Authorization and X-Workspace must appear ONLY once (under [mcp_servers.notion.http_headers])
+  assert.equal((toml.match(/^Authorization\s*=/gm) ?? []).length, 1);
+  assert.equal((toml.match(/^X-Workspace\s*=/gm) ?? []).length, 1);
+  assert.match(toml, /\[mcp_servers\.notion\]\nurl = "https:\/\/mcp\.notion\.com\/mcp"\nstartup_timeout_sec = 30\n\n\[mcp_servers\.notion\.http_headers\]\nAuthorization = "bearer token-v4"/);
+
+  // 2. Repeated updates on stdio MCP with [mcp_servers.demo.env] + root extras + unknown subtable
+  let stdioToml = [
+    "[mcp_servers.demo]",
+    'command = "node"',
+    'args = ["server.js"]',
+    "startup_timeout_sec = 45",
+    "",
+    "[mcp_servers.demo.env]",
+    'API_KEY = "k1"',
+    'NODE_ENV = "prod"',
+    "",
+    "[mcp_servers.demo.custom_meta]",
+    'region = "cn"',
+    "",
+  ].join("\n");
+
+  for (const apiKey of ["k2", "k3"]) {
+    stdioToml = updateCodexToml(
+      stdioToml,
+      {
+        demo: {
+          enabled: true,
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: ["server.js"],
+            env: { API_KEY: apiKey, NODE_ENV: "prod" },
+          },
+        },
+      },
+      [],
+    );
+    const parsedStrict = parseCodexMcpServers(stdioToml, { strict: true });
+    assert.equal(parsedStrict.demo.transport.env.API_KEY, apiKey);
+  }
+  assert.equal((stdioToml.match(/^API_KEY\s*=/gm) ?? []).length, 1);
+  assert.equal((stdioToml.match(/^NODE_ENV\s*=/gm) ?? []).length, 1);
+  assert.match(stdioToml, /startup_timeout_sec = 45/);
+  assert.match(stdioToml, /\[mcp_servers\.demo\.custom_meta\]\nregion = "cn"/);
+
+  // 3. Managed subtable appearing before root table is also dropped cleanly
+  const reversedToml = [
+    "[mcp_servers.rev.http_headers]",
+    'Authorization = "bearer old"',
+    "",
+    "[mcp_servers.rev]",
+    'url = "https://example.com/mcp"',
+    "tool_timeout_sec = 60",
+    "",
+  ].join("\n");
+  const updatedRev = updateCodexToml(
+    reversedToml,
+    {
+      rev: {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "bearer new" },
+        },
+      },
+    },
+    [],
+  );
+  assert.equal((updatedRev.match(/^Authorization\s*=/gm) ?? []).length, 1);
+  assert.match(updatedRev, /tool_timeout_sec = 60/);
+  assert.equal(parseCodexMcpServers(updatedRev, { strict: true }).rev.transport.headers.Authorization, "bearer new");
+
+  // 4. Pre-existing duplicate root extra keys are deduplicated so output remains strict-valid TOML
+  const legacyDupToml = [
+    "[mcp_servers.legacy]",
+    'url = "https://example.com/mcp"',
+    "startup_timeout_sec = 10",
+    "startup_timeout_sec = 20",
+    "",
+  ].join("\n");
+  const cleanedLegacy = updateCodexToml(
+    legacyDupToml,
+    {
+      legacy: {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "bearer ok" },
+        },
+      },
+    },
+    [],
+  );
+  assert.equal((cleanedLegacy.match(/^startup_timeout_sec\s*=/gm) ?? []).length, 1);
+  assert.match(cleanedLegacy, /startup_timeout_sec = 20/);
+  assert.equal(parseCodexMcpServers(cleanedLegacy, { strict: true }).legacy.transport.headers.Authorization, "bearer ok");
+});

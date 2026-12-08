@@ -593,13 +593,14 @@ export function updateCodexToml(originalText, upserts, removals) {
   const ensurePreserved = (serverName) => {
     let rec = preservedByServer.get(serverName);
     if (!rec) {
-      rec = { extraLines: [], extraSubtables: [] };
+      rec = { extraLines: [], extraLineByKey: new Map(), extraSubtables: [] };
       preservedByServer.set(serverName, rec);
     }
     return rec;
   };
 
   let activeRemovedServer = null;
+  let activeRemovedSection = null; // "root" | "managed-subtable" | "extra-subtable"
   let activePreservedSubtable = null;
 
   for (let i = 0; i < lines.length; i++) {
@@ -622,6 +623,7 @@ export function updateCodexToml(originalText, upserts, removals) {
       activePreservedSubtable = null;
       if (stmt.startsWith("[[")) {
         activeRemovedServer = null;
+        activeRemovedSection = null;
         kept.push(...rawChunk);
         continue;
       }
@@ -632,18 +634,22 @@ export function updateCodexToml(originalText, upserts, removals) {
         if (kept.length > 0 && kept[kept.length - 1].trim() === "") {
           kept.pop();
         }
-        // Preserve unknown subtables (e.g. [mcp_servers.foo.custom]) for upserted servers
-        if (
-          upsertMap.has(segs[1]) &&
-          segs.length >= 3 &&
-          !MANAGED_MCP_SUBTABLES.has(segs[2])
-        ) {
-          activePreservedSubtable = [...rawChunk];
-          ensurePreserved(segs[1]).extraSubtables.push(activePreservedSubtable);
+        if (segs.length === 2) {
+          activeRemovedSection = "root";
+        } else if (MANAGED_MCP_SUBTABLES.has(segs[2])) {
+          activeRemovedSection = "managed-subtable";
+        } else {
+          activeRemovedSection = "extra-subtable";
+          // Preserve unknown subtables (e.g. [mcp_servers.foo.custom]) for upserted servers
+          if (upsertMap.has(segs[1])) {
+            activePreservedSubtable = [...rawChunk];
+            ensurePreserved(segs[1]).extraSubtables.push(activePreservedSubtable);
+          }
         }
         continue;
       }
       activeRemovedServer = null;
+      activeRemovedSection = null;
       kept.push(...rawChunk);
       continue;
     }
@@ -651,13 +657,14 @@ export function updateCodexToml(originalText, upserts, removals) {
     if (activeRemovedServer) {
       if (activePreservedSubtable) {
         activePreservedSubtable.push(...rawChunk);
-      } else if (upsertMap.has(activeRemovedServer)) {
+      } else if (activeRemovedSection === "root" && upsertMap.has(activeRemovedServer)) {
         const eq = findTopLevelChar(stmt, "=");
         if (eq !== -1) {
           const keySegs = parseTomlHeaderPath(stmt.slice(0, eq));
           const topKey = keySegs[0];
           if (topKey && !MANAGED_MCP_KEYS.has(topKey)) {
-            ensurePreserved(activeRemovedServer).extraLines.push(...rawChunk);
+            const rec = ensurePreserved(activeRemovedServer);
+            rec.extraLineByKey.set(keySegs.join("\u0000"), rawChunk);
           }
         }
       }
@@ -667,8 +674,11 @@ export function updateCodexToml(originalText, upserts, removals) {
     kept.push(...rawChunk);
   }
 
-  // Trim trailing blank lines inside any preserved subtables
+  // Finalize preserved extraLines (deduplicated by key path) and trim trailing blank lines inside subtables
   for (const rec of preservedByServer.values()) {
+    for (const chunk of rec.extraLineByKey.values()) {
+      rec.extraLines.push(...chunk);
+    }
     for (const sub of rec.extraSubtables) {
       while (sub.length > 0 && sub[sub.length - 1].trim() === "") sub.pop();
     }
@@ -680,8 +690,11 @@ export function updateCodexToml(originalText, upserts, removals) {
   }
 
   for (const [name, server] of upsertMap.entries()) {
+    const serialized = serializeCodexMcpServer(name, server, eol, preservedByServer.get(name) ?? null);
+    // Strict-check each generated server block to catch duplicate keys/tables or malformed values
+    parseCodexMcpServers(serialized, { strict: true });
     if (kept.length > 0) kept.push("");
-    kept.push(serializeCodexMcpServer(name, server, eol, preservedByServer.get(name) ?? null));
+    kept.push(serialized);
   }
 
   const nextText = kept.length > 0 ? kept.join(eol) + eol : "";
