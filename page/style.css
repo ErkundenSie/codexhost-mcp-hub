@@ -23,6 +23,7 @@
   --mh-drawer-shadow:-12px 0 36px rgba(15,23,42,.16);
   --mh-success:#15803d;
   --mh-success-bg:#f0fdf4;
+  --mh-success-border:#86efac;
   --mh-warning:#b45309;
   --mh-warning-bg:#fffbeb;
   --mh-warning-border:#f59e0b;
@@ -74,6 +75,7 @@
   --mh-drawer-shadow:-16px 0 44px rgba(0,0,0,.52);
   --mh-success:#4ade80;
   --mh-success-bg:#132a1e;
+  --mh-success-border:#166534;
   --mh-warning:#fbbf24;
   --mh-warning-bg:#30230e;
   --mh-warning-border:#b46e14;
@@ -951,6 +953,11 @@ button.mh-nav-sync-pill:not(:disabled):hover {
 }
 .mh-sync-count {
   align-self:flex-start;
+  display:inline-flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:3px;
+  max-width:100%;
   border:0;
   padding:0;
   background:none;
@@ -961,10 +968,17 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   text-align:left;
   transition:color .14s ease
 }
-.mh-sync-count:hover {
+.mh-sync-count-main {
+  line-height:1.35
+}
+.mh-sync-count:hover .mh-sync-count-main {
   color:var(--mh-primary);
   text-decoration:underline;
   text-underline-offset:3px
+}
+.mh-sync-count:hover small {
+  text-decoration:underline;
+  text-underline-offset:2px
 }
 .mh-text-ok {
   color:var(--mh-success)!important
@@ -1843,14 +1857,143 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   min-width:0;
   overflow-wrap:anywhere
 }
+.mh-ai-tile>.mh-tile-name {
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap
+}
 .mh-ai-tile.is-selected-solid {
   background:var(--mh-primary-soft);
   border-color:var(--mh-primary-border)
+}
+.mh-ai-tile.is-status-add {
+  background:rgba(22,163,74,.06);
+  border-color:rgba(22,163,74,.34)
+}
+.mh-ai-tile.is-status-add:hover:not(:disabled) {
+  background:rgba(22,163,74,.09);
+  border-color:rgba(22,163,74,.58)
+}
+.mh-ai-tile.is-status-update {
+  background:rgba(217,119,6,.07);
+  border-color:rgba(217,119,6,.36)
+}
+.mh-ai-tile.is-status-update:hover:not(:disabled) {
+  background:rgba(217,119,6,.1);
+  border-color:rgba(217,119,6,.6)
+}
+.mh-ai-tile.is-status-remove {
+  background:rgba(220,38,38,.05);
+  border:1px dashed rgba(220,38,38,.36)
+}
+.mh-ai-tile.is-status-remove:hover:not(:disabled) {
+  background:rgba(220,38,38,.08);
+  border-color:rgba(220,38,38,.62)
+}
+.mh-ai-tile.is-status-remove .mh-tile-name {
+  color:var(--mh-text-secondary)
+}
+.mh-root.is-dark .mh-ai-tile.is-status-add {
+  background:rgba(74,222,128,.1);
+  border-color:rgba(74,222,128,.38)
+}
+.mh-root.is-dark .mh-ai-tile.is-status-update {
+  background:rgba(251,191,36,.1);
+  border-color:rgba(251,191,36,.4)
+}
+.mh-root.is-dark .mh-ai-tile.is-status-remove {
+  background:rgba(248,113,113,.09);
+  border-color:rgba(248,113,113,.42)
 }
 .mh-tile-mark {
   font-weight:700;
   color:var(--mh-primary);
   flex-shrink:0
+}
+.mh-tile-badge {
+  display:inline-flex;
+  align-items:center;
+  font-size:11px;
+  font-weight:600;
+  line-height:1;
+  padding:3px 6px;
+  border-radius:5px;
+  flex-shrink:0;
+  white-space:nowrap
+}
+.mh-tile-badge.is-add {
+  color:var(--mh-success);
+  background:rgba(22,163,74,.11)
+}
+.mh-tile-badge.is-update {
+  color:var(--mh-warning);
+  background:rgba(217,119,6,.12)
+}
+.mh-tile-badge.is-remove {
+  color:var(--mh-danger);
+  background:rgba(220,38,38,.1)
+}
+.mh-root.is-dark .mh-tile-badge.is-add {
+  background:rgba(74,222,128,.16)
+}
+.mh-root.is-dark .mh-tile-badge.is-update {
+  background:rgba(251,191,36,.16)
+}
+.mh-root.is-dark .mh-tile-badge.is-remove {
+  background:rgba(248,113,113,.16)
+}
+.mh-target-diff-bar {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px 14px;
+  margin-top:12px;
+  padding:8px 12px;
+  border:1px solid var(--mh-border);
+  border-radius:8px;
+  background:var(--mh-surface-subtle);
+  font-size:12px
+}
+.mh-diff-pill {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  font-weight:500;
+  font-variant-numeric:tabular-nums
+}
+.mh-diff-dot {
+  width:6px;
+  height:6px;
+  border-radius:50%;
+  flex-shrink:0
+}
+.mh-diff-pill.is-synced {
+  color:var(--mh-text-secondary)
+}
+.mh-diff-pill.is-synced .mh-diff-dot {
+  background:var(--mh-primary)
+}
+.mh-diff-pill.is-add {
+  color:var(--mh-success)
+}
+.mh-diff-pill.is-add .mh-diff-dot {
+  background:var(--mh-success)
+}
+.mh-diff-pill.is-update {
+  color:var(--mh-warning)
+}
+.mh-diff-pill.is-update .mh-diff-dot {
+  background:var(--mh-warning)
+}
+.mh-diff-pill.is-remove {
+  color:var(--mh-danger)
+}
+.mh-diff-pill.is-remove .mh-diff-dot {
+  background:var(--mh-danger)
+}
+.mh-diff-clean {
+  color:var(--mh-text-muted);
+  font-size:12px
 }
 .mh-editor-identity {
   display:flex;
@@ -3186,6 +3329,7 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   }
   .mh-sync-count {
     align-self:flex-end;
+    align-items:flex-end;
     text-align:right
   }
   .mh-cell-toggle {

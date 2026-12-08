@@ -53,19 +53,124 @@ function buildTransportFromForm(m) {
   return transport;
 }
 
-function renderAiTargetGrid(managed, selectedTargets, render, busy = false) {
+function resolveTargetTileStatus(server, tg, selected, draftTransport = null, homeDir = "") {
+  if (!server) return selected ? "pending-add" : "off";
+  const base = server.targetStatuses?.[tg.id] || "off";
+  const nativeName = resolveTargetServerName(server.name, tg);
+  const hasNativeList = Array.isArray(tg.nativeServers);
+  const native = hasNativeList ? tg.nativeServers.find((ns) => ns.name === nativeName) : null;
+  const effectiveTransport = resolveTransportForTarget(draftTransport || server.transport, tg, homeDir);
+  const matchesNative = native
+    ? native.enabled !== false &&
+      transportSignature(native.transport) === transportSignature(effectiveTransport)
+    : false;
+  const transportEdited = Boolean(
+    draftTransport &&
+      transportSignature(resolveTransportForTarget(draftTransport, tg, homeDir)) !==
+        transportSignature(resolveTransportForTarget(server.transport, tg, homeDir)),
+  );
+
+  if (selected) {
+    if (base === "pending-add") return "pending-add";
+    if (base === "pending-update") return "pending-update";
+    if (base === "synced") return transportEdited && (!hasNativeList || !matchesNative) ? "pending-update" : "synced";
+    if (base === "pending-remove") {
+      if (hasNativeList) return matchesNative ? "synced" : "pending-update";
+      return transportEdited ? "pending-update" : "synced";
+    }
+    if (hasNativeList && native) {
+      return matchesNative ? "synced" : "pending-update";
+    }
+    return "pending-add";
+  }
+
+  if (base === "pending-remove" || base === "synced") return "pending-remove";
+  if (base === "pending-update") {
+    return !hasNativeList || Boolean(native) ? "pending-remove" : "off";
+  }
+  return "off";
+}
+
+function renderAiTargetGrid(managed, selectedTargets, render, busy = false, options = null) {
+  const getStatus = options?.getStatus;
+  const t = options?.t;
   return el("div", { className: "mh-ai-grid" }, managed.map(tg => {
     const selected = selectedTargets.has(tg.id);
-    return el("button", { className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`, "aria-pressed": String(selected), disabled: busy,
+    const status = getStatus ? getStatus(tg, selected) : (selected ? "synced" : "off");
+    const statusClass =
+      status === "pending-add" ? "is-selected-solid is-status-add"
+      : status === "pending-update" ? "is-selected-solid is-status-update"
+      : status === "pending-remove" ? "is-status-remove"
+      : selected ? "is-selected-solid"
+      : "";
+    const statusLabel =
+      t && status === "pending-add" ? t("tileStatusAdd")
+      : t && status === "pending-update" ? t("tileStatusUpdate")
+      : t && status === "pending-remove" ? t("tileStatusRemove")
+      : t && status === "synced" ? t("tileStatusSynced")
+      : "";
+    const trailing =
+      status === "pending-add" && t ? el("span", { className: "mh-tile-badge is-add", text: t("tileStatusAdd") })
+      : status === "pending-update" && t ? el("span", { className: "mh-tile-badge is-update", text: t("tileStatusUpdate") })
+      : status === "pending-remove" && t ? el("span", { className: "mh-tile-badge is-remove", text: t("tileStatusRemove") })
+      : el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" });
+    const displayName = tg.shortName || tg.name;
+    return el("button", {
+      className: `mh-ai-tile ${statusClass}`.trim(),
+      "aria-pressed": String(selected),
+      "data-target-status": getStatus ? status : undefined,
+      title: statusLabel ? `${displayName} · ${statusLabel}` : displayName,
+      disabled: busy,
       onClick: () => { selected ? selectedTargets.delete(tg.id) : selectedTargets.add(tg.id); render(); },
-    }, [el("span", { text: tg.shortName || tg.name }), el("span", { className: "mh-tile-mark", text: selected ? "✓" : "" })]);
+    }, [el("span", { className: "mh-tile-name", text: displayName }), trailing]);
   }));
 }
 
+function renderTargetDiffBar(managed, selectedTargets, getStatus, t, showWhenClean = true) {
+  const groups = { synced: [], adds: [], updates: [], removes: [] };
+  for (const tg of managed) {
+    const st = getStatus(tg, selectedTargets.has(tg.id));
+    if (st === "synced") groups.synced.push(tg);
+    else if (st === "pending-add") groups.adds.push(tg);
+    else if (st === "pending-update") groups.updates.push(tg);
+    else if (st === "pending-remove") groups.removes.push(tg);
+  }
+  const hasChanges = groups.adds.length + groups.updates.length + groups.removes.length > 0;
+  if (!hasChanges && !showWhenClean) return null;
+  const names = (list) => list.map(tg => tg.shortName || tg.name).join("、");
+  return el("div", { className: "mh-target-diff-bar" }, [
+    groups.synced.length ? el("span", {
+      className: "mh-diff-pill is-synced",
+      title: `${t("tileStatusSynced")}：${names(groups.synced)}`,
+    }, [el("span", { className: "mh-diff-dot" }), el("span", { text: t("effectiveCount", { count: groups.synced.length }) })]) : null,
+    groups.adds.length ? el("span", {
+      className: "mh-diff-pill is-add",
+      title: `${t("tileStatusAdd")}：${names(groups.adds)}`,
+    }, [el("span", { className: "mh-diff-dot" }), el("span", { text: t("pendingAdd", { count: groups.adds.length }) })]) : null,
+    groups.updates.length ? el("span", {
+      className: "mh-diff-pill is-update",
+      title: `${t("tileStatusUpdate")}：${names(groups.updates)}`,
+    }, [el("span", { className: "mh-diff-dot" }), el("span", { text: t("pendingUpdate", { count: groups.updates.length }) })]) : null,
+    groups.removes.length ? el("span", {
+      className: "mh-diff-pill is-remove",
+      title: `${t("tileStatusRemove")}：${names(groups.removes)}`,
+    }, [el("span", { className: "mh-diff-dot" }), el("span", { text: t("pendingRemove", { count: groups.removes.length }) })]) : null,
+    !hasChanges ? el("span", { className: "mh-diff-clean", text: t("tileDiffNoChanges") }) : null,
+  ]);
+}
+
 function renderServerFormFields(ctx, m, targetSetKey) {
-  const { t, render, managedTargets } = ctx;
+  const { state, t, render, managedTargets } = ctx;
   const managed = managedTargets();
   const targetsSet = m[targetSetKey];
+  const existingServer = m.type === "edit-server" && m.id && !m.isClone
+    ? (state.overview?.servers ?? []).find(s => s.id === m.id) || null
+    : null;
+  const homeDir = state.overview?.homeDir || "";
+  const draftTransport = existingServer ? buildTransportFromForm(m) : null;
+  const getStatus = existingServer
+    ? (tg, selected) => resolveTargetTileStatus(existingServer, tg, selected, draftTransport, homeDir)
+    : null;
   const field = (key, label, multiline = false, placeholder = "") => el("label", { className: "mh-field" }, [
     el("span", { text: t(label) }), el(multiline ? "textarea" : "input", {
       className: multiline ? "mh-textarea" : "mh-input", value: m[key] || "", placeholder,
@@ -101,7 +206,8 @@ function renderServerFormFields(ctx, m, targetSetKey) {
           el("button", { className: "mh-btn-link", text: t("btnSelectNone"), onClick: () => { m[targetSetKey] = new Set(); render(); } }),
         ]),
       ]),
-      renderAiTargetGrid(managed, targetsSet, render),
+      renderAiTargetGrid(managed, targetsSet, render, Boolean(m.busy), getStatus ? { getStatus, t } : null),
+      getStatus ? renderTargetDiffBar(managed, targetsSet, getStatus, t, false) : null,
     ]),
   ]);
 }
@@ -289,7 +395,14 @@ export function renderModal(ctx) {
             onClick: () => { managed.forEach(tg => m.targets.delete(tg.id)); render(); } }),
         ]),
       ]),
-      renderAiTargetGrid(managed, m.targets, render, m.busy),
+      (() => {
+        const homeDir = state.overview?.homeDir || "";
+        const getStatus = (tg, selected) => resolveTargetTileStatus(server, tg, selected, null, homeDir);
+        return el("div", { className: "mh-target-grid-wrap" }, [
+          renderAiTargetGrid(managed, m.targets, render, m.busy, { getStatus, t }),
+          renderTargetDiffBar(managed, m.targets, getStatus, t, true),
+        ]);
+      })(),
       m.error ? el("p", { className: "mh-probe-bar is-err", role: "alert", text: m.error }) : null,
       ...(m.results ?? []).filter(r => r.status === "error").map(r => el("p", { className: "mh-probe-bar is-err", text: `${r.targetName}: ${r.error}` })),
     ];

@@ -6237,3 +6237,92 @@ test("UI/UX interactions: target whole-card toggle, inline Enter/Escape shortcut
     unmount();
   }
 });
+
+test("Manage synced AIs modal & table tooltips distinguish synced, pending-add, pending-update, and pending-remove targets live", async (t) => {
+  const { installFixtureDom } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { renderModal } = await import("../page/modals.mjs");
+  const { renderServersTab } = await import("../page/tabs/servers.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+  const tr = createTranslator("zh-CN");
+
+  const targets = [
+    { id: "codex", name: "Codex", shortName: "Codex", enabled: true, nativeServers: [{ name: "context7", enabled: true, transport: { type: "http", url: "https://mcp.context7.com/mcp" } }] },
+    { id: "pi", name: "Pi", shortName: "Pi", enabled: true, nativeServers: [] },
+    { id: "cursor", name: "Cursor", shortName: "Cursor", enabled: true, nativeServers: [{ name: "context7", enabled: true, transport: { type: "http", url: "https://old.example/mcp" } }] },
+    { id: "vscode", name: "VS Code", shortName: "VS Code", enabled: true, nativeServers: [{ name: "context7", enabled: true, transport: { type: "http", url: "https://mcp.context7.com/mcp" } }] },
+    { id: "deepseek", name: "DeepSeek", shortName: "DeepSeek", enabled: true, nativeServers: [] },
+  ];
+  const server = {
+    id: "srv-c7",
+    name: "context7",
+    enabled: true,
+    transport: { type: "http", url: "https://mcp.context7.com/mcp" },
+    targets: ["codex", "pi", "cursor"],
+    targetStatuses: {
+      codex: "synced",
+      pi: "pending-add",
+      cursor: "pending-update",
+      vscode: "pending-remove",
+      deepseek: "off",
+    },
+  };
+
+  // 1. Table cell tooltips include exact target names per change bucket
+  const tbl = renderServersTab({
+    state: {
+      overview: { servers: [server], targets, features: { oauthEnabled: false } },
+      selectedServerIds: new Set(), expandedGroups: new Set(), statusFilter: "all", transportFilter: "all", search: "",
+      probes: {}, probingIds: new Set(), applyingServerIds: new Set(), oauthPendingById: {},
+    },
+    t: tr,
+    managedTargets: () => targets,
+  });
+  const syncCountBtn = tbl.querySelector(".mh-sync-count");
+  const syncCountTip = syncCountBtn.getAttribute("title");
+  assert.match(syncCountTip, /已生效：Codex/);
+  assert.match(syncCountTip, /待新增：Pi/);
+  assert.match(syncCountTip, /待更新：Cursor/);
+  assert.match(syncCountTip, /待移除：VS Code/);
+  assert.equal(syncCountBtn.querySelectorAll("small").length, 3, "pending status labels are inside the clickable sync-count button");
+
+  // 2. server-targets modal distinguishes all 4 statuses and updates live on click
+  const state = {
+    overview: { servers: [server], targets },
+    syncing: false,
+    modal: { type: "server-targets", serverId: "srv-c7", variantIds: ["srv-c7"], targets: new Set(["codex", "pi", "cursor"]) },
+  };
+  let tree;
+  const ctx = { state, t: tr, managedTargets: () => targets, render: () => { tree = renderModal(ctx); }, showToast: () => {} };
+  ctx.render();
+
+  const tile = (name) => tree.querySelectorAll(".mh-ai-tile").find((n) => n.children[0].textContent === name);
+  assert.equal(tile("Codex").getAttribute("data-target-status"), "synced");
+  assert.equal(tile("Codex").children[1].textContent, "✓");
+  assert.equal(tile("Pi").getAttribute("data-target-status"), "pending-add");
+  assert.ok(tile("Pi").classList.contains("is-status-add"));
+  assert.equal(tile("Pi").children[1].textContent, "待新增");
+  assert.equal(tile("Cursor").getAttribute("data-target-status"), "pending-update");
+  assert.ok(tile("Cursor").classList.contains("is-status-update"));
+  assert.equal(tile("Cursor").children[1].textContent, "待更新");
+  assert.equal(tile("VS Code").getAttribute("data-target-status"), "pending-remove");
+  assert.ok(tile("VS Code").classList.contains("is-status-remove"));
+  assert.equal(tile("VS Code").children[1].textContent, "待移除");
+  assert.equal(tile("DeepSeek").getAttribute("data-target-status"), "off");
+
+  const diffText = () => tree.querySelector(".mh-target-diff-bar").textContent;
+  assert.match(diffText(), /1 已生效/);
+  assert.match(diffText(), /1 待新增/);
+  assert.match(diffText(), /1 待更新/);
+  assert.match(diffText(), /1 待移除/);
+
+  // Toggle DeepSeek ON -> becomes pending-add; toggle Codex OFF -> becomes pending-remove
+  await tile("DeepSeek").fire("click");
+  assert.equal(tile("DeepSeek").getAttribute("data-target-status"), "pending-add");
+  assert.equal(tile("DeepSeek").children[1].textContent, "待新增");
+  await tile("Codex").fire("click");
+  assert.equal(tile("Codex").getAttribute("data-target-status"), "pending-remove");
+  assert.equal(tile("Codex").children[1].textContent, "待移除");
+  assert.match(diffText(), /2 待新增/);
+  assert.match(diffText(), /2 待移除/);
+});

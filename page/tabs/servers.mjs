@@ -209,16 +209,38 @@ export function renderServersTab(ctx) {
           text: timeout ? t("connectionTimeout", { seconds: Number(timeout[1]) / 1000 }) : error,
         }) : null,
       ]),
-      el("div", { className: "mh-cell-sync", role: "cell" }, [el("button", {
-        className: "mh-sync-count", text: countText, "aria-label": `${t("manageServerTargets")} · ${s.name}`,
-        onClick: () => {
-          const initialTargets = s.enabled === false ? hiddenTargetIds : (s.targets ?? []);
-          state.modal = { type: "server-targets", serverId: s.id, variantIds: (grouped ? variants : [s]).map(v => v.id), targets: new Set(initialTargets) };
-          render();
-        },
-      }),
-        ...(!grouped ? [["overwrites", "pendingUpdate", "warn"], ["adds", "pendingAdd", "ok"], ["removes", "pendingRemove", "danger"]].filter(([key]) => changes[key].length).map(([key, label, tone]) => el("small", { className: `mh-text-${tone}`, text: t(label, { count: changes[key].length }) })) : []),
-      ]),
+      el("div", { className: "mh-cell-sync", role: "cell" }, [(() => {
+        const formatNames = (list) => list.map(tg => tg.shortName || tg.name).join("、");
+        const tipLines = !grouped ? [
+          changes.synced.length ? `${t("tileStatusSynced")}：${formatNames(changes.synced)}` : "",
+          changes.overwrites.length ? `${t("tileStatusUpdate")}：${formatNames(changes.overwrites)}` : "",
+          changes.adds.length ? `${t("tileStatusAdd")}：${formatNames(changes.adds)}` : "",
+          changes.removes.length ? `${t("tileStatusRemove")}：${formatNames(changes.removes)}` : "",
+        ].filter(Boolean) : [];
+        const pendingItems = !grouped ? [
+          ["overwrites", "pendingUpdate", "tileStatusUpdate", "warn"],
+          ["adds", "pendingAdd", "tileStatusAdd", "ok"],
+          ["removes", "pendingRemove", "tileStatusRemove", "danger"],
+        ].filter(([key]) => changes[key].length).map(([key, label, tipKey, tone]) => el("small", {
+          className: `mh-text-${tone}`,
+          title: `${t(tipKey)}：${changes[key].map(tg => tg.shortName || tg.name).join("、")}`,
+          text: t(label, { count: changes[key].length }),
+        })) : [];
+        return el("button", {
+          type: "button",
+          className: "mh-sync-count",
+          "aria-label": `${t("manageServerTargets")} · ${s.name}`,
+          title: tipLines.length ? tipLines.join("\n") : undefined,
+          onClick: () => {
+            const initialTargets = s.enabled === false ? hiddenTargetIds : (s.targets ?? []);
+            state.modal = { type: "server-targets", serverId: s.id, variantIds: (grouped ? variants : [s]).map(v => v.id), targets: new Set(initialTargets) };
+            render();
+          },
+        }, [
+          el("span", { className: "mh-sync-count-main", text: countText }),
+          ...pendingItems,
+        ]);
+      })()]),
       el("div", { className: "mh-cell-toggle", role: "cell" }, [!grouped ? el("button", { className: `mh-toggle-btn ${isToggleOn ? "is-on" : ""}`, role: "switch", "aria-label": `${t("enableServer")} · ${s.name}`, "aria-checked": String(isToggleOn), disabled: state.applyingServerIds.has(s.id) || state.syncing,
         onClick: async () => {
           if (state.applyingServerIds.has(s.id) || state.syncing) return;
