@@ -19,6 +19,7 @@ const INCLUDE_PATHS = [
   "assets",
   "shared",
   "page",
+  "web",
   "backend",
 ];
 
@@ -103,6 +104,12 @@ function buildZip(files) {
 
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
+
+// Keep `web/style.css` byte-identical to `page/style.css` so CH Web sidebar panel matches page styling.
+const pageCssPath = path.join(rootDir, "page", "style.css");
+const webCssPath = path.join(rootDir, "web", "style.css");
+await mkdir(path.dirname(webCssPath), { recursive: true });
+await writeFile(webCssPath, await readFile(pageCssPath));
 
 const files = [];
 for (const p of INCLUDE_PATHS) {

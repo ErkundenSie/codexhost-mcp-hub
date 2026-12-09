@@ -345,9 +345,17 @@ test("manifest.json conforms to codexhost manifestVersion 2 contract and assets 
   assert.ok(manifest.details.en && manifest.details["zh-CN"]);
   assert.ok(Array.isArray(manifest.categories) && manifest.categories.length > 0);
   assert.equal(manifest.page.apiVersion, 1);
+  assert.equal(manifest.web.apiVersion, 1);
+  assert.equal(manifest.web.entry, "web/index.mjs");
+  assert.equal(manifest.web.style, "web/style.css");
   assert.equal(manifest.widget, undefined);
   assert.equal(manifest.backend.apiVersion, 1);
   assert.notEqual(manifest.backend.entry, manifest.page.entry);
+  assert.equal(
+    await readFile(path.join(rootDir, manifest.web.style), "utf8"),
+    await readFile(path.join(rootDir, manifest.page.style), "utf8"),
+    "web/style.css must stay in sync with page/style.css",
+  );
 
   const pngSig = Buffer.from("89504e470d0a1a0a", "hex");
   const icon = await readFile(path.join(rootDir, manifest.icon));
@@ -363,6 +371,7 @@ test("manifest.json conforms to codexhost manifestVersion 2 contract and assets 
   // Ensure all packaged modules obey CodexHost Registry static scan & CSP rules
   for (const rel of [
     manifest.page.entry,
+    manifest.web.entry,
     "page/dom.mjs",
     "page/modals.mjs",
     "page/tabs/servers.mjs",
@@ -3275,7 +3284,7 @@ test("v2.5.4: persistent one-time auth-hint discovery detects 401 vs 200 once an
 });
 
 test("v2.5.4: packaged extension source passes CodexHost static safety scan (zero eval, Function, or subprocess imports)", async () => {
-  const dirs = ["backend", "page", "shared"];
+  const dirs = ["backend", "page", "shared", "web"];
   const forbidden = /\beval\s*\(|\bnew\s+Function\b|\bchild_process\b/;
   const violations = [];
 
@@ -6460,4 +6469,58 @@ test("v2.7.4: updateCodexToml never leaks managed http_headers/env subtable keys
   assert.equal((cleanedLegacy.match(/^startup_timeout_sec\s*=/gm) ?? []).length, 1);
   assert.match(cleanedLegacy, /startup_timeout_sec = 20/);
   assert.equal(parseCodexMcpServers(cleanedLegacy, { strict: true }).legacy.transport.headers.Authorization, "bearer ok");
+});
+
+test("CH Web sidebar entry registers main panel, mounts shared UI in web-panel mode, and cleans up on dispose", async (t) => {
+  const { installFixtureDom, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { activate: activateWeb, detectColorScheme, detectLocale } = await import("../web/index.mjs");
+
+  assert.equal(detectColorScheme({ documentElement: { getAttribute: () => "dark" }, body: {} }), "dark");
+  assert.equal(detectColorScheme({ documentElement: { getAttribute: () => "light" }, body: {} }), "light");
+  assert.equal(detectLocale({ documentElement: { lang: "zh-CN" } }), "zh-CN");
+  assert.equal(detectLocale({ documentElement: { lang: "en-US" } }), "en");
+
+  let registered = null;
+  let panelDisposed = false;
+  const tracked = [];
+  const invoked = [];
+  await activateWeb({
+    panels: {
+      register: (def) => {
+        registered = def;
+        return () => {
+          panelDisposed = true;
+        };
+      },
+    },
+    track: (fn) => tracked.push(fn),
+    backend: {
+      invoke: async (method) => {
+        invoked.push(method);
+        return { servers: [], targets: [], features: { oauthEnabled: false } };
+      },
+    },
+  });
+
+  assert.ok(registered, "web entry registers a panel");
+  assert.equal(registered.id, "mcp-sync-hub");
+  assert.equal(registered.placement, "main");
+  assert.equal(registered.title["zh-CN"], "MCP 中心");
+  assert.equal(registered.title.en, "MCP Hub");
+  assert.ok(tracked.length >= 1);
+
+  const container = new FixtureElement("div");
+  const panelController = new AbortController();
+  const cleanup = registered.render(container, panelController.signal);
+  assert.equal(typeof cleanup, "function", "panel render returns synchronous cleanup function");
+  assert.equal(container.style.height, "100%");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(invoked.includes("overview"));
+  assert.ok(container.querySelector(".mh-root")?.classList.contains("is-web-panel"));
+
+  cleanup();
+  assert.equal(container.children.length, 0, "cleanup unmounts panel DOM cleanly");
+  for (const fn of tracked) fn();
+  assert.equal(panelDisposed, true);
 });

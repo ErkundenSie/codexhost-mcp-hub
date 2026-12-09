@@ -50,6 +50,10 @@
   min-height:100%;
   box-sizing:border-box
 }
+.mh-root.is-web-panel {
+  height:100%;
+  overflow-y:auto
+}
 .mh-root.is-dark {
   color-scheme:dark;
   --mh-bg:#0b1120;

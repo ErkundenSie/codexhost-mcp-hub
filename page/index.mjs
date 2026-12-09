@@ -54,7 +54,7 @@ export async function mount(root, api) {
   const t = (key, vars) => translate(key, vars);
 
   const rootEl = el("div", {
-    className: `mh-root ${state.colorScheme === "dark" ? "is-dark" : ""}`,
+    className: `mh-root ${state.colorScheme === "dark" ? "is-dark" : ""} ${api.isWebPanel ? "is-web-panel" : ""}`.trim(),
     lang: state.locale,
   });
   root.replaceChildren(rootEl);
@@ -282,7 +282,7 @@ export async function mount(root, api) {
 
   const unsubTheme = api.onColorSchemeChange((next) => {
     state.colorScheme = next;
-    rootEl.className = `mh-root ${next === "dark" ? "is-dark" : ""}`;
+    rootEl.className = `mh-root ${next === "dark" ? "is-dark" : ""} ${api.isWebPanel ? "is-web-panel" : ""}`.trim();
     render();
   });
 
