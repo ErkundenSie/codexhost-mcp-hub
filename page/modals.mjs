@@ -72,7 +72,7 @@ function resolveTargetTileStatus(server, tg, selected, draftTransport = null, ho
 
   if (selected) {
     if (base === "pending-add") return "pending-add";
-    if (base === "pending-update") return "pending-update";
+    if (base === "pending-update") return hasNativeList && matchesNative ? "synced" : "pending-update";
     if (base === "synced") return transportEdited && (!hasNativeList || !matchesNative) ? "pending-update" : "synced";
     if (base === "pending-remove") {
       if (hasNativeList) return matchesNative ? "synced" : "pending-update";
@@ -86,7 +86,7 @@ function resolveTargetTileStatus(server, tg, selected, draftTransport = null, ho
 
   if (base === "pending-remove" || base === "synced") return "pending-remove";
   if (base === "pending-update") {
-    return !hasNativeList || Boolean(native) ? "pending-remove" : "off";
+    return !hasNativeList || Boolean(native && native.managed !== false) ? "pending-remove" : "off";
   }
   return "off";
 }
@@ -219,7 +219,7 @@ function renderBatchPreviewRows(ctx, m, managed) {
   const chosenTargets = managed.filter((tg) => m.targets.has(tg.id));
 
   if (chosenTargets.length === 0) {
-    return [el("div", { className: "mh-batch-preview-row", text: t("batchPreviewEmpty") })];
+    return [el("div", { className: "mh-preview-row", text: t("batchPreviewEmpty") })];
   }
 
   const rows = [];
@@ -259,7 +259,7 @@ function renderBatchPreviewRows(ctx, m, managed) {
     if (overwrites.length) {
       parts.push(
         el("span", {
-          className: "mh-warn-text",
+          className: "mh-text-warn",
           text: t("batchPreviewOverwrite", { names: overwrites.join("、") }),
         }),
       );
@@ -267,7 +267,7 @@ function renderBatchPreviewRows(ctx, m, managed) {
     if (skips.length) {
       parts.push(
         el("span", {
-          className: "mh-warn-text",
+          className: "mh-text-warn",
           text: t("batchPreviewSkip", { names: skips.join("、") }),
         }),
       );
@@ -275,7 +275,7 @@ function renderBatchPreviewRows(ctx, m, managed) {
     if (removes.length) {
       parts.push(
         el("span", {
-          className: "mh-danger-text",
+          className: "mh-text-danger",
           text: t("batchPreviewRemove", { names: removes.join("、") }),
         }),
       );
@@ -287,12 +287,12 @@ function renderBatchPreviewRows(ctx, m, managed) {
         if (idx > 0) interleaved.push(document.createTextNode(" ｜ "));
         interleaved.push(p);
       });
-      rows.push(el("div", { className: "mh-batch-preview-row" }, interleaved));
+      rows.push(el("div", { className: "mh-preview-row" }, interleaved));
     }
   }
 
   if (rows.length === 0) {
-    return [el("div", { className: "mh-batch-preview-row", text: t("batchPreviewNoop") })];
+    return [el("div", { className: "mh-preview-row", text: t("batchPreviewNoop") })];
   }
   return rows;
 }
@@ -587,8 +587,10 @@ export function renderModal(ctx) {
           el("div", { className: "mh-mode-seg" }, [
             el("button", {
               className: isAdd ? "is-active" : "",
+              disabled: state.syncing,
               text: t("modeAddAi"),
               onClick: () => {
+                if (state.syncing) return;
                 m.mode = "add";
                 m.skipExisting = true;
                 render();
@@ -596,8 +598,10 @@ export function renderModal(ctx) {
             }),
             el("button", {
               className: !isAdd ? "is-active-danger" : "",
+              disabled: state.syncing,
               text: t("modeRemoveAi"),
               onClick: () => {
+                if (state.syncing) return;
                 m.mode = "remove";
                 m.skipExisting = false;
                 render();
@@ -611,16 +615,20 @@ export function renderModal(ctx) {
           el("div", { className: "mh-actions" }, [
             el("button", {
               className: "mh-btn-link",
+              disabled: state.syncing,
               text: t("btnSelectAll"),
               onClick: () => {
+                if (state.syncing) return;
                 m.targets = new Set(managed.map((x) => x.id));
                 render();
               },
             }),
             el("button", {
               className: "mh-btn-link",
+              disabled: state.syncing,
               text: t("btnSelectNone"),
               onClick: () => {
+                if (state.syncing) return;
                 m.targets = new Set();
                 render();
               },
@@ -636,7 +644,9 @@ export function renderModal(ctx) {
               "button",
               {
                 className: `mh-ai-tile ${selected ? "is-selected-solid" : ""}`,
+                disabled: state.syncing,
                 onClick: () => {
+                  if (state.syncing) return;
                   if (selected) m.targets.delete(tg.id);
                   else m.targets.add(tg.id);
                   render();
@@ -654,7 +664,9 @@ export function renderModal(ctx) {
               el("input", {
                 type: "checkbox",
                 checked: m.skipExisting,
+                disabled: state.syncing,
                 onChange: (e) => {
+                  if (state.syncing) return;
                   m.skipExisting = e.target.checked;
                   render();
                 },
@@ -672,14 +684,16 @@ export function renderModal(ctx) {
         m.fromWizard
           ? el("button", {
               className: "mh-btn",
+              disabled: state.syncing,
               text: t("btnPrevStep"),
               onClick: () => {
+                if (state.syncing) return;
                 m.step = 1;
                 render();
               },
             })
           : null,
-        el("button", { className: "mh-btn", text: t("btnCancel"), onClick: close }),
+        el("button", { className: "mh-btn", disabled: state.syncing, text: t("btnCancel"), onClick: close }),
         el("button", {
           className: `mh-btn ${isAdd ? "mh-btn-apply" : "mh-btn-danger"} ${state.syncing ? "is-busy" : ""}`,
           "aria-busy": String(state.syncing),
@@ -871,6 +885,7 @@ export function renderModal(ctx) {
                 enabled: m.formTargets.size > 0,
                 transport: buildTransportFromForm(m),
                 targets: [...m.formTargets],
+                allowOverwrite: false,
               });
               showToast(t("toastSaved", { name: m.name.trim() }));
               if (state.modal === m) state.modal = null;
@@ -1148,6 +1163,7 @@ export function renderModal(ctx) {
               targets: [...m.targets],
             };
             if (m.id) payload.id = m.id;
+            else payload.allowOverwrite = false;
             state.overview = await api.backend.invoke("servers/save", payload);
             const savedName = m.name.trim();
             let created = null;
@@ -1560,7 +1576,7 @@ export function renderModal(ctx) {
             el("span", { className: "mh-modal-title-wrap", id: "mh-dialog-title" }, [titleIcon, el("span", { text: title })]),
             el("p", { className: "mh-desc", text: m.type === "edit-server" ? t("editServerSubtitle") : m.type === "batch-apply" ? t("wizardSubtitle") : m.type === "add-unified" ? t("addSubtitle") : m.type === "edit-config" ? `${m.targetName || m.targetId} · ${t("backupBeforeWrite")}` : "" }),
           ]),
-          !isDrawer ? el("button", { className: "mh-btn mh-modal-close", text: "×", "aria-label": t("btnClose"), disabled: m.busy || state.syncing, onClick: close }) : null,
+          !isDrawer ? el("button", { type: "button", className: "mh-modal-close", "aria-label": t("btnClose"), disabled: m.busy || state.syncing, onClick: close }, [icon("close", 18)]) : null,
         ]),
         modalTabs,
         el("div", { className: "mh-modal-body", "data-scroll-region": `${m.type}-${m.step || ""}` }, body),

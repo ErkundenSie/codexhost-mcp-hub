@@ -1,4 +1,5 @@
 /** Client master/detail view; all native editing, per-AI MCP toggles, and custom-path actions stay on real APIs. */
+import { resolveTargetServerName } from "../../shared/models.mjs";
 import { el, icon, pathText } from "../dom.mjs";
 
 export function targetFormat(target) {
@@ -67,7 +68,11 @@ export function renderTargetsTab(ctx) {
     .sort((a, b) => a.name.localeCompare(b.name) || (a.alias || "").localeCompare(b.alias || ""));
   const nameCounts = new Map();
   for (const s of hubServers) nameCounts.set(s.name, (nameCounts.get(s.name) || 0) + 1);
-  const hubNameSet = new Set(hubServers.map(s => s.name.toLowerCase()));
+  const hubNameSet = new Set();
+  for (const s of hubServers) {
+    hubNameSet.add(s.name.toLowerCase());
+    hubNameSet.add(resolveTargetServerName(s.name, tg).toLowerCase());
+  }
   const nativeOnly = (tg.nativeServers || []).filter(ns => !ns.isBuiltin && !hubNameSet.has(ns.name.toLowerCase()));
   const mcpItems = [
     ...hubServers.map(s => ({
@@ -183,11 +188,16 @@ export function renderTargetsTab(ctx) {
           ? el("div", { className: "mh-row-sub", text: "—" })
           : el("div", { className: "mh-chips mh-target-chips", id: chipsId, "data-scroll-region": chipsId },
               mcpItems.map(item => {
+                const targetReady = tg.enabled !== false;
                 const busy = Boolean(item.server && (state.applyingServerIds?.has(item.server.id) || state.syncing));
-                const interactive = Boolean(item.server && !item.unmanaged);
+                const interactive = Boolean(item.server && !item.unmanaged && targetReady);
                 return el("div", {
                   className: `mh-target-mcp-card ${item.isOn ? "is-on" : ""} ${interactive ? "is-interactive" : ""}`,
-                  title: item.unmanaged ? `${item.label} · ${t("badgeUnmanaged")}` : item.label,
+                  title: item.unmanaged
+                    ? `${item.label} · ${t("badgeUnmanaged")}`
+                    : !targetReady
+                      ? `${item.label} · ${t("badgeNotFound")}`
+                      : item.label,
                   onClick: interactive
                     ? () => {
                         if (!busy) return toggleTargetMcp(item.server, !item.isOn);
@@ -203,9 +213,9 @@ export function renderTargetsTab(ctx) {
                     role: "switch",
                     "aria-checked": String(item.isOn),
                     "aria-label": `${item.label} · ${tg.name}`,
-                    disabled: item.unmanaged || busy,
-                    title: item.unmanaged ? t("badgeUnmanaged") : undefined,
-                    onClick: item.server
+                    disabled: item.unmanaged || !targetReady || busy,
+                    title: item.unmanaged ? t("badgeUnmanaged") : !targetReady ? t("badgeNotFound") : undefined,
+                    onClick: interactive
                       ? (e) => {
                           e?.stopPropagation?.();
                           return toggleTargetMcp(item.server, !item.isOn);

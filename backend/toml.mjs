@@ -239,6 +239,20 @@ function parseTomlValue(raw) {
   if (s === "true") return true;
   if (s === "false") return false;
   if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (s.startsWith('"""') && s.endsWith('"""') && s.length >= 6) {
+    let body = s.slice(3, -3);
+    if (body.startsWith("\r\n")) body = body.slice(2);
+    else if (body.startsWith("\n")) body = body.slice(1);
+    return body
+      .replace(/\\\r?\n[ \t]*/g, "")
+      .replace(/\\(["\\bfnrt])/g, (_, ch) => ({ '"': '"', "\\": "\\", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" })[ch] ?? ch);
+  }
+  if (s.startsWith("'''") && s.endsWith("'''") && s.length >= 6) {
+    let body = s.slice(3, -3);
+    if (body.startsWith("\r\n")) body = body.slice(2);
+    else if (body.startsWith("\n")) body = body.slice(1);
+    return body;
+  }
   if (s.startsWith('"') && s.endsWith('"')) {
     try {
       return JSON.parse(s);

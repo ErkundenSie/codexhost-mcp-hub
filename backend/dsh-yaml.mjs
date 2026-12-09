@@ -796,19 +796,23 @@ function formatYamlKey(key) {
  * Format a YAML scalar value safely.
  * Uses double-quoted JSON strings whenever quoting is needed (valid YAML 1.2, handles Windows paths cleanly).
  */
+const YAML_AMBIGUOUS_SCALAR_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[Tt\s].*)?|[+-]?0[xX][0-9a-fA-F_]+|[+-]?0[oO][0-7_]+|[+-]?0[0-7]+)$/;
+
 function formatYamlScalar(value) {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
   const s = String(value);
-  if (s.startsWith("!!")) return s;
+  // Only preserve DeepSeek Cordis single-line `!!js ...` expressions verbatim; quote arbitrary `!!` strings safely.
+  if (/^!!js\b/.test(s) && !/[\r\n]/.test(s)) return s;
   if (
     s.length > 0 &&
     YAML_SAFE_PLAIN_RE.test(s) &&
     !s.startsWith("@") &&
     !s.startsWith("-") &&
     !YAML_KEYWORD_RE.test(s) &&
-    !YAML_NUMBER_RE.test(s)
+    !YAML_NUMBER_RE.test(s) &&
+    !YAML_AMBIGUOUS_SCALAR_RE.test(s)
   ) {
     return s;
   }

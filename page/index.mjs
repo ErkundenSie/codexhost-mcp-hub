@@ -15,6 +15,9 @@ import { renderServersTab } from "./tabs/servers.mjs";
 import { renderTargetsTab } from "./tabs/targets.mjs";
 
 export async function mount(root, api) {
+  if (api.signal?.aborted) {
+    return () => {};
+  }
   const state = {
     locale: api.locale || "zh-CN",
     colorScheme: api.colorScheme || "light",
@@ -75,6 +78,7 @@ export async function mount(root, api) {
   window.addEventListener(
     "keydown",
     (e) => {
+      if (rootEl.isConnected === false) return;
       if (e.key === "Tab" && state.modal) {
         const dialog = rootEl.querySelector('[role="dialog"]');
         const controls = dialog ? [...dialog.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary")].filter(node => node.getClientRects().length) : [];
@@ -86,7 +90,7 @@ export async function mount(root, api) {
         }
         return;
       }
-      if (e.key !== "Escape") return;
+      if (e.isComposing || e.key !== "Escape") return;
       if (state.modal && !state.syncing && !state.modal.busy) {
         state.modal = null;
         render();
@@ -116,15 +120,25 @@ export async function mount(root, api) {
     );
   }
 
+  const toastTimers = new Set();
+  function clearToastTimers() {
+    for (const timer of toastTimers) clearTimeout(timer);
+    toastTimers.clear();
+  }
+  api.signal.addEventListener("abort", clearToastTimers, { once: true });
+
   function showToast(msg, isError = false) {
+    if (api.signal.aborted) return;
     const id = `${Date.now()}-${Math.random()}`;
     state.toasts.push({ id, msg, isError });
     renderToasts();
     const timer = setTimeout(() => {
+      toastTimers.delete(timer);
+      if (api.signal.aborted) return;
       state.toasts = state.toasts.filter((x) => x.id !== id);
       renderToasts();
     }, 3800);
-    api.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    toastTimers.add(timer);
   }
 
   const oauthPollTimers = new Map();
@@ -143,6 +157,16 @@ export async function mount(root, api) {
   }
 
   api.signal.addEventListener("abort", stopAllOAuthPolling, { once: true });
+
+  const EDITING_MODAL_TYPES = new Set([
+    "edit-config",
+    "edit-server",
+    "add-unified",
+    "batch-apply",
+    "confirm-config-sync",
+    "add-custom-target",
+  ]);
+  const isEditingModalOpen = () => Boolean(state.modal && EDITING_MODAL_TYPES.has(state.modal.type));
 
   function ensureOAuthPolling(serverId, serverName) {
     if (api.signal.aborted || oauthPollTimers.has(serverId)) return;
@@ -163,9 +187,12 @@ export async function mount(root, api) {
           delete state.oauthPendingById[serverId];
           showToast(t("oauthToastSuccess", { name: serverName }));
           await refreshOverview(true);
+          if (api.signal.aborted) return;
           const fresh = (state.overview?.servers ?? []).find((s) => s.id === serverId);
           if (fresh) {
-            openOAuthSyncModal(fresh, true);
+            if (!isEditingModalOpen()) {
+              openOAuthSyncModal(fresh, true);
+            }
             void probeServer(fresh, { showResult: false });
           }
           return;
@@ -180,17 +207,17 @@ export async function mount(root, api) {
             }),
             true,
           );
-          render();
+          if (!state.searchComposing) render();
           return;
         }
         if (status === "idle") {
           stopOAuthPolling(serverId);
           delete state.oauthPendingById[serverId];
-          render();
+          if (!state.searchComposing) render();
           return;
         }
-        // Still pending — re-render so countdown ticks smoothly
-        render();
+        // Still pending — re-render so countdown ticks smoothly without disrupting IME or modals
+        if (!state.searchComposing && !state.modal) render();
       } catch {
         // Ignore transient poll errors
       } finally {
@@ -483,8 +510,10 @@ export async function mount(root, api) {
         if (Array.isArray(result.tools) && result.tools.length > 0) {
           showToast(t("toastProbeOkTools", { name: server.name, count: result.tools.length }));
           state.expandedToolIds.add(server.id);
-          state.modal = { type: "test-result", serverId: server.id };
-          render();
+          if (!state.modal || state.modal.type === "test-result") {
+            state.modal = { type: "test-result", serverId: server.id };
+            render();
+          }
         } else {
           showToast(t(server.transport?.type === "stdio" ? "toastProbePathOk" : "toastProbeOk", { name: server.name }));
         }
@@ -859,6 +888,7 @@ export async function mount(root, api) {
     api,
     t,
     render,
+    refreshOverview,
     showToast,
     sortedTargets,
     managedTargets,
@@ -883,6 +913,7 @@ export async function mount(root, api) {
 
   function captureFocusState() {
     const active = root.activeElement || document.activeElement;
+    if (!active || (typeof rootEl.contains === "function" && !rootEl.contains(active))) return null;
     const key = active?.getAttribute?.("data-keep-focus");
     if (!key) return null;
     return {
@@ -918,7 +949,14 @@ export async function mount(root, api) {
   let modalOpenerDesc = null;
 
   function describeShellControl(shellEl, node) {
-    if (!shellEl || !node || !node.closest?.(".mh-shell")) return null;
+    if (
+      !shellEl ||
+      !node ||
+      (typeof shellEl.contains === "function" && !shellEl.contains(node)) ||
+      !node.closest?.(".mh-shell")
+    ) {
+      return null;
+    }
     const tag = (node.tagName || node.tag || "").toLowerCase();
     if (!tag) return null;
     const keepFocus = node.getAttribute?.("data-keep-focus") || null;
@@ -1049,9 +1087,14 @@ export async function mount(root, api) {
 
   return () => {
     clearInterval(pollTimer);
+    clearToastTimers();
     stopAllOAuthPolling();
     unsubLocale();
     unsubTheme();
-    root.replaceChildren();
+    if (typeof rootEl.remove === "function") {
+      rootEl.remove();
+    } else if (Array.isArray(root.children)) {
+      root.replaceChildren(...root.children.filter((c) => c !== rootEl));
+    }
   };
 }

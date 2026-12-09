@@ -91,41 +91,53 @@ export class HubStore {
   }
 
   async load() {
-    try {
-      const text = await readFile(this.statePath, "utf8");
-      const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object") return createEmptyState();
-      return {
-        version: 1,
-        servers: Array.isArray(parsed.servers) ? parsed.servers : [],
-        enabledTargets: Array.isArray(parsed.enabledTargets) ? parsed.enabledTargets : null,
-        targetPathOverrides:
-          parsed.targetPathOverrides && typeof parsed.targetPathOverrides === "object"
-            ? parsed.targetPathOverrides
-            : {},
-        customTargets: Array.isArray(parsed.customTargets) ? parsed.customTargets : [],
-        managedKeysByTarget:
-          parsed.managedKeysByTarget && typeof parsed.managedKeysByTarget === "object"
-            ? parsed.managedKeysByTarget
-            : {},
-        managedOwnersByTarget:
-          parsed.managedOwnersByTarget && typeof parsed.managedOwnersByTarget === "object"
-            ? parsed.managedOwnersByTarget
-            : {},
-        authHintsByUrl:
-          parsed.authHintsByUrl && typeof parsed.authHintsByUrl === "object" && !Array.isArray(parsed.authHintsByUrl)
-            ? parsed.authHintsByUrl
-            : {},
-        autoSync: normalizeAutoSyncConfig(parsed.autoSync),
-        lastSyncedAt: typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : null,
-      };
-    } catch {
-      return createEmptyState();
+    const retryable = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN", "EMFILE"]);
+    let text;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        text = await readFile(this.statePath, "utf8");
+        lastErr = null;
+        break;
+      } catch (err) {
+        if (err?.code === "ENOENT") return createEmptyState();
+        lastErr = err;
+        if (!retryable.has(err?.code) || attempt === 3) break;
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+      }
     }
+    if (lastErr) throw lastErr;
+    if (!text || !text.trim()) return createEmptyState();
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return createEmptyState();
+    return {
+      version: 1,
+      servers: Array.isArray(parsed.servers) ? parsed.servers : [],
+      enabledTargets: Array.isArray(parsed.enabledTargets) ? parsed.enabledTargets : null,
+      targetPathOverrides:
+        parsed.targetPathOverrides && typeof parsed.targetPathOverrides === "object"
+          ? parsed.targetPathOverrides
+          : {},
+      customTargets: Array.isArray(parsed.customTargets) ? parsed.customTargets : [],
+      managedKeysByTarget:
+        parsed.managedKeysByTarget && typeof parsed.managedKeysByTarget === "object"
+          ? parsed.managedKeysByTarget
+          : {},
+      managedOwnersByTarget:
+        parsed.managedOwnersByTarget && typeof parsed.managedOwnersByTarget === "object"
+          ? parsed.managedOwnersByTarget
+          : {},
+      authHintsByUrl:
+        parsed.authHintsByUrl && typeof parsed.authHintsByUrl === "object" && !Array.isArray(parsed.authHintsByUrl)
+          ? parsed.authHintsByUrl
+          : {},
+      autoSync: normalizeAutoSyncConfig(parsed.autoSync),
+      lastSyncedAt: typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : null,
+    };
   }
 
   async save(state) {
-    await atomicWriteText(this.statePath, JSON.stringify(state, null, 2) + "\n");
+    await atomicWriteText(this.statePath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
     return state;
   }
 
@@ -144,7 +156,7 @@ export class HubStore {
     const payloadFile = `${id}${ext}`;
     const metaFile = `${id}.meta.json`;
 
-    await writeFile(path.join(this.backupsDir, payloadFile), content, "utf8");
+    await atomicWriteText(path.join(this.backupsDir, payloadFile), content, { mode: 0o600 });
     const meta = {
       id,
       targetId,
@@ -154,7 +166,9 @@ export class HubStore {
       createdAt: now.toISOString(),
       sizeBytes: Buffer.byteLength(content, "utf8"),
     };
-    await writeFile(path.join(this.backupsDir, metaFile), JSON.stringify(meta, null, 2) + "\n", "utf8");
+    await atomicWriteText(path.join(this.backupsDir, metaFile), JSON.stringify(meta, null, 2) + "\n", {
+      mode: 0o600,
+    });
     await this.#pruneBackups();
     return meta;
   }

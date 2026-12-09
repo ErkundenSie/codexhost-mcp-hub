@@ -163,6 +163,9 @@
   margin:0 auto;
   padding:24px 40px 44px
 }
+.mh-root.is-web-panel .mh-shell {
+  padding-top:38px
+}
 .mh-header {
   display:flex;
   align-items:center;
@@ -1671,9 +1674,24 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   flex-shrink:0;
   width:32px;
   height:32px;
+  margin:-2px -6px 0 0;
   padding:0;
-  font-size:20px;
-  font-weight:400
+  border:1px solid transparent;
+  border-radius:8px;
+  background:transparent;
+  color:var(--mh-text-muted);
+  box-shadow:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  transition:background-color .15s ease,color .15s ease
+}
+.mh-modal-head>.mh-modal-close:hover:not(:disabled) {
+  background:var(--mh-hover);
+  color:var(--mh-text)
+}
+.mh-modal-head>.mh-modal-close>svg {
+  stroke-width:2
 }
 .mh-modal-title-wrap {
   font-size:20px;
@@ -1870,6 +1888,10 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   background:var(--mh-primary-soft);
   border-color:var(--mh-primary-border)
 }
+.mh-ai-tile.is-selected-solid:hover:not(:disabled) {
+  background:var(--mh-primary-soft);
+  border-color:var(--mh-primary)
+}
 .mh-ai-tile.is-status-add {
   background:rgba(22,163,74,.06);
   border-color:rgba(22,163,74,.34)
@@ -1901,13 +1923,25 @@ button.mh-nav-sync-pill:not(:disabled):hover {
   background:rgba(74,222,128,.1);
   border-color:rgba(74,222,128,.38)
 }
+.mh-root.is-dark .mh-ai-tile.is-status-add:hover:not(:disabled) {
+  background:rgba(74,222,128,.15);
+  border-color:rgba(74,222,128,.62)
+}
 .mh-root.is-dark .mh-ai-tile.is-status-update {
   background:rgba(251,191,36,.1);
   border-color:rgba(251,191,36,.4)
 }
+.mh-root.is-dark .mh-ai-tile.is-status-update:hover:not(:disabled) {
+  background:rgba(251,191,36,.15);
+  border-color:rgba(251,191,36,.64)
+}
 .mh-root.is-dark .mh-ai-tile.is-status-remove {
   background:rgba(248,113,113,.09);
   border-color:rgba(248,113,113,.42)
+}
+.mh-root.is-dark .mh-ai-tile.is-status-remove:hover:not(:disabled) {
+  background:rgba(248,113,113,.14);
+  border-color:rgba(248,113,113,.66)
 }
 .mh-tile-mark {
   font-weight:700;
@@ -3168,6 +3202,9 @@ button.mh-nav-sync-pill:not(:disabled):hover {
     padding:16px 20px 44px;
     display:flex;
     flex-direction:column
+  }
+  .mh-root.is-web-panel .mh-shell {
+    padding-top:20px
   }
   .mh-header {
     display:contents

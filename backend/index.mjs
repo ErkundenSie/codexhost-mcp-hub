@@ -569,21 +569,33 @@ export function createHubController({
     return { candidates, excludedBuiltins };
   }
 
-  async function buildOverview() {
+  async function buildOverview({ locked = false } = {}) {
     if (backgroundInitRequested && !backgroundInitialized && !disposed && !backgroundInitPromise) {
       void startBackgroundInit();
     }
     await ensureAutoSyncLogsLoaded();
     const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
-    const state = await store.load();
+    let state = await store.load();
     if (oauthEnabled) {
       await oauth.migrateLegacyTokens(state.servers);
     }
-    const targets = await scanTargets(state);
+    let targets = await scanTargets(state);
     if (backgroundInitialized) {
       if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
-        await store.save(state);
-        await syncWatchers(state, targets, autoSyncEnabled);
+        const persistReconcile = async () => {
+          const fresh = locked ? state : await store.load();
+          if (reconcileAutoSyncWithSetting(fresh, autoSyncEnabled)) {
+            await store.save(fresh);
+          }
+          state = fresh;
+          targets = await scanTargets(state);
+          await syncWatchers(state, targets, autoSyncEnabled);
+        };
+        if (locked) {
+          await persistReconcile();
+        } else {
+          await serialize(persistReconcile);
+        }
       } else if (lastKnownFeatures.autoSyncEnabled !== autoSyncEnabled) {
         await syncWatchers(state, targets, autoSyncEnabled);
       }
@@ -782,7 +794,9 @@ export function createHubController({
 
       const existingIdx = input?.id
         ? state.servers.findIndex((s) => s.id === input.id)
-        : state.servers.findIndex((s) => s.name === name && (s.alias || "") === alias);
+        : input?.allowOverwrite === false
+          ? -1
+          : state.servers.findIndex((s) => s.name === name && (s.alias || "") === alias);
 
       const duplicateIdx = state.servers.findIndex(
         (s, idx) => s.name === name && (s.alias || "") === alias && idx !== existingIdx,
@@ -831,7 +845,7 @@ export function createHubController({
       }
 
       await store.save(state);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -847,7 +861,7 @@ export function createHubController({
       await store.save(state);
       oauth.cancelLogin(id);
       await oauth.deleteCardToken(id);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -859,7 +873,7 @@ export function createHubController({
       server.enabled = typeof enabled === "boolean" ? enabled : !server.enabled;
       server.updatedAt = new Date().toISOString();
       await store.save(state);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -881,7 +895,7 @@ export function createHubController({
       }
       server.updatedAt = new Date().toISOString();
       await store.save(state);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1002,7 +1016,7 @@ export function createHubController({
         updatedCount,
         errorCount: results.filter((r) => r.status === "error").length,
         results,
-        overview: await buildOverview(),
+        overview: await buildOverview({ locked: true }),
       };
     });
   }
@@ -1033,7 +1047,7 @@ export function createHubController({
       if (syncedIds.length > 0) server.enabled = true;
       server.updatedAt = new Date().toISOString();
       await store.save(state);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1070,6 +1084,12 @@ export function createHubController({
         const upserts = {};
         const removals = [];
         const upsertOwners = new Map();
+        const plannedMutations = [];
+
+        if (targetScan.error) {
+          results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
+          continue;
+        }
 
         for (const server of selectedServers) {
           const nativeName = resolveTargetServerName(server.name, target);
@@ -1093,9 +1113,11 @@ export function createHubController({
                 transportSignature(native.transport) === transportSignature(effectiveTransport);
               if (sameConfig && !legacyOwned) {
                 currentTargets.add(target.id);
-                server.targets = [...currentTargets];
-                server.enabled = true;
-                server.updatedAt = now;
+                plannedMutations.push(() => {
+                  server.targets = [...currentTargets];
+                  server.enabled = true;
+                  server.updatedAt = now;
+                });
                 delete upserts[nativeName];
                 upsertOwners.set(nativeName, server);
                 continue;
@@ -1111,16 +1133,20 @@ export function createHubController({
               removals.push(server.name);
             }
             currentTargets.add(target.id);
-            server.targets = [...currentTargets];
-            server.enabled = true;
-            server.updatedAt = now;
+            plannedMutations.push(() => {
+              server.targets = [...currentTargets];
+              server.enabled = true;
+              server.updatedAt = now;
+            });
           } else if (mode === "remove") {
             currentTargets.delete(target.id);
-            server.targets = [...currentTargets];
-            if (!server.targets.some((tid) => scanById.get(tid)?.enabled)) {
-              server.enabled = false;
-            }
-            server.updatedAt = now;
+            plannedMutations.push(() => {
+              server.targets = [...currentTargets];
+              if (!server.targets.some((tid) => scanById.get(tid)?.enabled)) {
+                server.enabled = false;
+              }
+              server.updatedAt = now;
+            });
             if (native && !isProtectedBuiltinForTarget(native, target.id)) {
               const nativeOwnerId = getNativeOwnerId(state, targetScan, native);
               const ownsNative = nativeOwnerId
@@ -1136,13 +1162,9 @@ export function createHubController({
           }
         }
 
-        if (targetScan.error) {
-          results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
-          continue;
-        }
-
         try {
           if (Object.keys(upserts).length === 0 && removals.length === 0) {
+            for (const commit of plannedMutations) commit();
             ownerTransfers.push({ target: targetScan, owners: upsertOwners, upserts });
             results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
             continue;
@@ -1151,6 +1173,7 @@ export function createHubController({
             await backupTargetIfNeeded(target, autoBackup);
           }
           await writeTargetSafe(target, upserts, removals);
+          for (const commit of plannedMutations) commit();
           for (const name of removals) clearManagedOwner(state, target.id, name);
           ownerTransfers.push({ target: targetScan, owners: upsertOwners, upserts });
 
@@ -1186,7 +1209,7 @@ export function createHubController({
         skippedCount,
         errorCount: results.filter((r) => r.status === "error").length,
         results,
-        overview: await buildOverview(),
+        overview: await buildOverview({ locked: true }),
       };
     });
   }
@@ -1224,7 +1247,7 @@ export function createHubController({
       }
 
       await store.save(state);
-      return { affected, overview: await buildOverview() };
+      return { affected, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -1252,6 +1275,7 @@ export function createHubController({
               description: item.description || state.servers[idx].description,
               enabled: item.enabled,
               transport: item.transport,
+              oauthHeaderManaged: false,
               targets: [...new Set([...state.servers[idx].targets, ...itemTargets])],
               isLoopback,
               updatedAt: now,
@@ -1275,7 +1299,7 @@ export function createHubController({
       }
 
       await store.save(state);
-      return { added, updated, overview: await buildOverview() };
+      return { added, updated, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -1390,6 +1414,7 @@ export function createHubController({
             const targetSrv = sameNameServers[0];
             targetSrv.enabled = native.enabled;
             targetSrv.transport = native.transport;
+            targetSrv.oauthHeaderManaged = false;
             targetSrv.targets = [...new Set([...(targetSrv.targets ?? []), ...effectiveTargets])];
             targetSrv.isLoopback = isLoopback;
             targetSrv.updatedAt = now;
@@ -1444,7 +1469,7 @@ export function createHubController({
       }
 
       await store.save(state);
-      return { added, updated, skippedBuiltin, overview: await buildOverview() };
+      return { added, updated, skippedBuiltin, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -1538,7 +1563,7 @@ export function createHubController({
         updatedCount,
         errorCount: results.filter((r) => r.status === "error").length,
         results,
-        overview: await buildOverview(),
+        overview: await buildOverview({ locked: true }),
       };
     });
   }
@@ -1556,7 +1581,7 @@ export function createHubController({
         state.enabledTargets = [...current];
       }
       await store.save(state);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1573,7 +1598,7 @@ export function createHubController({
       baselineByTarget.delete(targetId);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1597,7 +1622,7 @@ export function createHubController({
       await store.save(state);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1618,7 +1643,7 @@ export function createHubController({
       await store.save(state);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -1877,7 +1902,7 @@ export function createHubController({
         watcher.markSelfWrite(restoredTarget.id, 1800, restoredFresh?.rawText);
       }
       revision++;
-      return { restored: meta, overview: await buildOverview() };
+      return { restored: meta, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -1981,6 +2006,25 @@ export function createHubController({
         return { propagated: 0 };
       }
 
+      // Mass-wipe circuit breaker: refuse to broadcast if >=2 managed MCPs vanished all at once.
+      // Must run BEFORE updating baselineByTarget so recovery doesn't treat restored MCPs as brand-new additions.
+      const prevNonBuiltinCount = [...prevSnap.values()].filter((x) => !x.isBuiltin && !x.isLoopback).length;
+      const nextNonBuiltinCount = [...nextSnap.values()].filter((x) => !x.isBuiltin && !x.isLoopback).length;
+      if (prevNonBuiltinCount >= 2 && nextNonBuiltinCount === 0 && removed.length >= 2) {
+        revision++;
+        pushAutoSyncLog({
+          action: "blocked",
+          mcpName: "*",
+          sourceTargetId,
+          sourceName: sourceTarget.shortName || sourceTarget.name,
+          destNames: [],
+          status: "blocked",
+          detail: "mass-wipe-guard",
+        });
+        await logPersistChain;
+        return { propagated: 0, blocked: "mass-wipe-guard" };
+      }
+
       // Update baseline immediately so late OS events won't re-trigger
       baselineByTarget.set(sourceTargetId, nextSnap);
       revision++;
@@ -2007,23 +2051,6 @@ export function createHubController({
           status: "protected",
           detail: sk.reason,
         });
-      }
-
-      // Mass-wipe circuit breaker: refuse to broadcast if >=2 managed MCPs vanished all at once
-      const prevNonBuiltinCount = [...prevSnap.values()].filter((x) => !x.isBuiltin && !x.isLoopback).length;
-      const nextNonBuiltinCount = [...nextSnap.values()].filter((x) => !x.isBuiltin && !x.isLoopback).length;
-      if (prevNonBuiltinCount >= 2 && nextNonBuiltinCount === 0 && removed.length >= 2) {
-        pushAutoSyncLog({
-          action: "blocked",
-          mcpName: "*",
-          sourceTargetId,
-          sourceName: sourceTarget.shortName || sourceTarget.name,
-          destNames: [],
-          status: "blocked",
-          detail: "mass-wipe-guard",
-        });
-        await logPersistChain;
-        return { propagated: 0, blocked: "mass-wipe-guard" };
       }
 
       // Check whether this source is allowed to trigger propagation
@@ -2090,6 +2117,15 @@ export function createHubController({
           if (sameName.length === 1) srv = sameName[0];
         }
         if (srv) {
+          const prevAuth = Object.entries(srv.transport?.headers ?? {}).find(
+            ([k]) => k.toLowerCase() === "authorization",
+          )?.[1];
+          const nextAuth = Object.entries(entry.transport?.headers ?? {}).find(
+            ([k]) => k.toLowerCase() === "authorization",
+          )?.[1];
+          if (srv.oauthHeaderManaged && prevAuth !== nextAuth) {
+            srv.oauthHeaderManaged = false;
+          }
           srv.transport = entry.transport;
           srv.enabled = entry.enabled !== false;
           srv.targets = [...new Set([...(srv.targets ?? []), sourceTargetId])];
@@ -2203,7 +2239,7 @@ export function createHubController({
               continue;
             }
             const destOwnerId = getManagedOwnerId(state, destId, destName);
-            if (hubSrv && destOwnerId && destOwnerId !== hubSrv.id) continue;
+            if (destOwnerId && (!hubSrv || destOwnerId !== hubSrv.id)) continue;
             plan.removals.push(destName);
             plan.changes.push({ hubSrv, destName, log });
           }
@@ -2284,7 +2320,7 @@ export function createHubController({
       const draft = parseTargetConfigText(target, rawText, { strict: true });
       if (draft.error) throw configEditError("CONFIG_INVALID", draft.error);
       if (rawText === original.rawText) {
-        return { saved: false, changes: [], targets: [], syncToken: null, overview: await buildOverview() };
+        return { saved: false, changes: [], targets: [], syncToken: null, overview: await buildOverview({ locked: true }) };
       }
       const changes = diffConfigServers(original.servers, draft.servers);
       for (const change of changes) {
@@ -2368,7 +2404,7 @@ export function createHubController({
       if (syncToken) pendingConfigEdits.set(syncToken, { sourceTargetId: targetId,
         sourceRevision: configRevision(target, draft), changes, plans, expiresAt: Date.now() + 15 * 60_000 });
       return { saved: true, changes: changes.map(({ name, action }) => ({ name, action })),
-        targets: candidates, syncToken, overview: await buildOverview() };
+        targets: candidates, syncToken, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -2440,7 +2476,7 @@ export function createHubController({
       await store.save(state);
       revision++;
       return { updatedCount, errorCount: results.filter((r) => r.status === "error").length,
-        results, overview: await buildOverview() };
+        results, overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -2612,12 +2648,14 @@ export function createHubController({
         revision++;
       }
     });
-    backgroundInitPromise = task.finally(() => {
-      if (backgroundInitPromise === task) {
+    let wrapped;
+    wrapped = task.finally(() => {
+      if (backgroundInitPromise === wrapped) {
         backgroundInitPromise = null;
       }
     });
-    return backgroundInitPromise;
+    backgroundInitPromise = wrapped;
+    return wrapped;
   }
 
   function startBackgroundInit() {
@@ -2650,7 +2688,7 @@ export function createHubController({
         backgroundInitialized = true;
       }
       revision++;
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
@@ -2733,16 +2771,35 @@ export function createHubController({
         };
         await store.save(state);
       }
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 
   async function oauthApplyHeader({ id }) {
+    const { oauthEnabled, settings } = await readFeatureFlags();
+    if (!oauthEnabled) {
+      throw new OAuthError("OAUTH_DISABLED", "Built-in OAuth is disabled in extension settings");
+    }
+    // Resolve/refresh token OUTSIDE serialize() so onTokenRefreshed -> propagateRefreshedOAuthToken
+    // cannot deadlock by re-entering serialize() while this call holds the mutex.
+    const preState = await store.load();
+    const preServer = preState.servers.find((s) => s.id === id);
+    if (!preServer) throw new OAuthError("OAUTH_SERVER_NOT_FOUND", "Server not found");
+    if (!preServer.transport?.url || (preServer.transport.type !== "http" && preServer.transport.type !== "sse")) {
+      throw new OAuthError(
+        "OAUTH_UNSUPPORTED_TRANSPORT",
+        "OAuth Header sync is only supported for HTTP or SSE MCP servers",
+      );
+    }
+    const token = await oauth.getValidAccessToken(
+      preServer.transport.url,
+      Math.max(5000, settings.httpProbeTimeoutMs ?? 4000),
+      preServer.id,
+    );
+    if (!token?.accessToken) {
+      throw new OAuthError("OAUTH_NO_TOKEN", "No valid OAuth token found — please log in again");
+    }
     return serialize(async () => {
-      const { oauthEnabled, settings } = await readFeatureFlags();
-      if (!oauthEnabled) {
-        throw new OAuthError("OAUTH_DISABLED", "Built-in OAuth is disabled in extension settings");
-      }
       const state = await store.load();
       const idx = state.servers.findIndex((s) => s.id === id);
       if (idx === -1) throw new OAuthError("OAUTH_SERVER_NOT_FOUND", "Server not found");
@@ -2752,14 +2809,6 @@ export function createHubController({
           "OAUTH_UNSUPPORTED_TRANSPORT",
           "OAuth Header sync is only supported for HTTP or SSE MCP servers",
         );
-      }
-      const token = await oauth.getValidAccessToken(
-        server.transport.url,
-        Math.max(5000, settings.httpProbeTimeoutMs ?? 4000),
-        server.id,
-      );
-      if (!token?.accessToken) {
-        throw new OAuthError("OAUTH_NO_TOKEN", "No valid OAuth token found — please log in again");
       }
       const nextHeaders = { ...(server.transport.headers ?? {}) };
       for (const k of Object.keys(nextHeaders)) {
@@ -2777,7 +2826,7 @@ export function createHubController({
       };
       await store.save(state);
       revision++;
-      return buildOverview();
+      return buildOverview({ locked: true });
     });
   }
 

@@ -76,11 +76,12 @@ function locateHermesMcpSection(yamlText) {
   let sectionStart = -1;
   let sectionEnd = -1;
   let lastContentInSection = -1;
+  let activeTopKey = "";
 
   for (let i = firstContentIdx; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
-    if (trimmed === "" || line.startsWith("#") || trimmed === "...") {
+    if (trimmed === "" || trimmed.startsWith("#") || trimmed === "...") {
       continue;
     }
 
@@ -88,16 +89,22 @@ function locateHermesMcpSection(yamlText) {
     const stripped = stripYamlInlineComment(line).trim();
 
     if (indent === 0) {
+      if (isDashItemStart(stripped)) {
+        // PyYAML's default safe_dump emits mapping sequences at indent 0 (e.g. `skills:\n- git`).
+        // Allow column-0 sequence items when nested under an unrelated top-level mapping key.
+        if (activeTopKey && activeTopKey !== "mcp_servers") {
+          continue;
+        }
+        throw new Error(`YAML parse error at line ${i + 1}: unexpected top-level sequence item in YAML mapping`);
+      }
       if (sectionStart !== -1 && sectionEnd === -1) {
         sectionEnd = lastContentInSection + 1;
-      }
-      if (isDashItemStart(stripped)) {
-        throw new Error(`YAML parse error at line ${i + 1}: unexpected top-level sequence item in YAML mapping`);
       }
       const kv = splitKeyValue(stripped);
       if (!kv) {
         throw new Error(`YAML parse error at line ${i + 1}: expected top-level "key: value" mapping`);
       }
+      activeTopKey = kv.key;
       if (kv.key === "mcp_servers") {
         sectionStart = i;
         sectionEnd = -1;

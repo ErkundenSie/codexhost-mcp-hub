@@ -471,9 +471,14 @@ export async function atomicWriteText(filePath, content, options = {}) {
     }
   }
   const tempPath = `${filePath}.mcphub.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  await writeFile(tempPath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
-  if (mode !== undefined && process.platform !== "win32") {
-    await chmod(tempPath, mode).catch(() => {});
+  try {
+    await writeFile(tempPath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+    if (mode !== undefined && process.platform !== "win32") {
+      await chmod(tempPath, mode).catch(() => {});
+    }
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw err;
   }
   const retryable = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
   let lastErr = null;
@@ -854,9 +859,17 @@ export async function applyTargetMutations(target, upserts, removals) {
     }
     const existingMcp =
       doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp) ? { ...doc.mcp } : {};
-    const section =
-      existingMcp.servers && typeof existingMcp.servers === "object" && !Array.isArray(existingMcp.servers)
-        ? { ...existingMcp.servers }
+    const hasNestedServers =
+      existingMcp.servers && typeof existingMcp.servers === "object" && !Array.isArray(existingMcp.servers);
+    const hasLegacyServers =
+      !hasNestedServers &&
+      doc.mcpServers &&
+      typeof doc.mcpServers === "object" &&
+      !Array.isArray(doc.mcpServers);
+    const section = hasNestedServers
+      ? { ...existingMcp.servers }
+      : hasLegacyServers
+        ? { ...doc.mcpServers }
         : {};
     for (const name of removals) {
       delete section[name];
@@ -865,6 +878,9 @@ export async function applyTargetMutations(target, upserts, removals) {
       section[name] = serializeJsonEntry(server, target.format, section[name]);
     }
     const nextDoc = { ...doc, mcp: { ...existingMcp, servers: section } };
+    if (hasLegacyServers) {
+      delete nextDoc.mcpServers;
+    }
     nextText = JSON.stringify(nextDoc, null, 2) + "\n";
   } else {
     const doc = parseTargetJson(originalText, target.format);

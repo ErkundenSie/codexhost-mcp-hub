@@ -28,9 +28,10 @@ export function renderProjectAndBackupsTab(ctx) {
     className: "mh-input",
     placeholder: t("projectDirPlaceholder"),
     value: state.projectDir,
+    "data-keep-focus": "project-dir",
     onInput: (e) => {
       state.projectDir = e.target.value;
-      writeButton.disabled = !state.projectDir.trim() || state.projectFormats.size === 0;
+      writeButton.disabled = Boolean(state.projectSyncing) || !state.projectDir.trim() || state.projectFormats.size === 0;
     },
     onKeydown: (e) => {
       if (e.key === "Enter" && !e.isComposing && state.projectDir.trim()) {

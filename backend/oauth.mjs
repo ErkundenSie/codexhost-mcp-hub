@@ -156,6 +156,10 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000, externa
 }
 
 export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options = {}) {
+  const signal = options?.signal ?? null;
+  if (signal?.aborted) {
+    throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+  }
   const targetUrl = new URL(serverUrl);
   const origin = targetUrl.origin;
   const pathNoSlash = targetUrl.pathname.replace(/\/+$/, "");
@@ -196,6 +200,7 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
           }),
         },
         probeBudget,
+        signal,
       );
       resourceMetaFromHeader = parseResourceMetadataUrl(probe.headers.get("www-authenticate"));
       const getBudget = remaining(Math.min(stepCap, 2000));
@@ -207,10 +212,14 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
             headers: { Accept: "text/event-stream, application/json" },
           },
           getBudget,
+          signal,
         );
         resourceMetaFromHeader = parseResourceMetadataUrl(getProbe.headers.get("www-authenticate"));
       }
     } catch {
+      if (signal?.aborted) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
       // Continue to well-known fallback discovery
     }
   }
@@ -225,15 +234,21 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
 
   let protectedMeta = null;
   for (const url of [...new Set(prmCandidates)]) {
+    if (signal?.aborted) {
+      throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+    }
     const budget = remaining(stepCap);
     if (budget <= 0) break;
     try {
-      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget);
+      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget, signal);
       if (res.ok && res.json && typeof res.json === "object") {
         protectedMeta = res.json;
         break;
       }
     } catch {
+      if (signal?.aborted) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
       // Try next candidate
     }
   }
@@ -257,10 +272,13 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
 
   let authMeta = null;
   for (const url of [...new Set(asCandidates)]) {
+    if (signal?.aborted) {
+      throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+    }
     const budget = remaining(stepCap);
     if (budget <= 0) break;
     try {
-      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget);
+      const res = await fetchJsonWithTimeout(url, { method: "GET", headers: { Accept: "application/json" } }, budget, signal);
       if (
         res.ok &&
         res.json &&
@@ -271,6 +289,9 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
         break;
       }
     } catch {
+      if (signal?.aborted) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
       // Try next candidate
     }
   }
@@ -301,7 +322,7 @@ export async function discoverOAuthMetadata(serverUrl, timeoutMs = 5000, options
   };
 }
 
-async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutMs = 5000, authOrigin = "") {
+async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutMs = 5000, authOrigin = "", signal = null) {
   if (!registrationEndpoint) {
     throw new OAuthError(
       "OAUTH_NO_DCR",
@@ -326,6 +347,7 @@ async function registerDynamicClient(registrationEndpoint, redirectUri, timeoutM
       }),
     },
     timeoutMs,
+    signal,
   );
   if (!res.ok || !res.json || typeof res.json.client_id !== "string" || !res.json.client_id.trim()) {
     const errMsg = res.json?.error_description || res.json?.error || `HTTP ${res.status}`;
@@ -358,6 +380,9 @@ export class OAuthManager {
     this.onTokenRefreshed = onTokenRefreshed;
     /** @type {Map<string, object>} keyed by server.id */
     this.sessions = new Map();
+    /** @type {Map<string, { httpServer: import("node:http").Server | null, cancelled: boolean }>} */
+    this._starting = new Map();
+    this._disposed = false;
     /** @type {Map<string, Promise<object>>} keyed by normalized serverKey to prevent double refresh */
     this._refreshInFlight = new Map();
     /** @type {ReturnType<typeof setInterval> | null} */
@@ -376,13 +401,31 @@ export class OAuthManager {
 
   async _loadTokens() {
     if (this._cache) return this._cache;
-    try {
-      const text = await readFile(this.tokensPath, "utf8");
-      const parsed = JSON.parse(text);
-      this._cache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      this._cache = {};
+    const retryable = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN", "EMFILE"]);
+    let text;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        text = await readFile(this.tokensPath, "utf8");
+        lastErr = null;
+        break;
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          this._cache = {};
+          return this._cache;
+        }
+        lastErr = err;
+        if (!retryable.has(err?.code) || attempt === 3) break;
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+      }
     }
+    if (lastErr) throw lastErr;
+    if (!text || !text.trim()) {
+      this._cache = {};
+      return this._cache;
+    }
+    const parsed = JSON.parse(text);
+    this._cache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     return this._cache;
   }
 
@@ -519,9 +562,32 @@ export class OAuthManager {
     };
   }
 
-  _cleanupSession(serverId, finalStatus = null, error = null) {
+  _cancelStarting(serverId) {
+    const entry = this._starting.get(serverId);
+    if (!entry) return;
+    entry.cancelled = true;
+    try {
+      entry.abortController?.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    this._starting.delete(serverId);
+    if (entry.httpServer) {
+      try {
+        entry.httpServer.close();
+      } catch {
+        // Ignore close errors
+      }
+      entry.httpServer = null;
+    }
+  }
+
+  _cleanupSession(serverId, finalStatus = null, error = null, expectedSess = null) {
+    if (finalStatus === null) {
+      this._cancelStarting(serverId);
+    }
     const sess = this.sessions.get(serverId);
-    if (!sess) return;
+    if (!sess || (expectedSess && sess !== expectedSess)) return;
     if (finalStatus !== "completed") {
       sess.cancelled = true;
       try {
@@ -626,6 +692,9 @@ export class OAuthManager {
   }
 
   async startLogin(server, timeoutMs = 5000) {
+    if (this._disposed) {
+      throw new OAuthError("OAUTH_DISPOSED", "OAuth manager has been disposed");
+    }
     const url = server?.transport?.url;
     if (!url || (server.transport?.type !== "http" && server.transport?.type !== "sse")) {
       throw new OAuthError(
@@ -635,6 +704,8 @@ export class OAuthManager {
     }
     const serverKey = normalizeOAuthServerKey(url);
     this._cleanupSession(server.id, null);
+    const startEntry = { httpServer: null, cancelled: false, abortController: new AbortController() };
+    this._starting.set(server.id, startEntry);
 
     // 1. Bind ephemeral loopback callback server
     // Bind a loopback callback port while avoiding browser/WHATWG Fetch restricted ports
@@ -642,23 +713,38 @@ export class OAuthManager {
     const unsafePorts = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
     let httpServer = null;
     let port = 0;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const candidate = http.createServer();
-      await new Promise((resolve, reject) => {
-        candidate.once("error", reject);
-        candidate.listen(0, "127.0.0.1", resolve);
-      });
-      const addr = candidate.address();
-      const candidatePort = typeof addr === "object" && addr ? addr.port : 0;
-      if (!unsafePorts.has(candidatePort)) {
-        httpServer = candidate;
-        port = candidatePort;
-        break;
+    try {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (this._disposed || startEntry.cancelled) {
+          throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+        }
+        const candidate = http.createServer();
+        await new Promise((resolve, reject) => {
+          candidate.once("error", reject);
+          candidate.listen(0, "127.0.0.1", resolve);
+        });
+        const addr = candidate.address();
+        const candidatePort = typeof addr === "object" && addr ? addr.port : 0;
+        if (!unsafePorts.has(candidatePort)) {
+          httpServer = candidate;
+          port = candidatePort;
+          break;
+        }
+        await new Promise((resolve) => candidate.close(resolve));
       }
-      await new Promise((resolve) => candidate.close(resolve));
-    }
-    if (!httpServer) {
-      throw new Error("Unable to allocate a browser-safe local OAuth callback port");
+      if (!httpServer) {
+        throw new Error("Unable to allocate a browser-safe local OAuth callback port");
+      }
+      startEntry.httpServer = httpServer;
+      if (this._disposed || startEntry.cancelled) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
+    } catch (err) {
+      if (this._starting.get(server.id) === startEntry) this._starting.delete(server.id);
+      if (httpServer) {
+        try { httpServer.close(); } catch {}
+      }
+      throw err;
     }
     const redirectUri = `http://127.0.0.1:${port}/callback`;
 
@@ -667,16 +753,38 @@ export class OAuthManager {
     const totalDeadline = Date.now() + Math.max(2000, Math.round((Number(timeoutMs) || 5000) * 1.4));
     try {
       const discoveryDeadline = Date.now() + Math.max(1200, Number(timeoutMs) || 5000);
-      meta = await discoverOAuthMetadata(url, timeoutMs, { deadlineMs: Math.min(discoveryDeadline, totalDeadline) });
+      meta = await discoverOAuthMetadata(url, timeoutMs, {
+        deadlineMs: Math.min(discoveryDeadline, totalDeadline),
+        signal: startEntry.abortController.signal,
+      });
+      if (this._disposed || startEntry.cancelled) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
       const dcrTimeout = Math.max(500, totalDeadline - Date.now());
-      client = await registerDynamicClient(meta.registrationEndpoint, redirectUri, dcrTimeout, meta.authOrigin);
+      client = await registerDynamicClient(
+        meta.registrationEndpoint,
+        redirectUri,
+        dcrTimeout,
+        meta.authOrigin,
+        startEntry.abortController.signal,
+      );
+      if (this._disposed || startEntry.cancelled || this._starting.get(server.id) !== startEntry) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
     } catch (err) {
+      if (this._starting.get(server.id) === startEntry) this._starting.delete(server.id);
       try {
         httpServer.close();
       } catch {
         // ignore
       }
+      if (this._disposed || startEntry.cancelled) {
+        throw new OAuthError("OAUTH_CANCELLED", "OAuth login was cancelled");
+      }
       throw err;
+    }
+    if (this._starting.get(server.id) === startEntry) {
+      this._starting.delete(server.id);
     }
 
     const sessionId = randomUUID();
@@ -738,11 +846,22 @@ export class OAuthManager {
           );
           return;
         }
+        const incomingState = reqUrl.searchParams.get("state");
         const errParam = reqUrl.searchParams.get("error");
         const errDesc = reqUrl.searchParams.get("error_description");
+        if (incomingState !== sess.state) {
+          const msg = "Invalid OAuth callback state or missing authorization code";
+          if (!errParam) {
+            this._cleanupSession(server.id, "error", msg, sess);
+          }
+          res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(renderCallbackHtml({ ok: false, title: "Invalid OAuth Callback", detail: msg }));
+          this.onChange?.();
+          return;
+        }
         if (errParam) {
           const msg = errDesc ? `${errParam}: ${errDesc}` : errParam;
-          this._cleanupSession(server.id, "error", msg);
+          this._cleanupSession(server.id, "error", msg, sess);
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
           res.end(
             renderCallbackHtml({
@@ -754,11 +873,10 @@ export class OAuthManager {
           this.onChange?.();
           return;
         }
-        const incomingState = reqUrl.searchParams.get("state");
         const code = reqUrl.searchParams.get("code");
-        if (!code || incomingState !== sess.state) {
+        if (!code) {
           const msg = "Invalid OAuth callback state or missing authorization code";
-          this._cleanupSession(server.id, "error", msg);
+          this._cleanupSession(server.id, "error", msg, sess);
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
           res.end(renderCallbackHtml({ ok: false, title: "Invalid OAuth Callback", detail: msg }));
           this.onChange?.();
@@ -778,7 +896,7 @@ export class OAuthManager {
           );
           return;
         }
-        this._cleanupSession(server.id, "completed", null);
+        this._cleanupSession(server.id, "completed", null, sess);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(
           renderCallbackHtml({
@@ -791,7 +909,7 @@ export class OAuthManager {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (this.sessions.get(server.id) === sess && !sess.cancelled) {
-          this._cleanupSession(server.id, "error", msg);
+          this._cleanupSession(server.id, "error", msg, sess);
         }
         if (!res.headersSent) {
           res.writeHead(sess.cancelled ? 409 : 500, { "Content-Type": "text/html; charset=utf-8" });
@@ -802,8 +920,8 @@ export class OAuthManager {
     });
 
     sess.timer = setTimeout(() => {
-      if (sess.status === "pending") {
-        this._cleanupSession(server.id, "error", "OAuth login timed out waiting for browser callback");
+      if (sess.status === "pending" && this.sessions.get(server.id) === sess) {
+        this._cleanupSession(server.id, "error", "OAuth login timed out waiting for browser callback", sess);
         this.onChange?.();
       }
     }, SESSION_TTL_MS);
@@ -1060,7 +1178,11 @@ export class OAuthManager {
   }
 
   dispose() {
+    this._disposed = true;
     this.stopAutoRefresh();
+    for (const serverId of [...this._starting.keys()]) {
+      this._cancelStarting(serverId);
+    }
     for (const serverId of [...this.sessions.keys()]) {
       this._cleanupSession(serverId, null);
     }

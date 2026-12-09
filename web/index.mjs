@@ -5,12 +5,18 @@
 
 import { mount } from "../page/index.mjs";
 
+function hasTruthyAttr(el, name) {
+  if (!el?.hasAttribute?.(name)) return false;
+  const v = el.getAttribute?.(name);
+  return v === null || v === undefined || String(v).trim().toLowerCase() !== "false";
+}
+
 export function detectColorScheme(doc) {
   const html = doc?.documentElement;
   const body = doc?.body;
   if (
-    body?.hasAttribute?.("data-ds-dark-theme") ||
-    html?.hasAttribute?.("data-ds-dark-theme") ||
+    hasTruthyAttr(body, "data-ds-dark-theme") ||
+    hasTruthyAttr(html, "data-ds-dark-theme") ||
     html?.getAttribute?.("data-theme") === "dark" ||
     body?.getAttribute?.("data-theme") === "dark" ||
     html?.classList?.contains?.("dark") ||
@@ -18,9 +24,23 @@ export function detectColorScheme(doc) {
   ) {
     return "dark";
   }
+  if (
+    body?.getAttribute?.("data-ds-dark-theme") === "false" ||
+    html?.getAttribute?.("data-ds-dark-theme") === "false" ||
+    html?.getAttribute?.("data-theme") === "light" ||
+    body?.getAttribute?.("data-theme") === "light" ||
+    html?.classList?.contains?.("light") ||
+    body?.classList?.contains?.("light")
+  ) {
+    return "light";
+  }
   const win = doc?.defaultView;
-  const scheme = html && win?.getComputedStyle ? win.getComputedStyle(html).colorScheme : "";
-  if (scheme === "dark" || scheme === "light") return scheme;
+  const scheme = String(
+    (html && win?.getComputedStyle ? win.getComputedStyle(html).colorScheme : "") || "",
+  ).toLowerCase();
+  const tokens = scheme.split(/\s+/).filter(Boolean);
+  if (tokens.includes("dark") && !tokens.includes("light")) return "dark";
+  if (tokens.includes("light") && !tokens.includes("dark")) return "light";
   return win?.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
 }
 
@@ -57,8 +77,11 @@ export function decorateSidebar(doc) {
 
   const isOurNavItem = (svg) => {
     for (let el = svg.parentElement, i = 0; el && i < 4; el = el.parentElement, i++) {
-      const label = el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? el.textContent;
-      if (label && TITLES.has(label.trim())) return true;
+      const label =
+        (el.getAttribute?.("aria-label") || "").trim() ||
+        (el.getAttribute?.("title") || "").trim() ||
+        (el.textContent || "").trim();
+      if (label && TITLES.has(label)) return true;
       if (el.tagName === "NAV") break;
     }
     return false;
@@ -66,17 +89,31 @@ export function decorateSidebar(doc) {
 
   let frame = 0;
   const win = doc.defaultView;
+  let observer = null;
+  let observedTarget = null;
+
+  const attachObserver = () => {
+    if (!observer) return;
+    const desiredTarget = doc.querySelector?.("nav") || doc.body;
+    if (!desiredTarget || observedTarget === desiredTarget) return;
+    observer.disconnect();
+    observer.observe(desiredTarget, { childList: true, subtree: true });
+    observedTarget = desiredTarget;
+  };
+
   const scan = () => {
     frame = 0;
-    for (const svg of doc.querySelectorAll(`nav svg[viewBox="0 0 16 16"]:not([${MARK}])`)) {
+    attachObserver();
+    for (const svg of doc.querySelectorAll('nav svg[viewBox="0 0 16 16"]')) {
       if (isDefaultGrid(svg) && isOurNavItem(svg)) {
-        svg.setAttribute(MARK, "");
+        if (!svg.hasAttribute?.(MARK)) svg.setAttribute(MARK, "");
+      } else if (svg.hasAttribute?.(MARK)) {
+        svg.removeAttribute(MARK);
       }
     }
   };
 
   const ObserverCtor = win?.MutationObserver ?? globalThis.MutationObserver;
-  let observer = null;
   if (ObserverCtor) {
     observer = new ObserverCtor(() => {
       if (frame) return;
@@ -86,7 +123,7 @@ export function decorateSidebar(doc) {
         scan();
       }
     });
-    observer.observe(doc.body, { childList: true, subtree: true });
+    attachObserver();
   }
   scan();
 
@@ -108,6 +145,7 @@ export async function activate(api) {
     title: { en: "MCP Hub", "zh-CN": "MCP 中心" },
     placement: "main",
     render(container, panelSignal) {
+      if (panelSignal?.aborted) return () => {};
       const doc = container.ownerDocument ?? globalThis.document;
       const win = doc?.defaultView ?? globalThis.window;
       const schemeListeners = new Set();
@@ -129,13 +167,6 @@ export async function activate(api) {
       };
 
       const panelAbort = new AbortController();
-      const onHostAbort = () => panelAbort.abort();
-      if (panelSignal?.aborted) {
-        panelAbort.abort();
-      } else {
-        panelSignal?.addEventListener?.("abort", onHostAbort, { once: true });
-      }
-
       const ObserverCtor = win?.MutationObserver ?? globalThis.MutationObserver;
       let observer = null;
       if (ObserverCtor) {
@@ -144,7 +175,7 @@ export async function activate(api) {
           if (target) {
             observer.observe(target, {
               attributes: true,
-              attributeFilter: ["data-ds-dark-theme", "data-theme", "class", "lang"],
+              attributeFilter: ["data-ds-dark-theme", "data-theme", "class", "lang", "style"],
             });
           }
         }
@@ -159,6 +190,20 @@ export async function activate(api) {
 
       let disposed = false;
       let unmountFn = null;
+      const cleanup = () => {
+        if (disposed) return;
+        disposed = true;
+        panelAbort.abort();
+        panelSignal?.removeEventListener?.("abort", cleanup);
+        observer?.disconnect();
+        observer = null;
+        schemeListeners.clear();
+        localeListeners.clear();
+        unmountFn?.();
+        unmountFn = null;
+      };
+      panelSignal?.addEventListener?.("abort", cleanup, { once: true });
+
       mount(container, {
         locale,
         colorScheme: scheme,
@@ -186,16 +231,7 @@ export async function activate(api) {
           // Ignore errors after panel unmount/abort
         });
 
-      return () => {
-        disposed = true;
-        panelAbort.abort();
-        panelSignal?.removeEventListener?.("abort", onHostAbort);
-        observer?.disconnect();
-        schemeListeners.clear();
-        localeListeners.clear();
-        unmountFn?.();
-        unmountFn = null;
-      };
+      return cleanup;
     },
   });
 

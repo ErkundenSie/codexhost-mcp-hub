@@ -119,6 +119,7 @@ export function icon(name, size = 14) {
     folderSearch: ["M10 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v3", "M21 16a4 4 0 1 1-8 0 4 4 0 0 1 8 0", "m20 19 2 3"],
     refresh: ["M21 3v6h-6", "M21 9a9 9 0 1 0 .4 5"],
     restore: ["M3 4v7h7", "M3 11a9 9 0 1 1 2.6 6.4", "M12 7v5l3 2"],
+    close: ["M18 6 6 18", "m6 6 12 12"],
   };
   return svgEl("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none",
     stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round",
@@ -126,8 +127,13 @@ export function icon(name, size = 14) {
     (paths[name] || paths.code).map(d => svgEl("path", { d })));
 }
 
+let brandSvgSeq = 0;
+
 /** Vector match for `assets/icon.png` so the in-page brand icon stays consistent with the host plugin icon. */
 export function brandIcon(size = 46) {
+  const seq = ++brandSvgSeq;
+  const bgId = `mh-brand-bg-${seq}`;
+  const glowId = `mh-brand-glow-${seq}`;
   const nodes = [
     [76, 76],
     [180, 76],
@@ -139,12 +145,12 @@ export function brandIcon(size = 46) {
     { width: size, height: size, viewBox: "0 0 256 256", fill: "none", "aria-hidden": "true" },
     [
       svgEl("defs", {}, [
-        svgEl("linearGradient", { id: "mh-brand-bg", x1: "16", y1: "0", x2: "240", y2: "256", gradientUnits: "userSpaceOnUse" }, [
+        svgEl("linearGradient", { id: bgId, x1: "16", y1: "0", x2: "240", y2: "256", gradientUnits: "userSpaceOnUse" }, [
           svgEl("stop", { offset: "0%", "stop-color": "#2563eb" }),
           svgEl("stop", { offset: "100%", "stop-color": "#1e3a8a" }),
         ]),
         svgEl("radialGradient", {
-          id: "mh-brand-glow",
+          id: glowId,
           cx: "0",
           cy: "0",
           r: "1",
@@ -155,8 +161,8 @@ export function brandIcon(size = 46) {
           svgEl("stop", { offset: "100%", "stop-color": "#93c5fd", "stop-opacity": "0" }),
         ]),
       ]),
-      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: "url(#mh-brand-bg)" }),
-      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: "url(#mh-brand-glow)" }),
+      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: `url(#${bgId})` }),
+      svgEl("rect", { x: 0, y: 0, width: 256, height: 256, rx: 58, fill: `url(#${glowId})` }),
       svgEl("rect", { x: 2, y: 2, width: 252, height: 252, rx: 56, stroke: "#ffffff", "stroke-opacity": "0.18", "stroke-width": 4 }),
       svgEl("circle", { cx: 128, cy: 128, r: 74, stroke: "#ffffff", "stroke-opacity": "0.26", "stroke-width": 10 }),
       ...nodes.map(([nx, ny]) =>

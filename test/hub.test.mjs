@@ -6026,7 +6026,10 @@ test("activate() registers handlers without waiting for slow readSettings, handl
   assert.equal(readSettingsCalls, 0, "deferred background init has not blocked activate()");
 
   // Let setTimeout(0) kick off background init so it is mid-flight awaiting slowSettings
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  const waitStart = performance.now();
+  while (readSettingsCalls < 1 && performance.now() - waitStart < 500) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   assert.equal(readSettingsCalls, 1);
 
   // Dispose while readSettings is still pending -> must return promptly (<= 500ms) and not hang
@@ -6523,4 +6526,463 @@ test("CH Web sidebar entry registers main panel, mounts shared UI in web-panel m
   assert.equal(container.children.length, 0, "cleanup unmounts panel DOM cleanly");
   for (const fn of tracked) fn();
   assert.equal(panelDisposed, true);
+});
+
+test("P0/P1 backend: oauthApplyHeader refreshes expired token without serialize deadlock, HubStore refuses corrupted state wipe, and allowOverwrite:false guards duplicates", async (t) => {
+  const { hub, store: hubStore, home, targets } = await createTemporaryHub(t, { enableBuiltinOAuth: true });
+  const claude = targets.get("claude-code");
+  await writeConfig(claude.configPath, createJsonConfig({}));
+
+  let refreshHits = 0;
+  const oauthServer = http.createServer((req, res) => {
+    if (req.url === "/token" && req.method === "POST") {
+      refreshHits++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ access_token: "fresh-token-v2", refresh_token: "rt-v2", expires_in: 3600 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const port = await listenSafePort(oauthServer);
+  t.after(() => new Promise((resolve) => oauthServer.close(resolve)));
+
+  const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+  const ov = await hub.saveServer({
+    name: "remote-oauth",
+    transport: { type: "http", url: mcpUrl, headers: { Authorization: "Bearer stale-token" } },
+    targets: ["claude-code"],
+  });
+  const srv = ov.servers.find((s) => s.name === "remote-oauth");
+  assert.ok(srv);
+
+  // Reject duplicate creation when allowOverwrite: false
+  await assert.rejects(
+    () =>
+      hub.saveServer({
+        name: "remote-oauth",
+        transport: { type: "http", url: mcpUrl },
+        targets: [],
+        allowOverwrite: false,
+      }),
+    /already exists/i,
+  );
+
+  // Seed an expired OAuth token with a refresh token so getValidAccessToken triggers onTokenRefreshed -> propagateRefreshedOAuthToken
+  const tokenKey = `card:${srv.id}`;
+  await mkdir(hubStore.dataDir, { recursive: true });
+  await writeFile(
+    path.join(hubStore.dataDir, "oauth-tokens.json"),
+    JSON.stringify({
+      [tokenKey]: {
+        serverUrl: mcpUrl,
+        serverId: srv.id,
+        accessToken: "expired-token",
+        refreshToken: "rt-v1",
+        tokenType: "Bearer",
+        expiresAt: Date.now() - 60_000,
+        tokenEndpoint: `http://127.0.0.1:${port}/token`,
+        clientId: "cid-1",
+      },
+    }),
+    "utf8",
+  );
+
+  // Fresh controller loads the expired token from disk (simulating token expiry between sessions)
+  const hub2 = createHubController({
+    dataDir: hubStore.dataDir,
+    readSettings: async () => ({ autoBackup: true, enableBuiltinOAuth: true }),
+    home,
+    platform: "win32",
+    watchDebounceMs: 5000,
+  });
+  t.after(() => hub2.dispose());
+
+  // Must resolve quickly without re-entering serialize() and deadlocking
+  const applied = await Promise.race([
+    hub2.oauthApplyHeader({ id: srv.id }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("oauthApplyHeader deadlocked")), 4000)),
+  ]);
+  assert.equal(refreshHits, 1);
+  const updatedSrv = applied.servers.find((s) => s.id === srv.id);
+  assert.equal(updatedSrv.transport.headers.Authorization, "Bearer fresh-token-v2");
+  assert.equal(updatedSrv.oauthHeaderManaged, true);
+
+  // HubStore.load() must throw on corrupted JSON instead of silently wiping state to empty
+  const corruptDir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-corrupt-"));
+  t.after(() => rm(corruptDir, { recursive: true, force: true }));
+  const store = new HubStore(corruptDir);
+  await writeFile(path.join(corruptDir, "hub-state.json"), "{ broken json", "utf8");
+  await assert.rejects(() => store.load(), /JSON|SyntaxError|Expected|Unexpected/i);
+});
+
+test("P1 backend: OAuth callback rejects forged state before ?error= and cancelLogin/dispose clean up in-flight discovery", async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-oauth-guard-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+
+  // 1. Forged state with ?error= must NOT abort active pending session
+  let fastPort = 0;
+  const fastAuth = http.createServer((req, res) => {
+    if (req.url === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: `http://127.0.0.1:${fastPort}`,
+          authorization_endpoint: `http://127.0.0.1:${fastPort}/authorize`,
+          token_endpoint: `http://127.0.0.1:${fastPort}/token`,
+          registration_endpoint: `http://127.0.0.1:${fastPort}/register`,
+        }),
+      );
+      return;
+    }
+    if (req.url === "/register" && req.method === "POST") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ client_id: "test-client" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  fastPort = await listenSafePort(fastAuth);
+  t.after(() => new Promise((resolve) => fastAuth.close(resolve)));
+
+  const oauth = new OAuthManager({ dataDir: tmpDir });
+  t.after(() => oauth.dispose());
+
+  const started = await oauth.startLogin({
+    id: "srv-state",
+    name: "srv-state",
+    transport: { type: "http", url: `http://127.0.0.1:${fastPort}/mcp` },
+  });
+  const authUrlObj = new URL(started.authUrl);
+  const realState = authUrlObj.searchParams.get("state");
+  assert.ok(realState);
+
+  const forgedRes = await fetch(`${started.redirectUri}?error=access_denied&state=forged-state`);
+  assert.equal(forgedRes.status, 400);
+  assert.equal(oauth.getPendingStatus("srv-state").status, "pending", "forged state must not abort pending login");
+
+  const legitErrRes = await fetch(`${started.redirectUri}?error=access_denied&state=${encodeURIComponent(realState)}`);
+  assert.equal(legitErrRes.status, 400);
+  assert.equal(oauth.getPendingStatus("srv-state").status, "error", "matching state error properly terminates login");
+
+  // 2. Cancelling / disposing during in-flight discovery leaves no leaked sessions or starting entries
+  const slowAuth = http.createServer((_req, res) => {
+    const timer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(404);
+        res.end();
+      }
+    }, 2000);
+    res.on("close", () => clearTimeout(timer));
+  });
+  const slowPort = await listenSafePort(slowAuth);
+  t.after(() => new Promise((resolve) => slowAuth.close(resolve)));
+
+  const startPromise = oauth.startLogin(
+    {
+      id: "srv-slow",
+      name: "srv-slow",
+      transport: { type: "http", url: `http://127.0.0.1:${slowPort}/mcp` },
+    },
+    3000,
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  oauth.cancelLogin("srv-slow");
+  await assert.rejects(() => startPromise, /cancel/i);
+  assert.equal(oauth._starting.size, 0);
+  assert.equal(oauth.sessions.has("srv-slow"), false);
+});
+
+test("P1 backend: parser fixes (zcode legacy migration, hermes indentless sequence & comments, dsh scalar quoting, toml multiline) and batch/mass-wipe safety", async (t) => {
+  // 1. zcode-json preserves legacy mcpServers entries on first mutation
+  const zcodeDir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-zcode-"));
+  t.after(() => rm(zcodeDir, { recursive: true, force: true }));
+  const zcodePath = path.join(zcodeDir, "settings.json");
+  await writeFile(
+    zcodePath,
+    JSON.stringify({ theme: "dark", mcpServers: { legacySrv: { command: "npx", args: ["legacy"] } } }, null, 2),
+    "utf8",
+  );
+  const zTarget = { id: "zcode", name: "ZCode", format: "zcode-json", configPath: zcodePath };
+  await applyTargetMutations(
+    zTarget,
+    { newSrv: { enabled: true, transport: { type: "http", url: "https://example.com/new" } } },
+    [],
+  );
+  const zDoc = JSON.parse(await readFile(zcodePath, "utf8"));
+  assert.equal(zDoc.mcpServers, undefined, "legacy mcpServers key migrated cleanly");
+  assert.ok(zDoc.mcp.servers.legacySrv, "legacy server preserved inside mcp.servers");
+  assert.ok(zDoc.mcp.servers.newSrv, "new server added inside mcp.servers");
+
+  // 2. hermes-yaml supports PyYAML indentless sequences and preserves trailing indented comments
+  const hermesIn = [
+    "tags:",
+    "- alpha",
+    "- beta",
+    "mcp_servers:",
+    "  old:",
+    "    command: npx",
+    "  # keep this comment",
+    "next_key: 1",
+    "",
+  ].join("\n");
+  const hermesOut = updateHermesYaml(
+    hermesIn,
+    { demo: { enabled: true, transport: { type: "stdio", command: "node", args: ["srv.js"] } } },
+    [],
+  );
+  assert.match(hermesOut, /tags:\n- alpha\n- beta/);
+  assert.match(hermesOut, /# keep this comment\nnext_key: 1/);
+  const hermesParsed = parseHermesMcpServers(hermesOut);
+  assert.ok(hermesParsed.old && hermesParsed.demo);
+
+  // 3. dsh-yaml quotes ISO dates, hex, octal, and non-js !! tags
+  const dshOut = updateDshCordisYaml(
+    "",
+    {
+      scalars: {
+        enabled: true,
+        transport: {
+          type: "stdio",
+          command: "node",
+          args: ["srv.js"],
+          env: {
+            ISO_DATE: "2026-01-01",
+            HEX_VAL: "0x10",
+            OCT_VAL: "0o77",
+            BANG_STR: "!!str hello",
+          },
+        },
+      },
+    },
+    [],
+  );
+  const dshParsed = parseDshCordisMcpServers(dshOut);
+  assert.deepEqual(dshParsed.scalars.transport.env, {
+    ISO_DATE: "2026-01-01",
+    HEX_VAL: "0x10",
+    OCT_VAL: "0o77",
+    BANG_STR: "!!str hello",
+  });
+
+  // 4. toml parses multiline """ and ''' strings
+  const mlToml = [
+    "[mcp_servers.ml]",
+    'command = "node"',
+    "args = [",
+    '  """',
+    "line1",
+    "line2",
+    '""",',
+    "  '''raw",
+    "text'''",
+    "]",
+  ].join("\n");
+  const mlParsed = parseCodexMcpServers(mlToml);
+  assert.deepEqual(mlParsed.ml.transport.args, ["line1\nline2\n", "raw\ntext"]);
+
+  // 5. batchApplyTargets does not mutate server.targets when target config is corrupted
+  const { hub, targets } = await createTemporaryHub(t);
+  const claude = targets.get("claude-code");
+  await writeConfig(claude.configPath, "{ broken json");
+  const ov0 = await hub.saveServer({
+    name: "srv-batch-safe",
+    transport: { type: "stdio", command: "node", args: ["a.js"] },
+    targets: [],
+  });
+  const srv = ov0.servers.find((s) => s.name === "srv-batch-safe");
+  const batchRes = await hub.batchApplyTargets({ ids: [srv.id], targetIds: ["claude-code"], mode: "add" });
+  assert.equal(batchRes.errorCount, 1);
+  assert.deepEqual(batchRes.overview.servers.find((s) => s.id === srv.id).targets, []);
+
+  // 6. Auto-Sync mass-wipe guard preserves prior baseline instead of overwriting it with empty snapshot
+  const codex = targets.get("codex");
+  const cursor = targets.get("cursor");
+  await writeConfig(
+    cursor.configPath,
+    createJsonConfig({
+      s1: { command: "npx", args: ["-y", "s1"] },
+      s2: { command: "npx", args: ["-y", "s2"] },
+    }),
+  );
+  await writeConfig(codex.configPath, '[mcp_servers.s1]\ncommand = "npx"\nargs = ["-y", "s1"]\n[mcp_servers.s2]\ncommand = "npx"\nargs = ["-y", "s2"]\n');
+  await hub.importFromTarget({ sourceTargetId: "all" });
+  await hub.setAutoSyncConfig({ enabled: true, targetIds: ["cursor", "codex"], syncRemovals: true, scope: "all" });
+  // Wipe all 2 MCPs from cursor -> mass-wipe guard triggers
+  await writeConfig(cursor.configPath, createJsonConfig({}));
+  const wipeRes = await hub.handleWatchedTargetChange("cursor");
+  assert.equal(wipeRes.blocked, "mass-wipe-guard");
+  // Restore only s1 (dropping s2) -> baseline should still be {s1, s2}, so s2 removal propagates instead of treating s1 as a brand new add against an empty baseline
+  await writeConfig(cursor.configPath, createJsonConfig({ s1: { command: "npx", args: ["-y", "s1"] } }));
+  const afterRes = await hub.handleWatchedTargetChange("cursor");
+  assert.equal(afterRes.propagated, 1);
+  const codexAfter = parseCodexMcpServers(await readFile(codex.configPath, "utf8"));
+  assert.ok(codexAfter.s1 && !codexAfter.s2, "preserved baseline detects single removal after transient wipe");
+});
+
+test("P1/P2 frontend & web: theme precedence, aborted render early-exit, safe unmount, IME Escape guard, unique brandIcon IDs, and strict-id dedup", async (t) => {
+  const { installFixtureDom, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const { activate: activateWeb, detectColorScheme } = await import("../web/index.mjs");
+  const { brandIcon } = await import("../page/dom.mjs");
+  const { renderTargetsTab } = await import("../page/tabs/targets.mjs");
+  const { renderAutoSyncTab } = await import("../page/tabs/autosync.mjs");
+  const { createTranslator } = await import("../shared/i18n.mjs");
+
+  // 1. detectColorScheme respects explicit light over dark matchMedia and data-ds-dark-theme="false"
+  const darkOsWin = {
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ colorScheme: "only light" }),
+  };
+  assert.equal(
+    detectColorScheme({
+      documentElement: { getAttribute: (k) => (k === "data-theme" ? "light" : null) },
+      body: { hasAttribute: () => false, getAttribute: () => null },
+      defaultView: darkOsWin,
+    }),
+    "light",
+  );
+  assert.equal(
+    detectColorScheme({
+      documentElement: { hasAttribute: () => false, getAttribute: () => null },
+      body: { hasAttribute: (k) => k === "data-ds-dark-theme", getAttribute: (k) => (k === "data-ds-dark-theme" ? "false" : null) },
+      defaultView: darkOsWin,
+    }),
+    "light",
+  );
+  assert.equal(
+    detectColorScheme({
+      documentElement: { hasAttribute: () => false, getAttribute: () => null },
+      body: { hasAttribute: () => false, getAttribute: () => null },
+      defaultView: darkOsWin,
+    }),
+    "light",
+  );
+
+  // 2. web render with already-aborted signal returns no-op without calling backend
+  let registered = null;
+  let overviewCalls = 0;
+  await activateWeb({
+    panels: { register: (def) => { registered = def; return () => {}; } },
+    backend: {
+      invoke: async (m) => {
+        if (m === "overview") overviewCalls++;
+        return { servers: [], targets: [], features: { oauthEnabled: false } };
+      },
+    },
+  });
+  const abortedCtrl = new AbortController();
+  abortedCtrl.abort();
+  const c0 = new FixtureElement("div");
+  const noopCleanup = registered.render(c0, abortedCtrl.signal);
+  assert.equal(typeof noopCleanup, "function");
+  assert.equal(overviewCalls, 0);
+  assert.equal(c0.children.length, 0);
+
+  // 3. Unique gradient IDs in brandIcon() prevent Light DOM dual-instance collisions
+  const icon1 = brandIcon(44);
+  const icon2 = brandIcon(44);
+  const id1 = icon1.querySelector("linearGradient").getAttribute("id");
+  const id2 = icon2.querySelector("linearGradient").getAttribute("id");
+  assert.notEqual(id1, id2);
+
+  // 4. Safe unmount preserves sibling DOM nodes in a reused container, and IME Escape does not close modal
+  const reusedRoot = new FixtureElement("div");
+  const sibling = new FixtureElement("div");
+  sibling.className = "host-sibling";
+  const ctrl = new AbortController();
+  const unmount = await mount(reusedRoot, {
+    locale: "zh-CN",
+    signal: ctrl.signal,
+    onLocaleChange: () => () => {},
+    onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async () => ({
+        servers: [],
+        targets: [],
+        features: { oauthEnabled: false },
+      }),
+    },
+  });
+  reusedRoot.appendChild(sibling);
+  // Open add modal and dispatch composing Escape -> modal must remain open
+  const addBtn = reusedRoot.querySelector(".mh-btn-primary");
+  await addBtn.fire("click");
+  assert.ok(reusedRoot.querySelector('[role="dialog"]'), "modal opened");
+  const composingEsc = new Event("keydown");
+  Object.assign(composingEsc, { key: "Escape", isComposing: true });
+  window.dispatchEvent(composingEsc);
+  assert.ok(reusedRoot.querySelector('[role="dialog"]'), "composing Escape must not close modal");
+  const realEsc = new Event("keydown");
+  Object.assign(realEsc, { key: "Escape", isComposing: false });
+  window.dispatchEvent(realEsc);
+  assert.equal(reusedRoot.querySelector('[role="dialog"]'), null, "non-composing Escape closes modal");
+  ctrl.abort();
+  unmount();
+  assert.equal(reusedRoot.querySelector(".mh-root"), null);
+  assert.ok(reusedRoot.querySelector(".host-sibling"), "unmount must not wipe host sibling nodes");
+
+  // 5. renderTargetsTab deduplicates strict-id namespaced servers and disables uninstalled target toggles
+  const tr = createTranslator("zh-CN");
+  const strictTg = {
+    id: "antigravity",
+    name: "Antigravity",
+    enabled: false,
+    detected: false,
+    exists: false,
+    namePolicy: "strict-id",
+    format: "mcp-servers-json",
+    configPath: "/tmp/ag.json",
+    nativeServers: [{ name: "scope-demo", transport: { type: "http", url: "https://example.com" } }],
+    nativeCount: 1,
+  };
+  const tgTree = renderTargetsTab({
+    state: {
+      overview: {
+        targets: [strictTg],
+        servers: [{ id: "s1", name: "@scope/demo", enabled: true, transport: { type: "http", url: "https://example.com" }, targets: [], targetStatuses: {} }],
+      },
+      selectedTargetId: "antigravity",
+      showUninstalledTargets: true,
+      applyingServerIds: new Set(),
+      syncing: false,
+    },
+    api: { backend: { invoke: async () => { throw new Error("should not invoke"); } } },
+    t: tr,
+    render: () => {},
+    showToast: () => {},
+    sortedTargets: () => [strictTg],
+  });
+  const cards = tgTree.querySelectorAll(".mh-target-mcp-card");
+  assert.equal(cards.length, 1, "strict-id native server must not duplicate Hub server as unmanaged");
+  assert.equal(cards[0].classList.contains("is-interactive"), false, "uninstalled target card must not be interactive");
+  assert.equal(cards[0].querySelector(".mh-toggle-btn").disabled, true);
+
+  // 6. Auto-Sync tab error rollback invokes ctx.refreshOverview cleanly
+  let refreshCalled = 0;
+  let toastErr = "";
+  const autoState = {
+    overview: {
+      autoSync: { enabled: false, mode: "bidirectional", scope: "existing", syncRemovals: false, targetIds: [], serverIds: [] },
+      targets: [],
+      servers: [],
+      features: { autoSyncEnabled: true },
+    },
+  };
+  const autoTree = renderAutoSyncTab({
+    state: autoState,
+    api: { backend: { invoke: async () => { throw new Error("save failed"); } } },
+    t: tr,
+    render: () => {},
+    refreshOverview: async () => { refreshCalled++; },
+    showToast: (msg, isErr) => { if (isErr) toastErr = msg; },
+    sortedTargets: () => [],
+    managedTargets: () => [],
+  });
+  const autoSwitch = autoTree.querySelector('[role="switch"]');
+  await autoSwitch.fire("click");
+  await autoState._autoSyncQueue;
+  assert.equal(refreshCalled, 1, "Auto-Sync failure calls ctx.refreshOverview for rollback");
+  assert.match(toastErr, /save failed/);
 });

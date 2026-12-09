@@ -2,6 +2,27 @@
 
 本项目记录每个正式版本的主要新增功能、优化与问题修复。
 
+## [v2.7.5] - 2026-12-09
+
+### ✨ CodexHost 侧边栏主面板入口与界面精修
+- **原生侧边栏入口（`web/`）**：支持直接挂载到 CodexHost 左侧导航栏（显示 `MCP 中心` / `MCP Hub`），采用与宿主风格一致的 `1.25px` 镂空线框插头图标，并支持主面板顶部留白适配与实时浅/深色主题、语言同步。
+- **弹窗关闭按钮与双模样式优化**：将居中弹窗右上角关闭按钮升级为无边框 ghost 图标按钮（`18×18`、`stroke-width: 2`），修复已选及深色模式 AI 瓦片的 hover 视觉表现。
+
+### 🛠️ 后端稳定性、OAuth 安全与配置解析加固
+- **消除 OAuth 刷新重入死锁**：`oauthApplyHeader` 在进入串行队列前先完成令牌刷新，`buildOverview` 区分外部与持锁内部调用，杜绝并发刷新/概览保存竞态。
+- **防止状态文件误清空**：`HubStore.load()` 与 `OAuthManager._loadTokens()` 增加瞬态文件锁退避重试，仅在文件不存在或为空时回退空态，避免临时锁或损坏文件被静默覆盖为空；收紧状态与备份文件权限至 `0o600`。
+- **OAuth 回调与中断清理加固**：回调接口先验证 `state` 再处理 `?error=`，防止本地伪造请求终止登录；`cancelLogin()` / `dispose()` 通过 `AbortController` 即时中止发现/DCR 请求并释放临时 loopback 端口。
+- **同步与多格式解析器修复**：
+  - `batchApplyTargets` 在写入成功后再提交 `server.targets` 变更；Auto-Sync `mass-wipe-guard` 熔断时保留原有基线；新建/克隆卡片通过 `allowOverwrite: false` 防止静默覆盖同名同别名服务。
+  - `zcode-json` 首次写入自动迁移旧 `mcpServers`；`hermes-yaml` 兼容 PyYAML 零缩进顶级序列并保留缩进注释；`dsh-yaml` 为 ISO 日期、十六进制/八进制及非 `!!js` 标签加引号；`toml` 支持 `"""` / `'''` 多行字符串解析。
+
+### 🧭 前端生命周期与交互细节修复
+- 修复 CH Web 浅/深色主题优先级（支持 `data-ds-dark-theme="false"`、显式 `light` 与 `only light/dark`）、已 abort 渲染早退、幂等清理与 `<nav>` 精准监听。
+- `mount()` 支持安全卸载（仅移除自身根节点）、暴露 `ctx.refreshOverview` 修复 Auto-Sync 失败回滚、集中管理 Toast 定时器、`brandIcon()` 生成唯一渐变 ID 避免双实例冲突。
+- 全局快捷键屏蔽中文输入法组合态（`isComposing`）误关弹窗；OAuth 轮询与连通探测不覆盖正在编辑的弹窗；`AI 配置` 页按 `strict-id` 名称去重并禁用未安装客户端开关（共 **100 项自动化测试**全部通过）。
+
+---
+
 ## [v2.7.4] - 2026-12-08
 
 ### 🛠️ Codex TOML 重复键修复
