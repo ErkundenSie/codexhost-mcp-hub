@@ -33,8 +33,9 @@
   - **MCP 服务紧凑列表**：支持按「全部 / 需要处理」状态筛选、按协议类型（HTTP / SSE / stdio）过滤与即时搜索；检测到本机未导入配置时提供一键扫描入口；
   - **右侧抽屉式详情**：编辑服务配置与查看连通测试/工具列表均采用右侧滑出抽屉，保持主列表上下文可见；
   - 自动跟随 CodexHost 浅色与深色模式，提供中英文 1:1 双语界面。
-- **🔍 自动扫描 24 个内置 AI 配置目标（主从分栏视图）**
-  在 **AI 配置** 主从分栏界面自动识别已安装的 AI 客户端配置文件（兼容 TOML、DeepSeek Cordis YAML、Hermes YAML、VS Code JSONC、ZCode JSON、Standard JSON、Antigravity JSON、Copilot JSON、OpenCode JSON），左侧列表支持独立滚动并可直接点击 **+ 添加** 自定义 JSON 目标，右侧集中展示检测状态、配置文件路径（支持行内修改与恢复默认）、配置格式与当前托管 MCP（超过 8 项支持展开查看）。
+- **🔍 自动识别 24 个内置 AI 目标与原生配置预览**
+  在 **AI 配置** 中分别识别本机程序入口与配置文件（兼容 TOML、DeepSeek Cordis YAML、Hermes YAML、VS Code JSONC、ZCode JSON、Standard JSON、Antigravity JSON、Copilot JSON、OpenCode JSON），区分「已发现程序 / 仅发现配置 / 手动指定 / 安装状态未确认 / 未检测到程序」。顶部紧凑 AI 选择条提供 **检测** 与 **+ 添加**，下方集中展示当前 AI 的管理开关、配置路径、内容自适应 MCP 小条目及真实原生配置只读预览，支持复制和 **编辑**。
+  - **操作范围清晰**：MCP 条目开关仅写入当前选中的 AI，不顺带应用其他 AI 的待处理变更；编辑原生配置后，可另行确认同步到所选 AI。外部修改配置文件时，仍遵循「自动同步」页的现有策略。
 - **🧭 四模式「添加 MCP」与 MCP 目录入口**
   支持 **粘贴 JSON**（带行号代码编辑器与实时识别预览）、**stdio**、**HTTP / SSE** 与 **本机扫描** 四种录入方式；在「粘贴 JSON」中可直接打开官方 MCP Registry 或 MCP.so 社区目录（按插件语言自动打开中文或英文站），复制配置回来导入时保留已有输入与目标勾选。
 - **🔐 内置 MCP OAuth 2.1 授权与多账户隔离**
@@ -69,10 +70,10 @@
 
 ![连通探测与工具清单抽屉](assets/preview-tools.png)
 
-### AI 配置主从分栏视图
-自动发现本机已安装的客户端并展示格式与 MCP 数量，右侧可查看完整路径、行内修改路径或打开原生配置编辑器：
+### AI 配置：紧凑选择条与配置文件预览
+顶部选择 AI，下方管理当前 AI 的 MCP 并查看真实 JSON/JSONC、TOML 或 YAML 文件。仅展示一条当前路径，匹配规则收在信息图标中；配置预览含行号、复制和「编辑」入口（下图为旧版分栏示意，布局以当前源码为准）：
 
-![AI 配置主从分栏视图](assets/preview-targets.png)
+![AI 配置旧版布局示意](assets/preview-targets.png)
 
 ### 原生配置编辑器（深色模式）
 内置带行号代码编辑器，支持直接编辑 JSON / JSONC / TOML / YAML，保留注释、VS Code `inputs` 与 `${userHome}` 变量，保存后可选同步至其他 AI：
@@ -108,7 +109,7 @@ Bento 布局集中呈现监听状态、同步方向与扩散范围、触发动�
 | **Cursor / Cursor CLI** | `standard-json` (`mcpServers`) | `~/.cursor/mcp.json` |
 | **GitHub Copilot CLI** | `copilot-json` (`mcpServers`) | `~/.copilot/mcp-config.json` |
 | **VS Code** | `vscode-json` (`servers`, JSONC) | Windows: `%APPDATA%\Code\User\mcp.json`<br/>macOS: `~/Library/Application Support/Code/User/mcp.json`<br/>Linux: `~/.config/Code/User/mcp.json` |
-| **CodeBuddy** | `standard-json` (`mcpServers`) | `~/.codebuddy/mcp.json` |
+| **CodeBuddy CLI** | JSONC (`mcpServers`) | 优先 `~/.codebuddy/.mcp.json`；兼容已存在的 `mcp.json` / `~/.codebuddy.json` |
 | **OpenCode** | `opencode-json` (`mcp`) | `~/.config/opencode/opencode.json` |
 | **ZCode** | `zcode-json` (`mcp.servers`) | `~/.zcode/cli/config.json` |
 | **Devin CLI** | `standard-json` (`mcpServers`) | Windows: `%APPDATA%\devin\mcp_config.json`<br/>macOS / Linux: `~/.config/devin/mcp_config.json` |
@@ -116,9 +117,36 @@ Bento 布局集中呈现监听状态、同步方向与扩散范围、触发动�
 | **Gemini CLI** | `standard-json` (`mcpServers`) | `~/.gemini/settings.json` |
 | **Kiro CLI** | `standard-json` (`mcpServers`) | `~/.kiro/settings/mcp.json` |
 | **Kimi Code** | `standard-json` (`mcpServers`) | `~/.kimi/mcp.json` |
-| **WorkBuddy** | `standard-json` (`mcpServers`) | `~/.workbuddy/mcp.json` |
+| **WorkBuddy** | `standard-json` (`mcpServers`) | 明确配置优先；否则按兼容顺序查找候选并确认；全新默认 `~/.workbuddy/mcp.json` |
 | **Qoder** | `standard-json` (`mcpServers`) | `~/.qoder/settings.json` |
 | **Qoder CN** | `standard-json` (`mcpServers`) | `~/.qoder-cn/settings.json` |
+
+### 本机识别与同步参与规则
+
+- **支持列表 ≠ 已安装列表**。配置、认证文件存在只能证明有配置痕迹；卸载残留、从其他机器复制的配置及以前的同步写入都不会单独触发「已发现程序」。
+- **已发现程序默认开启统一管理**：未手动关闭的已发现程序自动进入管理；手动关闭优先并持久保存。管理开关与写入就绪状态分开：路径未确认或发生变化时，管理开关仍开启，但实际写入继续暂停，不自动开启全部 MCP。只读检查 PATH、常见原生/桌面安装目录、npm 启动脚本实际引用文件、部分 Node 版本管理器目录和 CodexHost 自定义启动路径。WorkBuddy 检查桌面程序及其内置 CLI；排除 VS Code 的 `copilot-shim`。不启动任何 AI，不验证登录，也不把连接失败当成未安装。
+- **仅发现配置**：保留查看、原生编辑与扫描导入，默认不进入批量/实时同步目标。便携版、特殊安装或离线 npx 缓存等未覆盖的布局，可以手动开启「参与 MCP 统一管理」。
+- **手动指定**：新增自定义 JSON 目标、覆盖配置路径或手动开启同步，视为用户明确指定，而非宣称程序已安装。同步开关可随时关闭并持久化，优先于自动识别；仅编辑当前 AI 的原生配置仍是明确的本地保存操作。
+- **安装状态未确认**：启动路径损坏、无效或读取受限时保守停用自动同步，既不回退到其他安装，也不宣称未安装。修复后点击 **检测**。探测结果缓存 30 秒，手动检测立即清除缓存。
+
+**与 CodexHost 的关系**：当前 Host 扩展后端的 `harnesses.describe()` 仅提供展示元数据，未公开安装/连接检查接口；本插件不会读取 Host 私有令牌或启动额外 CLI 绕过接口。本次复用同一 Host 数据目录下的 `harness-launch-settings` 路径设置，并对齐部分程序发现规则，但不等同于 Host Adapter 的完整原生协议检查，因此状态使用「已发现程序」，而不是 `ready`。
+
+**升级兼容**：旧版本 `enabledTargets` 曾由配置文件存在性自动派生，不视为新的手动授权；保留所有 MCP 配置和账户归属，但配置残留目标默认停用同步。新版本的显式开关单独保存，后续启动和重新检测不会重置。
+
+### WorkBuddy 与 CodeBuddy CLI 的配置路径
+
+不按国内版/国际版猜测目录。WorkBuddy 使用候选查找与确认机制，CodeBuddy CLI 保留独立的文件读取规则：
+
+- **WorkBuddy 明确路径优先**：目标的手动文件路径 > 插件设置中的 `WorkBuddy 配置目录` > `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR` > 单个已核实存活的本机运行目录 > 上次确认的完整文件路径。明确目录使用该目录下的 `mcp.json`，不因其他目录已有文件而改选。运行标记仅对常见目录做有界扫描；Windows 只对 WorkBuddy 本机生命周期管道做连通检查，立即关闭，不发送请求、命令或凭据。多个活跃目录要求明确选择。
+- **WorkBuddy 候选顺序**：没有上述依据时，依次查找 `~/.workbuddy/mcp.json` → `~/.codebuddy/.mcp.json` → `~/.codebuddy/mcp.json` → `~/.codebuddy.json`，取首个存在的文件。这是插件的兼容候选规则，不代表 WorkBuddy 官方保证读取所有这些文件。包括首项在内，候选文件首次均暂停同步；在 WorkBuddy 中核对后，通过「修改路径」保存确认。全局扫描导入可读取候选但不代表路径确认，也不自动建立其同步绑定；其余文件不合并、不迁移。
+- **首次创建与确认记忆**：全部候选不存在时使用 `~/.workbuddy/mcp.json`，不会因产品地区或包内默认目录而另建配置。确认后的完整文件路径会保存，重启、出现更高优先级候选或原文件暂时缺失时均不静默切换。兼容 CLI 文件支持 JSONC；路径不可读、不是普通文件或配置语法错误时显示错误，不跳到下一候选写入。
+- **CodeBuddy CLI 目标**在其有效目录中选择首个存在的 `.mcp.json`、`mcp.json`，再兼容旧版文件；都不存在才选 `.mcp.json`。支持 JSONC，但不自动合并其他候选文件。`CodeBuddy CLI 配置目录` 设置优先于 `CODEBUDDY_CONFIG_DIR`。手动指定完整文件路径时不再改选其他文件。
+- **Host 环境过滤**：扩展后端可能收不到这些环境变量，且没有公开的应用运行时配置接口。使用特殊目录且未运行 WorkBuddy 时，可在插件设置填写配置目录（不是程序安装目录），或在「AI 配置」直接修改文件路径。本插件不读取系统注册表或私有令牌来绕过接口。
+- **精简路径展示**：AI 详情只展示当前配置文件，开关统一命名为「参与 MCP 统一管理」。匹配规则、路径来源和必要的确认说明收进「配置文件」旁的信息图标，悬浮、键盘聚焦或点击可查看，按 Esc 收起；不再列出旁路文件，程序发现说明收进状态标签提示。文件存在不代表当前会话真正加载或连接成功。
+- **路径变更保护**：发现原有托管绑定属于另一文件时，先暂停目标同步。核对路径后通过「修改路径」保存确认，会解除旧文件的托管绑定但不删除或迁移任何配置文件；随后重新分配需要同步的 MCP。仅导入实际选中的新配置也会重新建立对应绑定。
+- **共享文件保护**：两个已启用目标解析到同一文件时，显示共享提示并阻止同步；保留一个同步参与目标或指定不同路径后继续，避免不同目标的账户、移除或自动同步操作相互覆盖。
+
+依据：[WorkBuddy 桌面 MCP 指南](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide)、[CodeBuddy CLI 文件优先级](https://www.workbuddy.ai/docs/zh/cli/mcp#配置文件位置)、[自定义配置目录](https://www.workbuddy.ai/docs/zh/cli/installation#自定义配置目录)。跨产品候选回退是插件兼容策略，运行实例线索属于本机版本兼容处理，均不代表全部版本/发行布局已验证。
 
 ## 🚀 安装方式
 
@@ -230,10 +258,10 @@ VS Code 的用户级 `mcp.json` 和项目级 `.vscode/mcp.json` 使用 `servers`
 node scripts/pack.mjs
 
 # 运行全部自动化测试
-node --test test/hub.test.mjs
+node --test test/hub.test.mjs test/detection.test.mjs test/target-paths.test.mjs
 ```
 
-测试覆盖 ZIP 结构与 CRC、UI 交互与无障碍回归、TOML/YAML 局部更新、原生配置编辑与确认同步、账户归属迁移、VS Code 路径变量双向转换、自动同步熔断，以及 OAuth 登录、续期与认证头优先级。
+测试覆盖 ZIP 结构与 CRC、UI 交互与无障碍回归、程序/配置状态拆分、残留 npm/VS Code shim、WorkBuddy 自定义安装路径、同步参与开关持久化、TOML/YAML 局部更新、原生配置编辑与确认同步、账户归属迁移、VS Code 路径变量双向转换、自动同步熔断，以及 OAuth 登录、续期与认证头优先级。安装探测测试使用隔离目录，原有同步测试显式注入模拟安装状态，不依赖测试机器是否真的安装 AI。
 
 <details>
 <summary>📂 目录结构</summary>
@@ -272,6 +300,8 @@ codexhost-mcp-hub/
 │   ├── oauth.mjs                 # 纯 Node MCP OAuth 2.1（PKCE + 自动续期 + 多账户隔离）
 │   ├── probe.mjs                 # Streamable HTTP (JSON/SSE) 工具发现与 stdio 路径探测
 │   ├── watcher.mjs               # 父目录级 fs.watch 防抖监听与自写抑制器
+│   ├── detection.mjs             # 程序安装只读探测、Host 启动路径与短时缓存
+│   ├── target-paths.mjs          # WorkBuddy 桌面 / CodeBuddy CLI 有效配置路径解析
 │   ├── toml.mjs                  # Codex / Grok TOML 注释保留型局部更新器
 │   └── store.mjs                 # 中心库持久化、authHints 缓存、日志与备份管理
 ├── scripts/
@@ -279,7 +309,9 @@ codexhost-mcp-hub/
 │   └── pack.mjs                  # 纯 Node ZIP 打包器（CRC32 + Deflate）
 └── test/
     ├── dom-fixture.mjs           # 轻量 DOM 测试夹具
-    └── hub.test.mjs              # 完整单元测试与端到端回归测试套件
+    ├── hub.test.mjs              # 完整单元测试与端到端回归测试套件
+    ├── detection.test.mjs        # 隔离安装探测与同步参与回归测试
+    └── target-paths.test.mjs     # 目录优先级、文件保护、路径确认与共享文件回归
 ```
 
 </details>

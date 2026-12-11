@@ -27,7 +27,7 @@ jobs:
         run: node scripts/pack.mjs
 
       - name: Run automated tests
-        run: node --test test/hub.test.mjs
+        run: node --test test/hub.test.mjs test/detection.test.mjs test/target-paths.test.mjs
 
       - name: Build release notes
         shell: bash

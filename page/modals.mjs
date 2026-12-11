@@ -1397,6 +1397,7 @@ export function renderModal(ctx) {
           });
           if (!res.ok) { m.error = editError(res); return; }
           state.overview = res.overview;
+          ctx.invalidateTargetRawPreview?.();
           if (res.changes.length) {
             state.modal = { type: "confirm-config-sync", sourceName: m.targetName || m.targetId,
               changes: res.changes, targets: res.targets, syncToken: res.syncToken,
@@ -1512,6 +1513,7 @@ export function renderModal(ctx) {
               return;
             }
             state.overview = res.overview;
+            ctx.invalidateTargetRawPreview?.();
             showToast(t("configEditSynced", { count: res.updatedCount }), res.errorCount > 0);
             if (res.errorCount) { m.results = res.results; m.finished = true; }
             else state.modal = null;
@@ -1541,6 +1543,7 @@ export function renderModal(ctx) {
           try {
             const res = await api.backend.invoke("backups/restore", { backupId: m.backup.id });
             state.overview = res.overview;
+            ctx.invalidateTargetRawPreview?.();
             showToast(t("toastRestored", { path: res.restored.configPath }));
             if (state.modal === m) state.modal = null;
           } catch (err) {

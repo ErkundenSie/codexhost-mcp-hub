@@ -110,17 +110,17 @@ export function parseJsonc(text) {
   return JSON.parse(clean);
 }
 
-function parseTargetJson(text, format) {
+function parseTargetJson(text, format, supportsJsonc = false) {
   const trimmed = text.replace(/^\uFEFF/, "").trim();
   if (!trimmed) return {};
-  return format === "vscode-json" ? parseJsonc(trimmed) : JSON.parse(trimmed);
+  return supportsJsonc || format === "vscode-json" ? parseJsonc(trimmed) : JSON.parse(trimmed);
 }
 
 /**
  * Built-in global AI Harness target descriptors.
  * `format`: "standard-json" | "antigravity-json" | "copilot-json" | "opencode-json" | "zcode-json" | "vscode-json" | "codex-toml" | "dsh-cordis-yaml" | "hermes-yaml"
- * `detectFiles`: strict indicator files proving the AI is genuinely installed locally
- * (never match shared parent folders like `~/.gemini` or empty `logs/` dirs).
+ * `detectFiles`: configuration evidence only, never proof of installation.
+ * Program discovery lives in detection.mjs and is independent of MCP config files.
  */
 export function getBuiltinTargets(home = os.homedir(), platform = process.platform) {
   return [
@@ -667,6 +667,7 @@ function serializeJsonEntry(server, format, existingEntry = null) {
  * Read a target config file and return normalized native MCP servers map.
  */
 export async function readTargetConfig(target) {
+  if (target.configPathError) return { exists: false, detected: false, servers: {}, rawText: "", error: target.configPathError };
   const filePath = target.configPath;
   const fileExists = await pathExists(filePath);
   let detected = fileExists;
@@ -778,7 +779,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
 
   // JSON / JSONC formats
   try {
-    const doc = parseTargetJson(rawText, target.format);
+    const doc = parseTargetJson(rawText, target.format, target.supportsJsonc);
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
       return {
         exists: true,
@@ -841,6 +842,7 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
  * Returns `{ nextText, hadOriginal, originalText }`.
  */
 export async function applyTargetMutations(target, upserts, removals) {
+  if (target.configPathError) throw new Error(target.configPathError);
   const filePath = target.configPath;
   const exists = await pathExists(filePath);
   const originalText = exists ? await readFile(filePath, "utf8") : "";
@@ -853,7 +855,7 @@ export async function applyTargetMutations(target, upserts, removals) {
   } else if (target.format === "hermes-yaml") {
     nextText = updateHermesYaml(originalText, upserts, removals);
   } else if (target.format === "zcode-json") {
-    const doc = parseTargetJson(originalText, target.format);
+    const doc = parseTargetJson(originalText, target.format, target.supportsJsonc);
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
       throw new Error(`Refusing to overwrite non-object JSON file: ${filePath}`);
     }
@@ -883,7 +885,7 @@ export async function applyTargetMutations(target, upserts, removals) {
     }
     nextText = JSON.stringify(nextDoc, null, 2) + "\n";
   } else {
-    const doc = parseTargetJson(originalText, target.format);
+    const doc = parseTargetJson(originalText, target.format, target.supportsJsonc);
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
       throw new Error(`Refusing to overwrite non-object JSON file: ${filePath}`);
     }

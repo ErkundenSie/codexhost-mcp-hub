@@ -33,6 +33,19 @@ export async function mount(root, api) {
     showUninstalledTargets: false,
     editingTargetPathId: null,
     editingTargetPathDraft: null,
+    targetRawPreview: {
+      key: "",
+      targetId: null,
+      configPath: null,
+      status: "idle",
+      refreshing: false,
+      exists: false,
+      rawText: "",
+      format: null,
+      configRevision: null,
+      error: null,
+    },
+    targetRawPreviewNonce: 0,
     loading: true,
     syncing: false,
     applyingServerIds: new Set(),
@@ -288,6 +301,77 @@ export async function mount(root, api) {
       state.loading = false;
       render();
     }
+  }
+
+  let disposed = false;
+  let rawPreviewSeq = 0;
+
+  function targetPreviewKey(target) {
+    if (!target) return "";
+    return `${target.id}\0${target.configPath || ""}\0${state.overview?.revision ?? ""}\0${state.targetRawPreviewNonce || 0}`;
+  }
+
+  function invalidateTargetRawPreview() {
+    state.targetRawPreviewNonce = (state.targetRawPreviewNonce || 0) + 1;
+  }
+
+  function ensureTargetRawPreview(target, { force = false } = {}) {
+    if (disposed || api.signal?.aborted || !target) return;
+    if (force) invalidateTargetRawPreview();
+    const key = targetPreviewKey(target);
+    const prev = state.targetRawPreview;
+    if (!force && prev.key === key && prev.status !== "idle") return;
+    const sameSource = prev.targetId === target.id && prev.configPath === target.configPath && prev.status === "ready";
+    const seq = ++rawPreviewSeq;
+    state.targetRawPreview = sameSource
+      ? { ...prev, key, refreshing: true }
+      : {
+          key,
+          targetId: target.id,
+          configPath: target.configPath,
+          status: "loading",
+          refreshing: false,
+          exists: false,
+          rawText: "",
+          format: target.format ?? null,
+          configRevision: null,
+          error: null,
+        };
+    Promise.resolve()
+      .then(() => api.backend.invoke("targets/read-raw", { targetId: target.id }))
+      .then((raw) => {
+        if (disposed || api.signal?.aborted || seq !== rawPreviewSeq || state.selectedTargetId !== target.id) return;
+        const rawText = typeof raw?.rawText === "string" ? raw.rawText : "";
+        state.targetRawPreview = {
+          key,
+          targetId: target.id,
+          configPath: raw?.configPath ?? target.configPath,
+          status: "ready",
+          refreshing: false,
+          exists: Boolean(raw?.exists),
+          rawText,
+          format: raw?.format ?? target.format ?? null,
+          configRevision: raw?.configRevision ?? null,
+          error: raw?.error || null,
+        };
+        render();
+      })
+      .catch((err) => {
+        if (disposed || api.signal?.aborted || seq !== rawPreviewSeq || state.selectedTargetId !== target.id) return;
+        state.targetRawPreview = {
+          key,
+          targetId: target.id,
+          configPath: target.configPath,
+          status: "error",
+          refreshing: false,
+          exists: false,
+          rawText: "",
+          format: target.format ?? null,
+          configRevision: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        render();
+      });
   }
 
   async function refreshBackups() {
@@ -909,6 +993,8 @@ export async function mount(root, api) {
     maybeProbeUncheckedAuthHints,
     copyOAuthLink,
     copyServerJson,
+    ensureTargetRawPreview,
+    invalidateTargetRawPreview,
   };
 
   function captureFocusState() {
@@ -991,7 +1077,7 @@ export async function mount(root, api) {
   }
 
   function render() {
-    if (api.signal.aborted) return;
+    if (disposed || api.signal?.aborted) return;
     const focusInfo = captureFocusState();
     const prevModal = lastRenderedModal;
     if (!prevModal && state.modal) {
@@ -1007,8 +1093,16 @@ export async function mount(root, api) {
 
     let bodyContent;
     if (state.tab === "servers") bodyContent = renderServersTab(ctx);
-    else if (state.tab === "targets") bodyContent = renderTargetsTab(ctx);
-    else if (state.tab === "autosync") bodyContent = renderAutoSyncTab(ctx);
+    else if (state.tab === "targets") {
+      const targetList = sortedTargets();
+      const detectedTargets = targetList.filter(tg => tg.detected || tg.configDetected || tg.exists || tg.manual || tg.custom || tg.overridden || tg.enabled);
+      const selectedTarget = targetList.find(tg => tg.id === state.selectedTargetId) || detectedTargets[0] || targetList[0] || null;
+      if (selectedTarget) {
+        state.selectedTargetId = selectedTarget.id;
+        ensureTargetRawPreview(selectedTarget);
+      }
+      bodyContent = renderTargetsTab(ctx);
+    } else if (state.tab === "autosync") bodyContent = renderAutoSyncTab(ctx);
     else bodyContent = renderProjectAndBackupsTab(ctx);
 
     const shell = el("div", { className: "mh-shell" }, [
@@ -1080,12 +1174,13 @@ export async function mount(root, api) {
       pollInFlight = false;
     }
   }, 2500);
-  api.signal.addEventListener("abort", () => clearInterval(pollTimer), { once: true });
+  api.signal.addEventListener("abort", () => { disposed = true; clearInterval(pollTimer); }, { once: true });
 
   render();
   await refreshOverview(false);
 
   return () => {
+    disposed = true;
     clearInterval(pollTimer);
     clearToastTimers();
     stopAllOAuthPolling();

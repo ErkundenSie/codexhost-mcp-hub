@@ -12,7 +12,7 @@ import { crc32, inflateRawSync } from "node:zlib";
 import { applyTargetMutations, atomicWriteText, getBuiltinTargets, parseJsonc, parseTargetConfigText, readTargetConfig } from "../backend/adapters.mjs";
 import { parseDshCordisMcpServers, updateDshCordisYaml } from "../backend/dsh-yaml.mjs";
 import { parseHermesMcpServers, updateHermesYaml } from "../backend/hermes-yaml.mjs";
-import { activate, createHubController } from "../backend/index.mjs";
+import { activate, createHubController as createRealHubController } from "../backend/index.mjs";
 import { discoverOAuthMetadata, OAuthManager } from "../backend/oauth.mjs";
 import { probeMcpServer } from "../backend/probe.mjs";
 import { HubStore } from "../backend/store.mjs";
@@ -24,6 +24,15 @@ import { detectBuiltinMcp, isCodexhostLoopbackServer, parseMcpJsonInput, resolve
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
+
+// Existing parser/sync fixtures model installed clients without depending on
+// the developer's PATH or starting real agents. Real discovery is covered in
+// detection.test.mjs; installation decisions are explicitly injected here.
+const createHubController = (options) => createRealHubController({
+  environment: {},
+  detectInstallation: async (target) => ({ installed: (await readTargetConfig(target)).detected, source: "test-fixture" }),
+  ...options,
+});
 
 // WHATWG Fetch / undici rejects restricted ports (e.g. 6000) with ERR_UNSAFE_PORT.
 const FETCH_UNSAFE_PORTS = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
@@ -1662,6 +1671,11 @@ for (const applyMode of ["single", "batch", "sync"]) {
       const text = JSON.stringify({ [tg.rootKey]: { context7: { type: "http", url: "https://example.com/context7" } } });
       await writeConfig(tg.configPath, text);
       originals.set(tg.id, text);
+    }
+    // This ownership fixture explicitly reviews WorkBuddy's candidate file;
+    // global import must not silently grant sync consent to an unknown path.
+    if (twelve.some((tg) => tg.id === "workbuddy")) {
+      await hub.setTargetEnabled({ targetId: "workbuddy", enabled: true, configPath: targets.get("workbuddy").configPath });
     }
     const imported = await hub.importFromTarget({ sourceTargetId: "all" });
     const first = imported.overview.servers.find((s) => s.name === "context7");
@@ -4713,22 +4727,24 @@ test("Figma native editor aligns gutter updates and shows actual partial-sync re
   assert.match(tree.querySelector('.mh-hint-box').textContent,/Sync these/);
 });
 
-test("Figma AI split has no ambiguous client switch and formats JSONC correctly; logs use the existing clear API",async(t)=>{
+test("AI top-selector layout has no ambiguous client switch and formats JSONC correctly; logs use the existing clear API",async(t)=>{
   const {installFixtureDom,findButton}=await import('./dom-fixture.mjs');installFixtureDom(t);
   const {renderTargetsTab,targetFormat}=await import('../page/tabs/targets.mjs');const {renderAutoSyncTab}=await import('../page/tabs/autosync.mjs');const {createTranslator}=await import('../shared/i18n.mjs');
   const targets=[{id:'vscode',name:'VS Code',enabled:true,detected:true,format:'vscode-json',nativeServers:[],configPath:'C:/config.json',nativeCount:0}];
   const state={overview:{targets,servers:[],features:{},autoSyncLogs:[{action:'update',status:'synced',mcpName:'jina',destNames:[]}]}};const calls=[];
   const ctx={state,t:createTranslator('zh-CN'),sortedTargets:()=>targets,managedTargets:()=>targets,render:()=>{},showToast:()=>{},api:{backend:{invoke:async(method,args)=>{calls.push(method);return method==='targets/read-raw'?{targetId:args.targetId,rawText:'{"servers":{}}',format:'vscode-json',exists:true}:{};}}}};
-  const clients=renderTargetsTab(ctx);assert.ok(clients.classList.contains('mh-targets-split'));assert.equal(clients.querySelectorAll('[role="switch"]').length,0);assert.equal(targetFormat(targets[0]),'JSONC');
-  assert.ok(clients.classList.contains('is-compact'));assert.ok(clients.querySelector('.mh-clients-list').classList.contains('is-single'));
+  const clients=renderTargetsTab(ctx);assert.ok(clients.classList.contains('mh-targets-layout'));assert.equal(clients.querySelectorAll('[role="switch"]').length,1);assert.equal(clients.querySelector('[role="switch"]').getAttribute('aria-label'),'参与 MCP 统一管理 · VS Code');assert.equal(targetFormat(targets[0]),'JSONC');
+  assert.ok(clients.querySelector('.mh-clients-list').querySelector('.mh-clients-strip'));
   await clients.querySelector('.mh-client-select').fire('click');assert.equal(state.modal,undefined);
-  targets.push({...targets[0],id:'cursor',name:'Cursor'});
-  const pair=renderTargetsTab(ctx);assert.ok(pair.classList.contains('is-compact'));
-  await pair.querySelectorAll('.mh-client-edit')[1].fire('click');
+  targets.push({...targets[0],id:'cursor',name:'Cursor',nativeCount:3});
+  const pair=renderTargetsTab(ctx);
+  await pair.querySelectorAll('.mh-client-select')[1].fire('click');
+  assert.equal(state.selectedTargetId,'cursor');
+  const pairSelected=renderTargetsTab(ctx);
+  await findButton(pairSelected.querySelector('.mh-client-detail'),'编辑').fire('click');
   assert.equal(state.modal.type,'edit-config');assert.equal(state.modal.targetId,'cursor');assert.equal(state.modal.draft,'{"servers":{}}');
   assert.equal(state.selectedTargetId,'cursor');assert.deepEqual(calls,['targets/read-raw']);calls.length=0;
-  targets.push({...targets[0],id:'pi',name:'Pi'});assert.equal(renderTargetsTab(ctx).classList.contains('is-compact'),false);
-  assert.ok(clients.querySelector('.mh-client-edit').querySelector('.mh-client-count'));assert.ok(clients.querySelector('.mh-client-edit').querySelector('svg'));
+  assert.equal(pairSelected.querySelectorAll('.mh-client-select')[1].querySelector('.mh-client-count').textContent,'3');
   assert.equal(clients.querySelectorAll('button').some(button=>button.querySelector('button')),false);
   const sync=renderAutoSyncTab(ctx);assert.match(sync.textContent,/语法损坏/);await findButton(sync,'清空日志').fire('click');assert.deepEqual(calls,['autosync/clear-logs']);assert.deepEqual(state.overview.autoSyncLogs,[]);
   const removeAction=sync.querySelectorAll('.mh-as-action-row')[2];
@@ -5083,7 +5099,7 @@ test("AI targets list all non-builtin MCP toggle cards per client and preserve p
   assert.equal(detail().querySelector(".mh-detail-path").textContent, targets[0].configPath);
 });
 
-test("AI targets custom add and both native edit buttons open their existing dialogs", async (t) => {
+test("AI targets custom add and native edit flow across clients open their existing dialogs", async (t) => {
   const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
   installFixtureDom(t);
   const targets = ["A", "B"].map(id => ({ id, name: `Client ${id}`, detected: true, configPath: `C:/Demo/${id}.json` }));
@@ -5111,9 +5127,14 @@ test("AI targets custom add and both native edit buttons open their existing dia
   await findButton(root.querySelector(".mh-client-detail"), "编辑").fire("click");
   assert.equal(dialog().querySelector("textarea").value, '{"client":"A"}');
   await findButton(dialog(), "取消").fire("click");
-  await root.querySelectorAll(".mh-client-edit")[1].fire("click");
+  await root.querySelectorAll(".mh-client-select")[1].fire("click");
+  await findButton(root.querySelector(".mh-client-detail"), "编辑").fire("click");
   assert.equal(dialog().querySelector("textarea").value, '{"client":"B"}');
-  assert.deepEqual(calls, ["A", "B"].map(targetId => ({ method: "targets/read-raw", args: { targetId } })));
+  assert.deepEqual(
+    calls.filter(c => c.method === "targets/read-raw").map(c => c.args.targetId),
+    ["A", "A", "B", "B"],
+    "reads native preview once per selected AI and re-reads fresh text when opening editor",
+  );
 });
 
 test("Shared header keeps both configuration shortcuts usable across all four modules", async (t) => {
@@ -6111,6 +6132,7 @@ test("UI/UX interactions: target whole-card toggle, inline Enter/Escape shortcut
   assert.deepEqual(tgCalls.map((c) => c.method), ["servers/set-targets", "servers/apply-single"]);
   assert.equal(tgCalls[0].args.id, "srv-a");
   assert.deepEqual(tgCalls[0].args.targets, ["codex"]);
+  assert.deepEqual(tgCalls[1].args, { id: "srv-a", targetIds: ["codex"] }, "per-AI MCP toggle scopes apply-single to the selected AI only");
   let stopped = false;
   tgCalls.length = 0;
   await managedCard.querySelector('[role="switch"]').fire("click", { stopPropagation: () => { stopped = true; } });
@@ -6985,4 +7007,171 @@ test("P1/P2 frontend & web: theme precedence, aborted render early-exit, safe un
   await autoState._autoSyncQueue;
   assert.equal(refreshCalled, 1, "Auto-Sync failure calls ctx.refreshOverview for rollback");
   assert.match(toastErr, /save failed/);
+});
+
+test("applySingleServer with targetIds isolates writes to the selected AI even when another AI has pending changes", async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-target-isolation-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const homeDir = path.join(tmp, "home");
+  const dataDir = path.join(tmp, "data");
+  await mkdir(path.join(homeDir, ".cursor"), { recursive: true });
+  const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+  const claudePath = path.join(homeDir, ".claude.json");
+  await writeFile(cursorPath, JSON.stringify({ mcpServers: { demo: { url: "https://v1.example/mcp" } } }, null, 2), "utf8");
+  await writeFile(claudePath, JSON.stringify({ mcpServers: { demo: { url: "https://v1.example/mcp" } } }, null, 2), "utf8");
+
+  const controller = createHubController({
+    home: homeDir,
+    dataDir,
+    platform: "linux",
+    readSettings: async () => ({ autoBackup: true }),
+  });
+  t.after(() => controller.dispose());
+  const ov0 = await controller.buildOverview();
+  assert.ok(ov0.targets.some((tg) => tg.id === "cursor" && tg.enabled));
+  assert.ok(ov0.targets.some((tg) => tg.id === "claude-code" && tg.enabled));
+  const ovSaved = await controller.saveServer({
+    name: "demo",
+    enabled: true,
+    transport: { type: "http", url: "https://v1.example/mcp" },
+    targets: ["cursor", "claude-code"],
+  });
+  const srv = ovSaved.servers.find((s) => s.name === "demo");
+  assert.ok(srv);
+  await controller.applySingleServer({ id: srv.id });
+
+  // Create a pending update for claude-code (Hub has v2 URL, both files still have v1 URL)
+  await controller.saveServer({
+    id: srv.id,
+    name: "demo",
+    enabled: true,
+    transport: { type: "http", url: "https://v2.example/mcp" },
+    targets: ["cursor", "claude-code"],
+  });
+  const claudeBefore = await readFile(claudePath, "utf8");
+
+  // Disable demo ONLY on cursor and apply with targetIds: ["cursor"]
+  await controller.setServerTargets({ id: srv.id, targets: ["claude-code"], autoEnable: true, enabled: true });
+  const res = await controller.applySingleServer({ id: srv.id, targetIds: ["cursor"] });
+  assert.equal(res.updatedCount, 1);
+  assert.deepEqual(res.results.map((r) => r.targetId), ["cursor"]);
+
+  const cursorAfter = JSON.parse(await readFile(cursorPath, "utf8"));
+  const claudeAfter = await readFile(claudePath, "utf8");
+  assert.equal(cursorAfter.mcpServers.demo, undefined, "selected AI (cursor) must have demo removed");
+  assert.equal(claudeAfter, claudeBefore, "other AI (claude-code) file must remain completely untouched despite pending v2 change");
+});
+
+test("AI target native config preview handles async race conditions, error clearing, caching, refresh, safe textContent, and unmount", async (t) => {
+  const { installFixtureDom, findButton, FixtureElement } = await import("./dom-fixture.mjs");
+  installFixtureDom(t);
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const targets = [
+    { id: "cursor", name: "Alpha Cursor", installed: true, detected: true, enabled: true, managementEnabled: true, format: "mcp-servers-json", configPath: "C:/Demo/cursor.json", nativeServers: [] },
+    { id: "codex", name: "Beta Codex", installed: true, detected: true, enabled: true, managementEnabled: true, format: "codex-toml", configPath: "C:/Demo/codex.toml", nativeServers: [] },
+    { id: "broken", name: "ZBrokenAI", installed: true, detected: true, enabled: true, managementEnabled: true, format: "mcp-servers-json", configPath: "C:/Demo/broken.json", nativeServers: [] },
+  ];
+  let rev = 1;
+  const readCalls = [];
+  const pendingByTarget = new Map();
+  let nextRawForCursor = '{"mcpServers":{"x":{"cmd":"<script>alert(1)</script>"}}}';
+
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "zh-CN",
+    signal: abort.signal,
+    onLocaleChange: () => () => {},
+    onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async (method, args) => {
+        if (method === "overview") return { revision: rev, targets, servers: [] };
+        if (method === "targets/read-raw") {
+          readCalls.push(args.targetId);
+          if (pendingByTarget.has(args.targetId)) {
+            const d = pendingByTarget.get(args.targetId);
+            pendingByTarget.delete(args.targetId);
+            return d.promise;
+          }
+          if (args.targetId === "cursor") {
+            return { targetId: "cursor", targetName: "Cursor / Cursor CLI", configPath: targets[0].configPath, format: "mcp-servers-json", exists: true, rawText: nextRawForCursor, configRevision: `rev-${rev}` };
+          }
+          if (args.targetId === "codex") {
+            return { targetId: "codex", targetName: "Codex", configPath: targets[1].configPath, format: "codex-toml", exists: true, rawText: '[mcp_servers.demo]\nurl = "https://example.com"', configRevision: "codex-1" };
+          }
+          throw new Error("EACCES permission denied");
+        }
+        if (method === "targets/save-raw") {
+          nextRawForCursor = args.rawText;
+          rev++;
+          return { ok: true, saved: true, changes: [], targets: [], syncToken: null, overview: { revision: rev, targets, servers: [] } };
+        }
+        return { revision: rev, targets, servers: [] };
+      },
+    },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+
+  // 1. Switch to AI tab with a slow response for cursor, then immediately switch to codex
+  const slowCursor = deferred();
+  pendingByTarget.set("cursor", slowCursor);
+  await findButton(root, "AI 配置").fire("click");
+  assert.equal(root.querySelector(".mh-target-mcp-title").textContent, "MCP 服务");
+  assert.equal(root.querySelector(".mh-target-mcp-scope").textContent, "仅切换当前 AI");
+  assert.equal(root.querySelectorAll(".mh-detail-path").length, 1, "config path is shown only once");
+  assert.match(root.querySelector(".mh-target-raw-box").textContent, /正在读取配置文件/);
+
+  await root.querySelectorAll(".mh-client-select")[1].fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(root.querySelector(".mh-target-raw-code").textContent, /\[mcp_servers\.demo\]/);
+
+  // Late response from cursor must NOT overwrite codex preview
+  slowCursor.resolve({ targetId: "cursor", configPath: targets[0].configPath, exists: true, rawText: '{"stale":"cursor"}' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(root.querySelector(".mh-target-raw-code").textContent, /\[mcp_servers\.demo\]/, "late response from A must never overwrite selected B");
+
+  // 2. Switching to a failing target clears B's old text and displays error
+  await root.querySelectorAll(".mh-client-select")[2].fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(root.querySelector(".mh-target-raw-code"), null, "error state must not keep previous AI text");
+  const errState = root.querySelector(".mh-target-raw-state");
+  assert.ok(errState && errState.classList.contains("is-error"));
+  assert.match(errState.textContent, /EACCES permission denied/);
+
+  // 3. Switch back to cursor: renders safe literal textContent and caches without redundant refetches on re-render
+  await root.querySelectorAll(".mh-client-select")[0].fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const codeNode = root.querySelector(".mh-target-raw-code");
+  assert.ok(codeNode);
+  assert.match(codeNode.textContent, /<script>alert\(1\)<\/script>/);
+  assert.equal(codeNode.querySelector("script"), null, "raw config text must be rendered via safe textContent");
+  const readsBeforeRerender = readCalls.length;
+  await root.querySelector(".mh-path-help-button").fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readCalls.length, readsBeforeRerender, "unrelated re-renders must not refetch targets/read-raw");
+
+  // 4. Saving native config via modal refreshes the read-only preview
+  await findButton(root.querySelector(".mh-client-detail"), "编辑").fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const dlg = root.querySelector('[role="dialog"]');
+  const ta = dlg.querySelector("textarea");
+  ta.value = '{"mcpServers":{"updated":{"url":"https://updated.example"}}}';
+  await ta.fire("input");
+  await findButton(dlg, "保存").fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(root.querySelector(".mh-target-raw-code").textContent, /https:\/\/updated\.example/, "preview must refresh after native config save");
+
+  // 5. Unmount while a read-raw request is in flight does not throw or touch DOM
+  const inflight = deferred();
+  pendingByTarget.set("codex", inflight);
+  await root.querySelectorAll(".mh-client-select")[1].fire("click");
+  unmount();
+  abort.abort();
+  inflight.resolve({ targetId: "codex", configPath: targets[1].configPath, exists: true, rawText: "after-unmount" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(root.querySelector(".mh-target-raw-code"), null, "unmounted root must not receive late preview DOM updates");
 });

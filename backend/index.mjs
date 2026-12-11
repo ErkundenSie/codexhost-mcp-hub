@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { realpath } from "node:fs/promises";
 import {
   detectBuiltinMcp,
   detectVscodeInputPlaceholders,
@@ -28,6 +29,8 @@ import {
   supportsNativeDisable,
 } from "./adapters.mjs";
 import { configEditError, configRevision, diffConfigServers, planConfigEditTarget, sameNativeServer } from "./config-edit.mjs";
+import { createInstallationDetector } from "./detection.mjs";
+import { createTargetPathResolver } from "./target-paths.mjs";
 import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthError, OAuthManager } from "./oauth.mjs";
 import { probeMcpServer } from "./probe.mjs";
 import { HubStore, normalizeAutoSyncConfig } from "./store.mjs";
@@ -40,11 +43,19 @@ export function createHubController({
   readSettings,
   home = os.homedir(),
   platform = process.platform,
+  environment = process.env,
+  detectInstallation = createInstallationDetector({ home, platform, environment,
+    hostDataDir: path.basename(path.dirname(dataDir)) === "host-extension-data"
+      ? path.dirname(path.dirname(dataDir)) : path.join(home, ".codexhost") }),
+  resolveTargetPath = createTargetPathResolver({ home, platform, environment }),
   watchDebounceMs = 750,
   oauthRefreshIntervalMs = 60_000,
   oauthRefreshThresholdMs = 5 * 60_000,
 }) {
   const store = new HubStore(dataDir);
+  const resolvedTargetsById = new Map();
+  let targetPathsChanged = false;
+  const pathKey = (value) => platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
   let mutex = Promise.resolve();
   const pendingConfigEdits = new Map();
   const serialize = (fn) => {
@@ -92,6 +103,7 @@ export function createHubController({
   });
 
   let lastKnownFeatures = { autoSyncEnabled: null, oauthEnabled: null };
+  let lastPathSettingsSignature = null;
   let backgroundInitialized = false;
   let backgroundInitRequested = false;
   let backgroundInitPromise = null;
@@ -101,6 +113,14 @@ export function createHubController({
 
   async function readFeatureFlags() {
     const settings = (await readSettings()) ?? {};
+    const pathSettingsSignature = JSON.stringify([settings.workbuddyConfigDir || "", settings.codebuddyConfigDir || ""]);
+    if (lastPathSettingsSignature !== null && pathSettingsSignature !== lastPathSettingsSignature) {
+      revision++;
+      targetPathsChanged = true;
+      baselineByTarget.delete("workbuddy");
+      baselineByTarget.delete("codebuddy");
+    }
+    lastPathSettingsSignature = pathSettingsSignature;
     return {
       autoSyncEnabled: settings.enableAutoSync !== false,
       oauthEnabled: settings.enableBuiltinOAuth !== false,
@@ -181,6 +201,7 @@ export function createHubController({
   }
 
   async function writeTargetSafe(target, upserts, removals) {
+    if (target.configPathError || target.requiresPathConfirmation) throw new Error(target.configPathError || "Confirm the changed configuration path before syncing");
     watcher.markSelfWrite(target.id, 1800);
     const res = await applyTargetMutations(target, upserts, removals);
     await refreshBaselineForTarget(target);
@@ -225,12 +246,21 @@ export function createHubController({
     watcher.setTargets(toWatch);
   }
 
-  function resolveTargets(state) {
-    const builtins = getBuiltinTargets(home, platform).map((t) => ({
+  async function resolveTargets(state) {
+    const settings = (await readSettings()) || {};
+    const builtins = await Promise.all(getBuiltinTargets(home, platform).map(async (t) => {
+      const descriptor = {
       ...t,
       custom: false,
       configPath: state.targetPathOverrides[t.id] || t.defaultPath,
       overridden: Boolean(state.targetPathOverrides[t.id]),
+      };
+      const resolved = await resolveTargetPath(descriptor, { settings, confirmedConfigPath: state.targetConfigPaths?.[t.id] });
+      const previous = state.targetConfigPaths?.[t.id] || state.targetPathOverrides[t.id] || t.defaultPath;
+      const hasClaims = (state.managedKeysByTarget[t.id] || []).length > 0 ||
+        Object.keys(state.managedOwnersByTarget?.[t.id] || {}).length > 0 || state.servers.some((s) => s.targets?.includes(t.id));
+      const bindingsPathChanged = Boolean(hasClaims && pathKey(previous) !== pathKey(resolved.configPath));
+      return { ...resolved, bindingsPathChanged, requiresPathConfirmation: Boolean(resolved.configPathNeedsConfirmation || bindingsPathChanged) };
     }));
     const customs = (state.customTargets ?? []).map((c) => ({
       id: c.id,
@@ -244,13 +274,24 @@ export function createHubController({
       overridden: false,
       detectFiles: [c.configPath],
     }));
-    return [...builtins, ...customs];
+    const all = [...builtins, ...customs];
+    for (const target of all) {
+      const previous = resolvedTargetsById.get(target.id);
+      if (previous && pathKey(previous.configPath) !== pathKey(target.configPath)) {
+        baselineByTarget.delete(target.id);
+        targetPathsChanged = true;
+      }
+      resolvedTargetsById.set(target.id, target);
+    }
+    return all;
   }
 
-  function resolveEnabledTargetSet(_state, scanned) {
-    // Whatever is detected locally (or custom/path-overridden) is automatically active.
+  function resolveEnabledTargetSet(state, scanned) {
+    // Old enabledTargets values were derived from config existence; never migrate
+    // those into explicit consent. New per-target overrides preserve user choices.
     return new Set(
-      scanned.filter((t) => t.exists || t.detected || t.custom || t.overridden).map((t) => t.id),
+      scanned.filter((t) => typeof state.targetEnabledOverrides?.[t.id] === "boolean"
+        ? state.targetEnabledOverrides[t.id] : t.installed || t.custom || t.overridden).map((t) => t.id),
     );
   }
 
@@ -268,10 +309,16 @@ export function createHubController({
   }
 
   async function scanTargets(state) {
-    const targets = resolveTargets(state);
+    const targets = await resolveTargets(state);
     const scanned = await Promise.all(
       targets.map(async (target) => {
-        const result = await readTargetConfig(target);
+        const [result, installation] = await Promise.all([
+          readTargetConfig(target),
+          Promise.resolve().then(() => target.custom ? { installed: false } : detectInstallation(target))
+            .catch(() => ({ installed: false, status: "unknown" })),
+        ]);
+        const installed = installation?.installed === true;
+        const manual = Boolean(target.custom || target.overridden || state.targetEnabledOverrides?.[target.id] === true);
         const managedKeys = state.managedKeysByTarget[target.id] ?? [];
         const nativeList = Object.values(result.servers).map((s) => {
           const builtin = detectBuiltinMcp(s.name, s.transport);
@@ -294,11 +341,25 @@ export function createHubController({
           rootKey: target.rootKey,
           defaultPath: target.defaultPath,
           configPath: target.configPath,
+          supportsJsonc: target.supportsJsonc === true,
+          configPathSource: target.configPathSource || (target.custom ? "user-path" : "default"),
+          configPathVariable: target.configPathVariable || null,
+          configProfile: target.configProfile || null,
+          alternateConfigPaths: target.alternateConfigPaths || [],
+          requiresPathConfirmation: target.requiresPathConfirmation === true,
+          bindingsPathChanged: target.bindingsPathChanged === true,
           custom: target.custom,
           overridden: target.overridden,
           exists: result.exists,
-          detected: result.detected,
-          error: result.error,
+          detected: installed,
+          installed,
+          configDetected: result.detected,
+          manual,
+          installationStatus: installed ? "installed" : manual ? "manual"
+            : installation?.status === "unknown" ? "unknown" : result.detected ? "config-only" : "not-detected",
+          detectionSource: installation?.source || "local",
+          executablePath: installation?.executablePath || null,
+          error: target.configPathError || result.error,
           nativeCount: nativeList.length,
           nativeServers: nativeList,
           managedKeys,
@@ -306,10 +367,30 @@ export function createHubController({
       }),
     );
     const enabledSet = resolveEnabledTargetSet(state, scanned);
-    return scanned.map((t) => ({
+    const active = scanned.map((t) => ({
       ...t,
-      enabled: enabledSet.has(t.id),
+      managementEnabled: enabledSet.has(t.id),
+      enabled: enabledSet.has(t.id) && !t.requiresPathConfirmation,
     }));
+    const groups = new Map();
+    for (const t of active) {
+      let canonical = t.configPath;
+      try { canonical = await realpath(t.configPath); }
+      catch (err) { if (!["ENOENT", "ENOTDIR"].includes(err.code)) t.error ||= "Configuration path could not be resolved"; }
+      const key = pathKey(canonical);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(t);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const conflict = group.filter((t) => t.enabled).length > 1;
+      for (const t of group) {
+        t.sharedConfigTargets = group.filter((other) => other.id !== t.id).map((other) => ({ id: other.id, name: other.name }));
+        t.sharedConfigConflict = conflict;
+        if (conflict) t.error ||= "Multiple enabled AI targets share this configuration file. Keep only one sync participant or choose separate paths.";
+      }
+    }
+    return active;
   }
 
   function isProtectedBuiltinForTarget(native, targetId) {
@@ -431,12 +512,32 @@ export function createHubController({
   }
 
   function setManagedOwner(state, targetId, serverName, serverId) {
+    const target = resolvedTargetsById.get(targetId);
+    if (target?.requiresPathConfirmation) throw new Error("Confirm the changed configuration path before managing this target");
+    if (target) {
+      state.targetConfigPaths ??= {};
+      state.targetConfigPaths[targetId] = target.configPath;
+    }
     state.managedOwnersByTarget ??= {};
     state.managedOwnersByTarget[targetId] ??= {};
     state.managedOwnersByTarget[targetId][serverName] = serverId;
     const set = new Set(state.managedKeysByTarget[targetId] ?? []);
     set.add(serverName);
     state.managedKeysByTarget[targetId] = [...set];
+  }
+
+  function acceptTargetConfigPath(state, target) {
+    // Ownership belongs to a file, not merely an AI name. Never carry removal
+    // authority or account claims from the old file into a newly resolved one.
+    if (target.bindingsPathChanged) {
+      delete state.managedKeysByTarget[target.id];
+      delete state.managedOwnersByTarget[target.id];
+      for (const server of state.servers) server.targets = (server.targets || []).filter((id) => id !== target.id);
+      baselineByTarget.delete(target.id);
+    }
+    state.targetConfigPaths ??= {};
+    state.targetConfigPaths[target.id] = target.configPath;
+    target.requiresPathConfirmation = false;
   }
 
   function clearManagedOwner(state, targetId, serverName) {
@@ -580,6 +681,10 @@ export function createHubController({
       await oauth.migrateLegacyTokens(state.servers);
     }
     let targets = await scanTargets(state);
+    if (backgroundInitialized && targetPathsChanged) {
+      await syncWatchers(state, targets, autoSyncEnabled);
+      targetPathsChanged = false;
+    }
     if (backgroundInitialized) {
       if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
         const persistReconcile = async () => {
@@ -899,14 +1004,17 @@ export function createHubController({
     });
   }
 
-  async function applySingleServer({ id }) {
+  async function applySingleServer({ id, targetIds } = {}) {
     return serialize(async () => {
       const state = await store.load();
       const server = state.servers.find((s) => s.id === id);
       if (!server) throw new Error("Server not found");
+      const targetIdSet = Array.isArray(targetIds)
+        ? new Set(targetIds.map((x) => String(x).trim()).filter(Boolean))
+        : null;
       const settings = await readSettings();
       const autoBackup = settings.autoBackup !== false;
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
       const scanById = new Map(scanned.map((s) => [s.id, s]));
 
@@ -914,6 +1022,7 @@ export function createHubController({
       let updatedCount = 0;
 
       for (const target of targets) {
+        if (targetIdSet && !targetIdSet.has(target.id)) continue;
         const targetScan = scanById.get(target.id);
         if (!targetScan || !targetScan.enabled) continue;
 
@@ -1064,7 +1173,7 @@ export function createHubController({
       const selectedServers = state.servers.filter((s) => idSet.has(s.id));
       const settings = await readSettings();
       const autoBackup = settings.autoBackup !== false;
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
       const scanById = new Map(scanned.map((s) => [s.id, s]));
       const targetIdSet = new Set(cleanTargets);
@@ -1078,7 +1187,7 @@ export function createHubController({
       for (const target of targets) {
         if (!targetIdSet.has(target.id)) continue;
         const targetScan = scanById.get(target.id);
-        if (!targetScan) continue;
+        if (!targetScan || !targetScan.enabled) continue;
 
         const nativeByName = new Map(targetScan.nativeServers.map((ns) => [ns.name, ns]));
         const upserts = {};
@@ -1378,10 +1487,15 @@ export function createHubController({
           if (filterVariants && !filterVariants.has(sigKey)) continue;
           if (filterNames && !filterNames.has(native.name)) continue;
           if (processedVariants.has(sigKey)) continue;
+          if (src.requiresPathConfirmation && src.configPathSource !== "candidate-file") {
+            acceptTargetConfigPath(state, resolvedTargetsById.get(src.id));
+            src.requiresPathConfirmation = false;
+          }
           processedVariants.add(sigKey);
 
           const isLoopback = isCodexhostLoopbackServer(native.name, native.transport);
-          const presentIds = actualPresence.get(sigKey) ?? [src.id];
+          const presentIds = (actualPresence.get(sigKey) ?? [src.id])
+            .filter((id) => !scanned.find((t) => t.id === id)?.requiresPathConfirmation);
           const effectiveTargets =
             isLoopback && skipLoopback
               ? presentIds
@@ -1478,7 +1592,7 @@ export function createHubController({
     const scanned = await scanTargets(state);
     const idFilter = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
     const diffs = scanned
-      .filter((t) => (idFilter ? idFilter.has(t.id) : t.enabled))
+      .filter((t) => t.enabled && (!idFilter || idFilter.has(t.id)))
       .map((t) => {
         const { desired: _omit, ...publicDiff } = computeTargetDiff(state, t, Boolean(idFilter));
         return publicDiff;
@@ -1491,7 +1605,7 @@ export function createHubController({
       const state = await store.load();
       const settings = await readSettings();
       const autoBackup = settings.autoBackup !== false;
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
       const scanById = new Map(scanned.map((s) => [s.id, s]));
       const idFilter = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
@@ -1502,7 +1616,7 @@ export function createHubController({
       for (const target of targets) {
         const targetScan = scanById.get(target.id);
         if (!targetScan) continue;
-        if (idFilter ? !idFilter.has(target.id) : !targetScan.enabled) continue;
+        if (!targetScan.enabled || (idFilter && !idFilter.has(target.id))) continue;
 
         const diff = computeTargetDiff(state, targetScan, Boolean(idFilter));
         if (targetScan.error) {
@@ -1568,32 +1682,58 @@ export function createHubController({
     });
   }
 
-  async function setTargetEnabled({ targetId, enabled, targetIds }) {
+  async function setTargetEnabled({ targetId, enabled, targetIds, configPath }) {
     return serialize(async () => {
       const state = await store.load();
+      const descriptors = await resolveTargets(state);
+      const knownIds = new Set(descriptors.map((t) => t.id));
+      state.targetEnabledOverrides ??= {};
       if (Array.isArray(targetIds)) {
-        state.enabledTargets = [...new Set(targetIds.map((x) => String(x).trim()).filter(Boolean))];
+        const selected = new Set(targetIds);
+        if (targetIds.some((id) => !knownIds.has(id))) throw new Error("Target not found");
+        if (descriptors.some((t) => selected.has(t.id) && (t.requiresPathConfirmation || t.configPathError))) throw new Error("Confirm the changed configuration path for each AI before enabling sync");
+        for (const id of knownIds) state.targetEnabledOverrides[id] = selected.has(id);
       } else if (targetId) {
-        const scanned = await scanTargets(state);
-        const current = resolveEnabledTargetSet(state, scanned);
-        if (enabled) current.add(targetId);
-        else current.delete(targetId);
-        state.enabledTargets = [...current];
+        if (!knownIds.has(targetId)) throw new Error("Target not found");
+        if (typeof enabled !== "boolean") throw new Error("Expected a boolean enabled value");
+        const target = descriptors.find((t) => t.id === targetId);
+        if (enabled && target.configPathError) throw new Error(target.configPathError);
+        if (enabled && target.requiresPathConfirmation) {
+          if (typeof configPath !== "string" || pathKey(configPath) !== pathKey(target.configPath)) throw new Error("Configuration path changed; review it before enabling sync");
+          acceptTargetConfigPath(state, target);
+        }
+        state.targetEnabledOverrides[targetId] = enabled;
       }
       await store.save(state);
+      revision++;
+      await syncWatchers(state, await scanTargets(state));
       return buildOverview({ locked: true });
     });
+  }
+
+  async function refreshDetection() {
+    detectInstallation.invalidate?.();
+    revision++;
+    return buildOverview();
   }
 
   async function setTargetPath({ targetId, configPath }) {
     return serialize(async () => {
       const state = await store.load();
+      const before = (await resolveTargets(state)).find((t) => t.id === targetId);
+      if (!before) throw new Error("Target not found");
       const trimmed = String(configPath ?? "").trim();
+      if (trimmed && !path.isAbsolute(trimmed)) throw new Error("Expected an absolute configuration path");
       if (!trimmed) {
         delete state.targetPathOverrides[targetId];
       } else {
         state.targetPathOverrides[targetId] = trimmed;
       }
+      const target = (await resolveTargets(state)).find((t) => t.id === targetId);
+      if (target.configPathError) throw new Error(target.configPathError);
+      target.bindingsPathChanged ||= pathKey(before.configPath) !== pathKey(target.configPath);
+      target.requiresPathConfirmation ||= pathKey(before.configPath) !== pathKey(target.configPath);
+      acceptTargetConfigPath(state, target);
       await store.save(state);
       baselineByTarget.delete(targetId);
       const scanned = await scanTargets(state);
@@ -1612,7 +1752,7 @@ export function createHubController({
       }
       const state = await store.load();
       const id = `custom-${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || randomUUID().slice(0, 6)}`;
-      if (resolveTargets(state).some((t) => t.id === id)) {
+      if ((await resolveTargets(state)).some((t) => t.id === id)) {
         throw new Error(`Target ID "${id}" already exists`);
       }
       state.customTargets.push({ id, name: cleanName, configPath: cleanPath, rootKey: cleanKey });
@@ -1636,6 +1776,8 @@ export function createHubController({
       delete state.managedKeysByTarget[targetId];
       delete state.managedOwnersByTarget[targetId];
       delete state.targetPathOverrides[targetId];
+      delete state.targetEnabledOverrides?.[targetId];
+      delete state.targetConfigPaths?.[targetId];
       baselineByTarget.delete(targetId);
       for (const s of state.servers) {
         s.targets = (s.targets ?? []).filter((id) => id !== targetId);
@@ -1888,7 +2030,7 @@ export function createHubController({
   async function restoreBackup({ backupId }) {
     return serialize(async () => {
       const state = await store.load();
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const meta = await store.restoreBackup(backupId, {
         beforeRestore: ({ targetId }) => {
           if (targets.some((t) => t.id === targetId)) {
@@ -1916,11 +2058,12 @@ export function createHubController({
       const cfg = resolveAutoSyncView(state, scanned, autoSyncEnabled);
       if (!cfg.enabled) return { propagated: 0 };
 
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const targetById = new Map(targets.map((t) => [t.id, t]));
       const scanById = new Map(scanned.map((t) => [t.id, t]));
       const sourceTarget = targetById.get(sourceTargetId);
       if (!sourceTarget) return { propagated: 0 };
+      if (!scanById.get(sourceTargetId)?.enabled || scanById.get(sourceTargetId)?.sharedConfigConflict) return { propagated: 0, blocked: "target-unavailable" };
 
       const fresh = await readTargetConfig(sourceTarget);
       if (fresh.error) {
@@ -2289,7 +2432,7 @@ export function createHubController({
 
   async function readTargetRaw({ targetId }) {
     const state = await store.load();
-    const target = resolveTargets(state).find((t) => t.id === targetId);
+    const target = (await resolveTargets(state)).find((t) => t.id === targetId);
     if (!target) throw new Error("Target not found");
     const res = await readTargetConfig(target);
     return {
@@ -2297,6 +2440,7 @@ export function createHubController({
       targetName: target.name,
       configPath: target.configPath,
       format: target.format,
+      supportsJsonc: target.supportsJsonc === true,
       exists: res.exists,
       error: res.error,
       rawText: res.rawText,
@@ -2310,10 +2454,11 @@ export function createHubController({
         throw configEditError("CONFIG_INVALID", "Enter a non-empty configuration (maximum 2 MiB)");
       }
       const state = await store.load();
-      const targets = resolveTargets(state);
+      const targets = await resolveTargets(state);
       const target = targets.find((t) => t.id === targetId);
       if (!target) throw configEditError("CONFIG_TARGET_MISSING", "Target not found");
       const original = await readTargetConfig(target);
+      if (target.requiresPathConfirmation || target.configPathError) throw configEditError("CONFIG_PATH_CHANGED", target.configPathError || "Review and confirm the changed configuration path first");
       if (!expectedRevision || expectedRevision !== configRevision(target, original)) {
         throw configEditError("CONFIG_CONFLICT", "The configuration changed. Reopen the editor before saving.");
       }
@@ -2420,7 +2565,8 @@ export function createHubController({
         throw configEditError("CONFIG_TARGET_MISSING", "Select an available AI to sync");
       }
       const state = await store.load();
-      const descriptors = resolveTargets(state);
+      const descriptors = await resolveTargets(state);
+      const activeIds = new Set((await scanTargets(state)).filter((t) => t.enabled).map((t) => t.id));
       const source = descriptors.find((t) => t.id === pending.sourceTargetId);
       if (!source || configRevision(source, await readTargetConfig(source)) !== pending.sourceRevision ||
         pending.changes.some((change) => change.after && !state.servers.some((s) => s.id === change.serverId &&
@@ -2434,6 +2580,7 @@ export function createHubController({
         const plan = pending.plans.get(id);
         const target = descriptors.find((t) => t.id === id);
         try {
+          if (!activeIds.has(id)) throw new Error("MCP sync is disabled for this AI");
           if (!target || !plan.operations.length) throw new Error("No compatible MCP changes for this AI");
           const current = await readTargetConfig(target);
           if (current.error || configRevision(target, current) !== plan.configRevision) {
@@ -2514,7 +2661,7 @@ export function createHubController({
       const autoBackup = settings.autoBackup !== false;
       const state = await store.load();
       const scanned = await scanTargets(state);
-      const targetsById = new Map(resolveTargets(state).map((t) => [t.id, t]));
+      const targetsById = new Map((await resolveTargets(state)).map((t) => [t.id, t]));
       const scanById = new Map(scanned.map((t) => [t.id, t]));
       const nextAuthValue = `${tokenType || "Bearer"} ${accessToken}`;
       const now = new Date().toISOString();
@@ -2886,6 +3033,7 @@ export function createHubController({
     previewSync,
     applySync,
     setTargetEnabled,
+    refreshDetection,
     setTargetPath,
     readTargetRaw,
     saveTargetRaw,
@@ -2956,6 +3104,7 @@ export async function activate(ctx) {
   ctx.handle("sync/preview", (params) => controller.previewSync(params ?? {}));
   ctx.handle("sync/apply", (params) => controller.applySync(params ?? {}));
   ctx.handle("targets/set-enabled", (params) => controller.setTargetEnabled(params ?? {}));
+  ctx.handle("targets/refresh-detection", () => controller.refreshDetection());
   ctx.handle("targets/set-path", (params) => controller.setTargetPath(params ?? {}));
   ctx.handle("targets/read-raw", (params) => controller.readTargetRaw(params ?? {}));
   const configRpc = (fn) => async (params) => {

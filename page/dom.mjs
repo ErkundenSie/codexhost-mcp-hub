@@ -120,6 +120,7 @@ export function icon(name, size = 14) {
     refresh: ["M21 3v6h-6", "M21 9a9 9 0 1 0 .4 5"],
     restore: ["M3 4v7h7", "M3 11a9 9 0 1 1 2.6 6.4", "M12 7v5l3 2"],
     close: ["M18 6 6 18", "m6 6 12 12"],
+    info: ["M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0", "M12 11v6", "M12 7h.01"],
   };
   return svgEl("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none",
     stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round",

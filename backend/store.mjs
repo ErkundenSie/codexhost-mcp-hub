@@ -56,6 +56,8 @@ export function createEmptyState() {
     version: 1,
     servers: [],
     enabledTargets: null,
+    targetEnabledOverrides: {},
+    targetConfigPaths: {},
     targetPathOverrides: {},
     customTargets: [],
     managedKeysByTarget: {},
@@ -114,6 +116,10 @@ export class HubStore {
       version: 1,
       servers: Array.isArray(parsed.servers) ? parsed.servers : [],
       enabledTargets: Array.isArray(parsed.enabledTargets) ? parsed.enabledTargets : null,
+      targetEnabledOverrides: Object.fromEntries(Object.entries(parsed.targetEnabledOverrides || {})
+        .filter(([id, value]) => /^[a-z][a-z0-9._-]*$/.test(id) && typeof value === "boolean")),
+      targetConfigPaths: Object.fromEntries(Object.entries(parsed.targetConfigPaths || {})
+        .filter(([id, value]) => /^[a-z][a-z0-9._-]*$/.test(id) && typeof value === "string" && path.isAbsolute(value))),
       targetPathOverrides:
         parsed.targetPathOverrides && typeof parsed.targetPathOverrides === "object"
           ? parsed.targetPathOverrides
