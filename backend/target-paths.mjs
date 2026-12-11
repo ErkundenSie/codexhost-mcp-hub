@@ -39,7 +39,7 @@ export function createTargetPathResolver({
     const expanded = String(value).trim().replace(/^~(?=[/\\]|$)/, home)
       .replace(/%USERPROFILE%|%HOME%|\$\{HOME\}|\$HOME(?=[/\\]|$)/gi, () => home);
     if (!expanded || !path.isAbsolute(expanded) || /[\0\r\n]/.test(expanded) || /%[^%]+%|\$\{/.test(expanded)) {
-      throw new Error("Configuration directory must be an absolute path; set it in plugin settings or override the target path.");
+      throw new Error("Configuration directory must be an absolute path; override the target path in AI Config.");
     }
     return path.normalize(expanded);
   }
@@ -89,7 +89,7 @@ export function createTargetPathResolver({
         }
         if (desktop && source === "default") {
           const live = await runtimeRoots();
-          if (live.length > 1) throw new Error("Multiple WorkBuddy configuration directories are active; choose one in plugin settings or override the target path.");
+          if (live.length > 1) throw new Error("Multiple WorkBuddy configuration directories are active; override the target path in AI Config.");
           if (live.length === 1) { root = live[0]; source = "runtime-marker"; }
           else if (typeof confirmedConfigPath === "string" && path.isAbsolute(confirmedConfigPath)) {
             confirmedFile = path.normalize(confirmedConfigPath);

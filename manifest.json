@@ -5,7 +5,7 @@
     "en": "MCP Sync Hub",
     "zh-CN": "MCP 统一中心"
   },
-  "version": "2.7.5",
+  "version": "2.7.6",
   "description": {
     "en": "Unified MCP manager for 24 built-in local AI targets, with native config editing, confirmed cross-AI sync, portable VS Code paths, OAuth multi-account sign-in, and real-time sync.",
     "zh-CN": "面向 24 个内置本机 AI 配置目标的 MCP 统一管理中心：支持原生配置编辑、确认后跨 AI 同步、VS Code 路径变量、多账户 OAuth 登录与实时同步。"
@@ -51,32 +51,6 @@
         "zh-CN": "开启后，对需要认证的 HTTP/SSE 远程 MCP 显示「登录」按钮，支持浏览器 PKCE 统一授权、后台自动续期、工具探测与多账户隔离。"
       },
       "default": true
-    },
-    {
-      "key": "workbuddyConfigDir",
-      "type": "string",
-      "label": {
-        "en": "WorkBuddy configuration directory",
-        "zh-CN": "WorkBuddy 配置目录"
-      },
-      "description": {
-        "en": "Override the WorkBuddy desktop configuration directory (not its installation folder). Leave blank to use environment, running-instance evidence, a confirmed file, or ordered candidates requiring review.",
-        "zh-CN": "覆盖 WorkBuddy 桌面配置目录（不是程序安装目录）。留空时按环境变量、运行实例线索、已确认文件或待确认候选顺序识别。"
-      },
-      "default": ""
-    },
-    {
-      "key": "codebuddyConfigDir",
-      "type": "string",
-      "label": {
-        "en": "CodeBuddy CLI configuration directory",
-        "zh-CN": "CodeBuddy CLI 配置目录"
-      },
-      "description": {
-        "en": "Override the CodeBuddy CLI configuration directory. Leave blank to use CODEBUDDY_CONFIG_DIR or the documented default.",
-        "zh-CN": "覆盖 CodeBuddy CLI 配置目录。留空使用 CODEBUDDY_CONFIG_DIR 或官方默认目录。"
-      },
-      "default": ""
     }
   ],
   "page": {

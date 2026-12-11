@@ -287,11 +287,11 @@ export function createHubController({
   }
 
   function resolveEnabledTargetSet(state, scanned) {
-    // Old enabledTargets values were derived from config existence; never migrate
-    // those into explicit consent. New per-target overrides preserve user choices.
+    // Detected programs, discovered config files, custom targets, and path overrides
+    // default to participating in sync; explicit per-target overrides always win.
     return new Set(
       scanned.filter((t) => typeof state.targetEnabledOverrides?.[t.id] === "boolean"
-        ? state.targetEnabledOverrides[t.id] : t.installed || t.custom || t.overridden).map((t) => t.id),
+        ? state.targetEnabledOverrides[t.id] : t.installed || t.configDetected || t.custom || t.overridden).map((t) => t.id),
     );
   }
 

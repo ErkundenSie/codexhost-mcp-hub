@@ -30,7 +30,7 @@ export async function mount(root, api) {
     selectedTargetId: null,
     selectedServerIds: new Set(),
     openMoreId: null,
-    showUninstalledTargets: false,
+    showUninstalledTargets: true,
     editingTargetPathId: null,
     editingTargetPathDraft: null,
     targetRawPreview: {

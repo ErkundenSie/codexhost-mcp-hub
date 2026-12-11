@@ -1,4 +1,4 @@
-/** Top-selector + full-width workspace AI configuration view; all native editing, per-AI MCP toggles, and custom-path actions stay on real APIs. */
+/** Master-Detail AI configuration view (left client sidebar + right workspace, collapsing cleanly on narrow panels). */
 import { resolveTargetServerName } from "../../shared/models.mjs";
 import { el, icon, pathText } from "../dom.mjs";
 
@@ -112,6 +112,7 @@ export function renderTargetsTab(ctx) {
       el("span", { className: "mh-client-count", "aria-hidden": "true", text: String(tg.nativeCount || 0) }),
     ]);
   }
+  const showHidden = state.showUninstalledTargets !== false;
   const list = el("div", { className: "mh-panel mh-clients-list" }, [
     el("div", { className: "mh-panel-head" }, [
       el("div", { className: "mh-clients-title" }, [el("h3", { text: t("targetsPanelTitle") }), el("span", { className: "mh-tag", text: detected.length })]),
@@ -121,24 +122,28 @@ export function renderTargetsTab(ctx) {
           onClick: () => { state.modal = { type: "add-custom-target" }; render(); } }),
       ]),
     ]),
-    detected.length
-      ? el("div", { className: "mh-clients-body", "data-scroll-region": "target-clients" }, [
-          el("div", { className: "mh-clients-strip" }, detected.map(tg => clientChip(tg, false))),
-        ])
-      : null,
-    hidden.length
-      ? el("div", { className: "mh-panel-foot mh-clients-hidden-foot" }, [
-          el("button", {
-            type: "button",
-            className: "mh-btn-link",
-            text: state.showUninstalledTargets ? t("targetsHideUninstalled") : t("targetsShowUninstalled"),
-            onClick: () => { state.showUninstalledTargets = !state.showUninstalledTargets; render(); },
-          }, [el("span", { className: "mh-inline-count", text: hidden.length })]),
-          state.showUninstalledTargets
-            ? el("div", { className: "mh-clients-strip mh-clients-hidden-strip" }, hidden.map(tg => clientChip(tg, true)))
-            : null,
-        ])
-      : null,
+    el("div", { className: "mh-clients-body", "data-scroll-region": "target-clients" }, [
+      detected.length
+        ? el("div", { className: "mh-clients-strip" }, detected.map(tg => clientChip(tg, false)))
+        : null,
+      hidden.length
+        ? el("div", { className: `mh-clients-hidden-group ${detected.length ? "has-divider" : ""}`.trim() }, [
+            el("button", {
+              type: "button",
+              className: `mh-btn-link mh-clients-hidden-toggle ${showHidden ? "is-open" : ""}`.trim(),
+              "aria-expanded": String(showHidden),
+              onClick: () => { state.showUninstalledTargets = !showHidden; render(); },
+            }, [
+              el("span", { className: "mh-clients-hidden-caret", "aria-hidden": "true", text: showHidden ? "▾" : "▸" }),
+              el("span", { text: t("targetsShowUninstalled") }),
+              el("span", { className: "mh-inline-count", text: hidden.length }),
+            ]),
+            showHidden
+              ? el("div", { className: "mh-clients-strip mh-clients-hidden-strip" }, hidden.map(tg => clientChip(tg, true)))
+              : null,
+          ])
+        : null,
+    ]),
   ]);
   if (!selected) return el("div", { className: layoutClass }, [list]);
   const tg = selected;
@@ -265,8 +270,7 @@ export function renderTargetsTab(ctx) {
     if (!rawPreview.rawText.trim()) {
       return el("div", { className: "mh-target-raw-state", text: t("targetConfigPreviewEmpty") });
     }
-    const lineCount = rawPreview.rawText.split("\n").length;
-    const gutterText = Array.from({ length: lineCount }, (_, idx) => idx + 1).join("\n");
+    const lines = rawPreview.rawText.split("\n");
     return el("div", { className: `mh-target-raw-code-wrap ${rawPreview.refreshing ? "is-refreshing" : ""}`.trim() }, [
       rawPreview.error ? el("div", { className: "mh-target-raw-parse-err", text: rawPreview.error }) : null,
       el("div", {
@@ -276,8 +280,12 @@ export function renderTargetsTab(ctx) {
         role: "region",
         "aria-label": `${t("targetConfigPreviewTitle")} · ${tg.name}`,
       }, [
-        el("pre", { className: "mh-target-raw-gutter", "aria-hidden": "true", text: gutterText }),
-        el("pre", { className: "mh-target-raw-code" }, [el("code", { text: rawPreview.rawText })]),
+        el("div", { className: "mh-target-raw-code" }, lines.map((line, idx) =>
+          el("div", { className: "mh-target-raw-line" }, [
+            el("span", { className: "mh-target-raw-ln", "aria-hidden": "true", text: String(idx + 1) }),
+            el("span", { className: "mh-target-raw-lc", text: line || " " }),
+          ])
+        )),
       ]),
     ]);
   }
@@ -395,7 +403,7 @@ export function renderTargetsTab(ctx) {
           !editing
             ? el("button", {
                 type: "button",
-                className: "mh-btn mh-btn-primary mh-btn-sm mh-target-raw-edit-btn",
+                className: "mh-btn mh-btn-sm mh-target-raw-edit-btn",
                 title: t("targetConfigEditFile"),
                 "aria-label": `${t("targetConfigEditFile")} · ${tg.name}`,
                 onClick: () => openConfigEditor(tg),
@@ -404,10 +412,6 @@ export function renderTargetsTab(ctx) {
         ]),
       ]),
       el("div", { className: "mh-target-raw-box" }, [buildRawPreviewBody()]),
-      el("div", { className: "mh-target-raw-note" }, [
-        icon("shield", 14),
-        el("span", { text: t("targetConfigPreviewSyncNote") }),
-      ]),
     ]),
   ]);
   return el("div", { className: layoutClass }, [list, detail]);

@@ -7011,7 +7011,7 @@ test("P1/P2 frontend & web: theme precedence, aborted render early-exit, safe un
 
 test("applySingleServer with targetIds isolates writes to the selected AI even when another AI has pending changes", async (t) => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-target-isolation-"));
-  t.after(() => rm(tmp, { recursive: true, force: true }));
+  t.after(() => rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const homeDir = path.join(tmp, "home");
   const dataDir = path.join(tmp, "data");
   await mkdir(path.join(homeDir, ".cursor"), { recursive: true });

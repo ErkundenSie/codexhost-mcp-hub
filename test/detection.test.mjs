@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -35,7 +35,7 @@ async function fixture(t) {
   return { root, home, bin, dataDir, hostDataDir, environment, options, targets, write, controller };
 }
 
-test("config and auth remnants are not installation evidence; config-only targets remain readable and importable", async (t) => {
+test("config and auth remnants are not installation evidence; config-only targets default to sync and remain readable and importable", async (t) => {
   const f = await fixture(t);
   const target = f.targets.get("copilot");
   await f.write(target.configPath, JSON.stringify({ mcpServers: { tool: { command: "tool" } } }));
@@ -47,13 +47,13 @@ test("config and auth remnants are not installation evidence; config-only target
   assert.equal(copilot.detected, false);
   assert.equal(copilot.configDetected, true);
   assert.equal(copilot.installationStatus, "config-only");
-  assert.equal(copilot.enabled, false);
+  assert.equal(copilot.enabled, true);
   assert.equal(copilot.nativeCount, 1);
   assert.equal(overview.targets.find((tg) => tg.id === "grok").installationStatus, "config-only");
   assert.equal((await hub.readTargetRaw({ targetId: "copilot" })).exists, true);
   const imported = await hub.importFromTarget({ sourceTargetId: "copilot" });
   assert.equal(imported.added, 1);
-  assert.equal(imported.overview.targets.find((tg) => tg.id === "copilot").enabled, false);
+  assert.equal(imported.overview.targets.find((tg) => tg.id === "copilot").enabled, true);
 });
 
 test("WorkBuddy is found from the Host launch directory before any MCP config exists", async (t) => {
@@ -164,24 +164,28 @@ test("Windows standard desktop paths, versioned WorkBuddy layouts, and case-inse
   for (const id of ["vscode", "workbuddy", "qwen-code"]) assert.equal((await detect(id)).installed, true, id);
 });
 
-test("old auto-enabled state cannot promote config remnants; manual sync consent persists and explicit sync respects opt-out", async (t) => {
+test("config-only targets participate in sync by default while explicit opt-out blocks all sync and persists across refresh", async (t) => {
   const f = await fixture(t);
   const config = f.targets.get("copilot").configPath;
   const original = JSON.stringify({ mcpServers: { untouched: { command: "keep" } } });
   await f.write(config, original);
   const store = new HubStore(f.dataDir);
-  const state = await store.load();
-  state.enabledTargets = ["copilot"];
-  await store.save(state);
   const hub = f.controller();
   const saved = await hub.saveServer({ name: "added", transport: { type: "stdio", command: "added" }, targets: ["copilot"] });
   const server = saved.servers.find((s) => s.name === "added");
-  assert.equal(saved.targets.find((tg) => tg.id === "copilot").enabled, false);
+  assert.equal(saved.targets.find((tg) => tg.id === "copilot").enabled, true);
+  assert.equal(saved.targets.find((tg) => tg.id === "copilot").installationStatus, "config-only");
+
+  // Explicit opt-out blocks all sync entry points and leaves the file untouched.
+  const disabled = await hub.setTargetEnabled({ targetId: "copilot", enabled: false });
+  assert.equal(disabled.targets.find((tg) => tg.id === "copilot").enabled, false);
   assert.deepEqual((await hub.previewSync({ targetIds: ["copilot"] })).diffs, []);
   assert.equal((await hub.applySync({ targetIds: ["copilot"] })).updatedCount, 0);
   await hub.applySingleServer({ id: server.id, targetIds: ["copilot"] });
   await hub.batchApplyTargets({ ids: [server.id], targetIds: ["copilot"] });
   assert.equal(await readFile(config, "utf8"), original);
+
+  // Manual re-enable persists across restarts and syncs cleanly.
   const enabled = await hub.setTargetEnabled({ targetId: "copilot", enabled: true });
   assert.equal(enabled.targets.find((tg) => tg.id === "copilot").enabled, true);
   assert.equal(enabled.targets.find((tg) => tg.id === "copilot").installationStatus, "manual");
@@ -189,6 +193,8 @@ test("old auto-enabled state cannot promote config remnants; manual sync consent
   assert.equal((await second.buildOverview()).targets.find((tg) => tg.id === "copilot").enabled, true);
   await hub.applySync({ targetIds: ["copilot"] });
   assert.ok(JSON.parse(await readFile(config, "utf8")).mcpServers.added);
+
+  // Explicit opt-out stays respected even if the executable is later installed.
   await hub.setTargetEnabled({ targetId: "copilot", enabled: false });
   await f.write(path.join(f.bin, "copilot.exe"));
   const refreshed = await hub.refreshDetection();
@@ -265,4 +271,77 @@ test("AI settings distinguish config-only from installed and expose labeled cons
   await refresh.fire("click");
   assert.equal(calls[1].method, "targets/refresh-detection");
   assert.equal(state.refreshingDetection, false);
+});
+
+test("desktop apps sharing CLI MCP configs (Codex MSIX, OpenCode, Kiro, Claude AnthropicClaude) are detected as installed", async (t) => {
+  const f = await fixture(t);
+  const local = f.environment.LOCALAPPDATA;
+  // Empty MSIX directory without an executable alias must not count as installed.
+  await mkdir(path.join(local, "Microsoft", "WindowsApps", "OpenAI.Codex_empty"), { recursive: true });
+  let detect = createInstallationDetector(f.options);
+  assert.equal((await detect("codex")).installed, false);
+
+  await f.write(path.join(local, "Microsoft", "WindowsApps", "OpenAI.Codex_2p2nqsd0c76g0", "chatgpt-desktop.exe"));
+  await f.write(path.join(local, "Programs", "OpenCode", "OpenCode.exe"));
+  await f.write(path.join(local, "Programs", "Kiro", "Kiro.exe"));
+  await f.write(path.join(local, "AnthropicClaude", "app-0.9.1", "claude.exe"));
+  detect = createInstallationDetector(f.options);
+  for (const id of ["codex", "opencode", "kiro", "claude-desktop"]) {
+    const result = await detect(id);
+    assert.equal(result.installed, true, `${id} should be detected from desktop installation`);
+    assert.ok(result.executablePath, `${id} should report executablePath`);
+  }
+});
+
+test("Windows custom-drive desktop installs are discovered via Start Menu shortcuts and stale shortcuts fail closed", async (t) => {
+  if (process.platform !== "win32") return;
+  const f = await fixture(t);
+  const programData = path.join(f.root, "program-data");
+  const startMenu = path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs");
+  const customDir = path.join(f.root, "custom-drive", "WorkBuddy");
+  // Stale shortcut pointing to missing install directory must NOT report installed.
+  await f.write(path.join(startMenu, "WorkBuddy.lnk"), Buffer.from(`LNK\0${path.join(customDir, "WorkBuddy.exe")}\0`, "latin1"));
+  let detect = createInstallationDetector({ ...f.options, environment: { ...f.environment, ProgramData: programData } });
+  assert.equal((await detect("workbuddy")).installed, false);
+
+  // Live versioned WorkBuddy layout in custom directory IS discovered and verified.
+  const versioned = path.join(customDir, "versions", "5.12.3");
+  await f.write(path.join(versioned, "WorkBuddy-app.exe"));
+  await f.write(path.join(versioned, "resources", "app.asar.unpacked", "cli", "bin", "codebuddy"));
+  detect = createInstallationDetector({ ...f.options, environment: { ...f.environment, ProgramData: programData } });
+  const result = await detect("workbuddy");
+  assert.equal(result.installed, true);
+  assert.equal(result.executablePath, path.join(versioned, "WorkBuddy-app.exe"));
+});
+
+test("macOS desktop bundles and macOS-specific CLI managers (fnm Application Support, pnpm, mise) are detected cleanly", async (t) => {
+  const f = await fixture(t);
+  const darwinOpts = { home: f.home, platform: "darwin", environment: { PATH: "" }, hostDataDir: f.hostDataDir };
+  const writeExec = async (file) => { await f.write(file, "#!/bin/sh\n"); await chmod(file, 0o755); };
+  await writeExec(path.join(f.home, "Applications", "Codex.app", "Contents", "MacOS", "Codex"));
+  await writeExec(path.join(f.home, "Applications", "OpenCode.app", "Contents", "MacOS", "opencode-desktop"));
+  await writeExec(path.join(f.home, "Applications", "WorkBuddy.app", "Contents", "MacOS", "WorkBuddy"));
+  await f.write(path.join(f.home, "Applications", "WorkBuddy.app", "Contents", "Resources", "app.asar.unpacked", "cli", "bin", "codebuddy"));
+  await writeExec(path.join(f.home, "Library", "Application Support", "fnm", "node-versions", "v22.0.0", "installation", "bin", "claude"));
+  await writeExec(path.join(f.home, "Library", "pnpm", "grok"));
+  const detect = createInstallationDetector(darwinOpts);
+  for (const id of ["codex", "opencode", "workbuddy", "claude-code", "grok"]) {
+    const res = await detect(id);
+    assert.equal(res.installed, true, `macOS ${id} should be detected`);
+  }
+});
+
+test("Linux CLI managers (fnm, pnpm, mise, asdf, cargo) and explicit desktop directories are detected cleanly", async (t) => {
+  const f = await fixture(t);
+  const linuxOpts = { home: f.home, platform: "linux", environment: { PATH: "" }, hostDataDir: f.hostDataDir };
+  const writeExec = async (file) => { await f.write(file, "#!/bin/sh\n"); await chmod(file, 0o755); };
+  await writeExec(path.join(f.home, ".local", "share", "fnm", "node-versions", "v22.0.0", "installation", "bin", "codex"));
+  await writeExec(path.join(f.home, ".local", "share", "pnpm", "opencode"));
+  await writeExec(path.join(f.home, ".local", "share", "mise", "shims", "kiro"));
+  await writeExec(path.join(f.home, ".cargo", "bin", "gemini"));
+  const detect = createInstallationDetector(linuxOpts);
+  for (const id of ["codex", "opencode", "kiro", "gemini-cli"]) {
+    const res = await detect(id);
+    assert.equal(res.installed, true, `Linux ${id} should be detected`);
+  }
 });
