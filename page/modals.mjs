@@ -1543,6 +1543,7 @@ export function renderModal(ctx) {
           try {
             const res = await api.backend.invoke("backups/restore", { backupId: m.backup.id });
             state.overview = res.overview;
+            if (Array.isArray(res.backups)) state.backups = res.backups;
             ctx.invalidateTargetRawPreview?.();
             showToast(t("toastRestored", { path: res.restored.configPath }));
             if (state.modal === m) state.modal = null;

@@ -2,6 +2,8 @@
  * Shared DOM builder and formatting helpers for MCP Hub page modules.
  */
 
+import { setOwnValue } from "../shared/models.mjs";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 export function svgEl(tag, attrs = {}, children = []) {
@@ -56,7 +58,7 @@ export function parseKvLines(text, sep) {
     if (idx <= 0) continue;
     const k = line.slice(0, idx).trim();
     const v = line.slice(idx + sep.length).trim();
-    if (k) out[k] = v;
+    if (k) setOwnValue(out, k, v);
   }
   return out;
 }
@@ -108,9 +110,12 @@ export function icon(name, size = 14) {
     key: ["M15 7a5 5 0 1 1-10 0 5 5 0 0 1 10 0", "m12 11 9 9", "m16 15 3-3", "m19 18 3-3"],
     trash: ["M3 6h18", "M9 6V3h6v3", "m5 6 1 15h12l1-15", "M10 10v7", "M14 10v7"],
     chevron: ["m9 5 7 7-7 7"],
+    chevronLeft: ["m15 5-7 7 7 7"],
     chevronDown: ["m6 9 6 6 6-6"],
-    test: ["m8 4 12 8-12 8Z"],
+    test: ["M2 12h4l2.5-7 5 14 2.5-7h6"],
     edit: ["m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1Z", "m14 6 4 4"],
+    clock: ["M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20", "M12 6v6l4 2"],
+    arrowsBidirectional: ["M4 8h16", "m16 4 4 4-4 4", "M20 16H4", "m8 12-4 4 4 4"],
     package: ["m12 3 9 5v8l-9 5-9-5V8Z", "m3 8 9 5 9-5", "M12 13v8", "m7.5 5.5 9 5"],
     layers: ["m12 3 9 5-9 5-9-5Z", "m3 12 9 5 9-5", "m3 16 9 5 9-5"],
     sync: ["M20 10a8 8 0 0 0-13.5-4L4 8", "M4 3v5h5", "M4 14a8 8 0 0 0 13.5 4l2.5-2", "M20 21v-5h-5"],

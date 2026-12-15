@@ -298,7 +298,6 @@ export function renderTargetsTab(ctx) {
           el("h3", { text: tg.name }),
           el("div", { className: "mh-detail-badges" }, [
             el("span", { className: `mh-status-pill ${tg.installed || tg.detected ? "is-ok" : "is-warn"}`, title: t(INSTALLATION_HINTS[targetInstallationLabel(tg)]) }, [el("span", { className: "mh-dot" }), el("span", { text: t(targetInstallationLabel(tg)) })]),
-            el("span", { className: "mh-format-tag", title: `${t("configFormat")} · ${formatLabel}`, "aria-label": `${t("configFormat")} · ${formatLabel}`, text: formatLabel }),
           ]),
         ]),
       ]),
@@ -318,7 +317,12 @@ export function renderTargetsTab(ctx) {
     ]),
     el("div", { className: `mh-config-path-section ${editing ? "is-editing" : ""}`.trim() }, [
       el("div", { className: "mh-config-path-bar" }, [
-        el("span", { className: "mh-config-path-label" }, [el("span", { text: t("configFile") }), configPathHelp(t, tg)]),
+        el("span", { className: "mh-config-path-label" }, [
+          el("span", { text: t("configFile") }),
+          tg.id === "workbuddy" || tg.id === "codebuddy" || tg.requiresPathConfirmation || tg.sharedConfigTargets?.length
+            ? configPathHelp(t, tg)
+            : null,
+        ]),
         !editing ? el("div", { className: "mh-detail-path", title: tg.configPath }, pathText(tg.configPath)) : null,
         !editing ? el("button", { type: "button", className: "mh-btn-link mh-path-edit-trigger", text: t("targetEditPath"), onClick: () => { state.editingTargetPathId = tg.id; state.editingTargetPathDraft = tg.configPath; state.pendingFocusKey = `target-path-${tg.id}`; render(); } }) : null,
       ]),
@@ -384,7 +388,10 @@ export function renderTargetsTab(ctx) {
     ]),
     el("div", { className: "mh-target-raw-section" }, [
       el("div", { className: "mh-target-raw-head" }, [
-        el("span", { className: "mh-target-raw-title", text: t("targetConfigPreviewTitle") }),
+        el("div", { className: "mh-target-raw-heading" }, [
+          el("span", { className: "mh-target-raw-title", text: t("targetConfigPreviewTitle") }),
+          el("span", { className: "mh-format-tag", title: `${t("configFormat")} · ${formatLabel}`, "aria-label": `${t("configFormat")} · ${formatLabel}`, text: formatLabel }),
+        ]),
         el("div", { className: "mh-target-raw-actions" }, [
           hasPreviewText
             ? el("button", {

@@ -1,9 +1,10 @@
 /**
- * "Auto-Sync" tab renderer: modular status hero, 2-column strategy & triggers bento,
- * fluid AI pill chips + MCP filter scope card, and live activity logs.
+ * "Auto-Sync" tab renderer: status hero with icon badge, 4-card 2x2 bento
+ * (direction, update scope, trigger rows, 3-col AI grid + inline MCP scope),
+ * and live semantic activity logs.
  */
 
-import { el } from "../dom.mjs";
+import { el, icon } from "../dom.mjs";
 
 function formatShortTime(iso) {
   if (!iso) return "";
@@ -82,122 +83,132 @@ export function renderAutoSyncTab(ctx) {
         : t("autoSyncStatusOn", { count: selectedTargetSet.size });
 
   // 1. Hero Status Card
+  const isLive = Boolean(cfg.enabled && !featureDisabledBySetting);
   const heroCard = el("div", { className: "mh-as-card mh-as-hero" }, [
-    el("div", { className: "mh-as-hero-copy" }, [
-      el("h3", {}, [el("span", { className: `mh-live-dot ${cfg.enabled && !featureDisabledBySetting ? "" : "is-off"}` }), el("span", { text: statusText })]),
-      el("p", { text: featureDisabledBySetting ? t("autoSyncDisabledBySettingDesc") : t("autoSyncSafetyDescription") }),
+    el("div", { className: "mh-as-hero-lead" }, [
+      el("span", { className: `mh-as-hero-icon ${isLive ? "" : "is-off"}`, "aria-hidden": "true" }, [
+        icon("arrowsBidirectional", 16),
+      ]),
+      el("div", { className: "mh-as-hero-copy" }, [
+        el("h3", {}, [el("span", { text: statusText })]),
+        el("p", { text: featureDisabledBySetting ? t("autoSyncDisabledBySettingDesc") : t("autoSyncSafetyDescription") }),
+      ]),
     ]),
     el("div", { className: "mh-as-enable" }, [el("span", { text: t("autoSyncEnable") }),
-      el("button", { className: `mh-toggle-btn ${cfg.enabled && !featureDisabledBySetting ? "is-on" : ""}`, role: "switch", disabled: featureDisabledBySetting,
-        "aria-checked": String(Boolean(cfg.enabled && !featureDisabledBySetting)), "aria-label": t("autoSyncEnable"),
+      el("button", { className: `mh-toggle-btn ${isLive ? "is-on" : ""}`, role: "switch", disabled: featureDisabledBySetting,
+        "aria-checked": String(isLive), "aria-label": t("autoSyncEnable"),
         onClick: () => void patchConfig({ enabled: !cfg.enabled }) }, [el("span", { className: "mh-toggle-thumb" })]),
     ]),
   ]);
 
-  // 2A. Strategy Card (Left of Bento)
-  const strategyCard = el("div", { className: "mh-as-card" }, [
-    el("div", { className: "mh-as-card-head" }, [
-      el("span", { className: "mh-as-card-title", text: t("autoSyncStrategyTitle") }),
-      el("span", { className: "mh-as-card-sub", text: t("autoSyncStrategySub") }),
+  // 2A. Top-Left Card: Sync Direction
+  const directionCard = el("div", { className: "mh-as-card mh-as-card-compact" }, [
+    el("div", { className: "mh-as-card-head mh-as-head-inline" }, [
+      el("span", { className: "mh-as-card-title", text: t("autoSyncModeLabel") }),
+      el("span", { className: "mh-as-card-sub", text: t("autoSyncModeSub") }),
     ]),
     el("div", { className: "mh-as-card-body" }, [
-      el("div", { className: "mh-as-field-group" }, [
-        el("div", { className: "mh-as-field-label", text: t("autoSyncModeLabel") }),
-        el("div", { className: "mh-as-opt-grid" }, [
-          el(
-            "button",
-            {
-              className: `mh-as-opt ${cfg.mode === "bidirectional" ? "is-active" : ""}`,
-              onClick: () => patchConfig({ mode: "bidirectional" }),
-            },
-            [
-              el("div", { className: "mh-as-opt-top" }, [
-                el("span", { className: "mh-as-opt-title", text: t("autoSyncModeBiTitle") }),
-                el("span", { className: "mh-as-radio-dot" }),
-              ]),
-              el("div", { className: "mh-as-opt-desc", text: t("autoSyncModeBiDesc") }),
-            ],
-          ),
-          el(
-            "button",
-            {
-              className: `mh-as-opt ${cfg.mode === "primary" ? "is-active" : ""}`,
-              onClick: () =>
-                patchConfig({
-                  mode: "primary",
-                  primaryTargetId: cfg.primaryTargetId || managed[0]?.id || "",
-                }),
-            },
-            [
-              el("div", { className: "mh-as-opt-top" }, [
-                el("span", { className: "mh-as-opt-title", text: t("autoSyncModePrimaryTitle") }),
-                el("span", { className: "mh-as-radio-dot" }),
-              ]),
-              el("div", { className: "mh-as-opt-desc", text: t("autoSyncModePrimaryDesc") }),
-            ],
-          ),
-        ]),
-        cfg.mode === "primary" && managed.length > 0
-          ? el("div", { className: "mh-primary-select-row" }, [
-              el("strong", { text: t("autoSyncPrimarySelectLabel") }),
-              el(
-                "select",
-                {
-                  className: "mh-select",
-                  value: cfg.primaryTargetId || managed[0].id,
-                  onChange: (e) => patchConfig({ primaryTargetId: e.target.value }),
-                },
-                managed.map((tg) => el("option", { value: tg.id, text: tg.name })),
-              ),
-            ])
-          : null,
+      el("div", { className: "mh-as-opt-grid" }, [
+        el(
+          "button",
+          {
+            className: `mh-as-opt ${cfg.mode === "bidirectional" ? "is-active" : ""}`,
+            onClick: () => patchConfig({ mode: "bidirectional" }),
+          },
+          [
+            el("div", { className: "mh-as-opt-top" }, [
+              el("span", { className: "mh-as-opt-title", text: t("autoSyncModeBiTitle") }),
+              el("span", { className: "mh-as-radio-dot" }),
+            ]),
+            el("div", { className: "mh-as-opt-desc", text: t("autoSyncModeBiDesc") }),
+          ],
+        ),
+        el(
+          "button",
+          {
+            className: `mh-as-opt ${cfg.mode === "primary" ? "is-active" : ""}`,
+            onClick: () =>
+              patchConfig({
+                mode: "primary",
+                primaryTargetId: cfg.primaryTargetId || managed[0]?.id || "",
+              }),
+          },
+          [
+            el("div", { className: "mh-as-opt-top" }, [
+              el("span", { className: "mh-as-opt-title", text: t("autoSyncModePrimaryTitle") }),
+              el("span", { className: "mh-as-radio-dot" }),
+            ]),
+            el("div", { className: "mh-as-opt-desc", text: t("autoSyncModePrimaryDesc") }),
+          ],
+        ),
       ]),
-      el("div", { className: "mh-as-field-group" }, [
-        el("div", { className: "mh-as-field-label mh-field-with-help" }, [
-          el("span", { text: t("autoSyncScopeLabel") }),
-          el("details", { className: "mh-scope-help", onKeydown: e => { if (e.key === "Escape") e.currentTarget.open = false; } }, [
-            el("summary", { "aria-label": t("autoSyncScopeLabel"), title: t("autoSyncScopeHelp"), text: "?" }),
-            el("div", { className: "mh-scope-help-text", text: t("autoSyncScopeHelp") }),
-          ]),
+      cfg.mode === "primary" && managed.length > 0
+        ? el("div", { className: "mh-primary-select-row" }, [
+            el("strong", { text: t("autoSyncPrimarySelectLabel") }),
+            el(
+              "select",
+              {
+                className: "mh-select",
+                value: cfg.primaryTargetId || managed[0].id,
+                onChange: (e) => patchConfig({ primaryTargetId: e.target.value }),
+              },
+              managed.map((tg) => el("option", { value: tg.id, text: tg.name })),
+            ),
+          ])
+        : null,
+    ]),
+  ]);
+
+  // 2B. Top-Right Card: Update Propagation Scope
+  const propagationCard = el("div", { className: "mh-as-card mh-as-card-compact" }, [
+    el("div", { className: "mh-as-card-head mh-as-head-inline" }, [
+      el("div", { className: "mh-as-card-title mh-field-with-help" }, [
+        el("span", { text: t("autoSyncScopeLabel") }),
+        el("details", { className: "mh-scope-help", onKeydown: e => { if (e.key === "Escape") e.currentTarget.open = false; } }, [
+          el("summary", { "aria-label": t("autoSyncScopeLabel"), title: t("autoSyncScopeHelp"), text: "?" }),
+          el("div", { className: "mh-scope-help-text", text: t("autoSyncScopeHelp") }),
         ]),
-        el("div", { className: "mh-as-opt-grid" }, [
-          el(
-            "button",
-            {
-              className: `mh-as-opt ${cfg.updateScope === "existing-only" ? "is-active" : ""}`,
-              onClick: () => patchConfig({ updateScope: "existing-only" }),
-            },
-            [
-              el("div", { className: "mh-as-opt-top" }, [
-                el("span", { className: "mh-as-opt-title" }, [
-                  el("span", { text: t("autoSyncScopeExistingTitle") }),
-                  el("span", { className: "mh-as-badge-rec", text: t("autoSyncScopeExistingBadge") }),
-                ]),
-                el("span", { className: "mh-as-radio-dot" }),
+      ]),
+      el("span", { className: "mh-as-card-sub", text: t("autoSyncScopeSub") }),
+    ]),
+    el("div", { className: "mh-as-card-body" }, [
+      el("div", { className: "mh-as-opt-grid" }, [
+        el(
+          "button",
+          {
+            className: `mh-as-opt ${cfg.updateScope === "existing-only" ? "is-active" : ""}`,
+            onClick: () => patchConfig({ updateScope: "existing-only" }),
+          },
+          [
+            el("div", { className: "mh-as-opt-top" }, [
+              el("span", { className: "mh-as-opt-title" }, [
+                el("span", { text: t("autoSyncScopeExistingTitle") }),
+                el("span", { className: "mh-as-badge-rec", text: t("autoSyncScopeExistingBadge") }),
               ]),
-              el("div", { className: "mh-as-opt-desc", text: t("autoSyncScopeExistingDesc") }),
-            ],
-          ),
-          el(
-            "button",
-            {
-              className: `mh-as-opt ${cfg.updateScope === "all-selected" ? "is-active" : ""}`,
-              onClick: () => patchConfig({ updateScope: "all-selected" }),
-            },
-            [
-              el("div", { className: "mh-as-opt-top" }, [
-                el("span", { className: "mh-as-opt-title", text: t("autoSyncScopeAllTitle") }),
-                el("span", { className: "mh-as-radio-dot" }),
-              ]),
-              el("div", { className: "mh-as-opt-desc", text: t("autoSyncScopeAllDesc") }),
-            ],
-          ),
-        ]),
+              el("span", { className: "mh-as-radio-dot" }),
+            ]),
+            el("div", { className: "mh-as-opt-desc", text: t("autoSyncScopeExistingDesc") }),
+          ],
+        ),
+        el(
+          "button",
+          {
+            className: `mh-as-opt ${cfg.updateScope === "all-selected" ? "is-active" : ""}`,
+            onClick: () => patchConfig({ updateScope: "all-selected" }),
+          },
+          [
+            el("div", { className: "mh-as-opt-top" }, [
+              el("span", { className: "mh-as-opt-title", text: t("autoSyncScopeAllTitle") }),
+              el("span", { className: "mh-as-radio-dot" }),
+            ]),
+            el("div", { className: "mh-as-opt-desc", text: t("autoSyncScopeAllDesc") }),
+          ],
+        ),
       ]),
     ]),
   ]);
 
-  // 2B. Trigger Actions Card (Right of Bento)
+  // 2C. Bottom-Left Card: Trigger Actions (3 horizontal list rows)
   function renderActionRow({ title, desc, warnDescription = false, checked, onToggle }) {
     return el(
       "div",
@@ -230,8 +241,8 @@ export function renderAutoSyncTab(ctx) {
     );
   }
 
-  const actionsCard = el("div", { className: "mh-as-card mh-as-card-stretch" }, [
-    el("div", { className: "mh-as-card-head" }, [
+  const actionsCard = el("div", { className: "mh-as-card mh-as-card-triggers" }, [
+    el("div", { className: "mh-as-card-head mh-as-head-inline" }, [
       el("span", { className: "mh-as-card-title", text: t("autoSyncRulesLabel") }),
       el("span", { className: "mh-as-card-sub", text: t("autoSyncRulesSub") }),
     ]),
@@ -258,30 +269,27 @@ export function renderAutoSyncTab(ctx) {
     ]),
   ]);
 
-  // 3. Scope Card (AI Pill Chips + MCP Scope Filter)
-  const scopeCard = el("div", { className: `mh-as-card ${cfg.enabled ? "" : "is-paused"}`, "aria-label": t("autoSyncScopeTitle") }, [
+  // 2D. Bottom-Right Card: Participating AIs (3-col grid) + Inline MCP Scope
+  const scopeCard = el("div", { className: `mh-as-card mh-as-card-scope ${cfg.enabled ? "" : "is-paused"}`, "aria-label": t("autoSyncScopeTitle") }, [
     el("div", { className: "mh-as-card-head" }, [
-      el("span", { className: "mh-as-card-title", text: t("autoSyncScopeTitle") }),
-    ]),
-    el("div", { className: "mh-as-scope-section" }, [
-      el("div", { className: "mh-as-scope-head" }, [
-        el("div", { className: "mh-as-card-title" }, [
-          el("span", { text: t("autoSyncTargetsTitle") }),
-          el("span", { className: "mh-as-count-pill", text: `${selectedTargetSet.size} / ${managed.length}` }),
-        ]),
-        el("div", { className: "mh-actions" }, [
-          el("button", {
-            className: "mh-btn-link",
-            text: t("btnSelectAll"),
-            onClick: () => patchConfig({ targetIds: managed.map((x) => x.id) }),
-          }),
-          el("button", {
-            className: "mh-btn-link",
-            text: t("btnSelectNone"),
-            onClick: () => patchConfig({ targetIds: [] }),
-          }),
-        ]),
+      el("div", { className: "mh-as-card-title" }, [
+        el("span", { text: t("autoSyncTargetsTitle") }),
+        el("span", { className: "mh-as-count-pill", text: `${selectedTargetSet.size} / ${managed.length}` }),
       ]),
+      el("div", { className: "mh-actions mh-as-scope-actions" }, [
+        el("button", {
+          className: "mh-btn-link is-primary",
+          text: t("btnSelectAll"),
+          onClick: () => patchConfig({ targetIds: managed.map((x) => x.id) }),
+        }),
+        el("button", {
+          className: "mh-btn-link",
+          text: t("btnSelectNone"),
+          onClick: () => patchConfig({ targetIds: [] }),
+        }),
+      ]),
+    ]),
+    el("div", { className: "mh-as-scope-body" }, [
       el(
         "div",
         { className: "mh-as-ai-pills" },
@@ -303,19 +311,16 @@ export function renderAutoSyncTab(ctx) {
             },
             [
               el("span", { className: "mh-as-ai-dot" }),
-              el("span", { text: tg.shortName || tg.name }),
+              el("span", { className: "mh-as-ai-label", text: tg.shortName || tg.name }),
               on ? el("span", { className: "mh-as-ai-chk", text: "✓" }) : null,
             ],
           );
         }),
       ),
     ]),
-    el("div", { className: "mh-as-scope-section" }, [
-      el("div", { className: "mh-as-scope-head mh-as-scope-head-tight" }, [
-        el("div", {}, [
-          el("div", { className: "mh-as-card-title", text: t("autoSyncMcpScopeLabel") }),
-          el("div", { className: "mh-row-sub", text: t("autoSyncMcpScopeDesc") }),
-        ]),
+    el("div", { className: "mh-as-scope-footer" }, [
+      el("div", { className: "mh-as-scope-inline" }, [
+        el("span", { className: "mh-as-scope-label", text: t("autoSyncMcpScopeLabel"), title: t("autoSyncMcpScopeDesc") }),
         el("div", { className: "mh-pill-seg" }, [
           el("button", {
             className: cfg.mcpScope === "all" ? "is-active" : "",
@@ -392,7 +397,7 @@ export function renderAutoSyncTab(ctx) {
   ]);
 
   const bentoGrid = el("fieldset", { className: "mh-as-bento", disabled: featureDisabledBySetting }, [
-    el("div", { className: "mh-as-strategy" }, [strategyCard, actionsCard]), scopeCard,
+    directionCard, propagationCard, actionsCard, scopeCard,
   ]);
 
   // 4. Recent Activity Logs Card
@@ -474,7 +479,9 @@ export function renderAutoSyncTab(ctx) {
                 ? "mh-tag-danger"
                 : entry.status === "synced"
                   ? "mh-tag-ok"
-                  : "";
+                  : entry.status === "protected"
+                    ? "mh-tag-warn"
+                    : "";
 
             return el("div", { className: "mh-log-row" }, [
               el("div", { className: "mh-log-left" }, [

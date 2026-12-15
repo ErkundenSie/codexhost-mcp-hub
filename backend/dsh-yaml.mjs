@@ -12,7 +12,7 @@
  * are preserved byte-for-byte. Zero external dependencies.
  */
 
-import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
+import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/models.mjs";
 
 const YAML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const YAML_SAFE_PLAIN_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
@@ -256,7 +256,7 @@ function parseYamlScalar(raw) {
       }
       const key = String(parseYamlKey(pair.slice(0, colon)));
       const valRaw = pair.slice(colon + 1).trim();
-      obj[key] = valRaw ? parseYamlScalar(valRaw) : null;
+      setOwnValue(obj, key, valRaw ? parseYamlScalar(valRaw) : null);
     }
     return obj;
   }
@@ -464,25 +464,25 @@ function parseMapping(lines, startIdx, mapIndent, baseLineOffset) {
         const peekTrimmed = peekStripped.trim();
         if (peekIndent > mapIndent) {
           const child = parseYamlBlock(lines, peek, baseLineOffset);
-          obj[kv.key] = child.value;
+          setOwnValue(obj, kv.key, child.value);
           idx = child.nextIndex;
           continue;
         }
         // YAML allows a block sequence at the same indent as its parent mapping key
         if (peekIndent === mapIndent && isDashItemStart(peekTrimmed)) {
           const child = parseSequence(lines, peek, mapIndent, baseLineOffset);
-          obj[kv.key] = child.value;
+          setOwnValue(obj, kv.key, child.value);
           idx = child.nextIndex;
           continue;
         }
       }
-      obj[kv.key] = null;
+      setOwnValue(obj, kv.key, null);
       idx++;
       continue;
     }
 
     const res = consumeInlineOrFlowValue(lines, idx, kv.valueRaw, mapIndent, baseLineOffset);
-    obj[kv.key] = res.value;
+    setOwnValue(obj, kv.key, res.value);
     idx = res.nextIndex;
   }
 
@@ -731,7 +731,7 @@ export function parseDshCordisMcpServers(yamlText, options = {}) {
         const name = typeof sub.config.serverName === "string" ? sub.config.serverName.trim() : "";
         if (!name) continue;
         try {
-          servers[name] = normalizeDshEntry(name, sub.config, sub.disabled === true);
+          setOwnValue(servers, name, normalizeDshEntry(name, sub.config, sub.disabled === true));
         } catch (err) {
           if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
           if (typeof onInvalidEntry === "function") onInvalidEntry(name);
@@ -746,7 +746,7 @@ export function parseDshCordisMcpServers(yamlText, options = {}) {
       const name = typeof item.config.serverName === "string" ? item.config.serverName.trim() : "";
       if (name) {
         try {
-          servers[name] = normalizeDshEntry(name, item.config, item.disabled === true);
+          setOwnValue(servers, name, normalizeDshEntry(name, item.config, item.disabled === true));
         } catch (err) {
           if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
           if (typeof onInvalidEntry === "function") onInvalidEntry(name);
@@ -767,7 +767,7 @@ export function parseDshCordisMcpServers(yamlText, options = {}) {
             continue;
           }
           try {
-            servers[name] = normalizeDshEntry(name, entry, item.disabled === true);
+            setOwnValue(servers, name, normalizeDshEntry(name, entry, item.disabled === true));
           } catch (err) {
             if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
             if (typeof onInvalidEntry === "function") onInvalidEntry(name);
@@ -896,7 +896,7 @@ function buildMcpManagerServerEntry(server, existing = null) {
     for (const [k, v] of Object.entries(existing)) {
       if (k === "transport" || k === "enabled" || k === "disabled") continue;
       if (STDIO_TRANSPORT_KEYS.has(k) || HTTP_TRANSPORT_KEYS.has(k)) continue;
-      extras[k] = v;
+      setOwnValue(extras, k, v);
     }
   }
 
@@ -935,7 +935,7 @@ function buildUpdatedMcpClientItem(existingItem, serverName, server) {
   for (const [k, v] of Object.entries(existingConfig)) {
     if (k === "serverName" || k === "transport" || k === "enabled" || k === "disabled") continue;
     if (STDIO_TRANSPORT_KEYS.has(k) || HTTP_TRANSPORT_KEYS.has(k)) continue;
-    extras[k] = v;
+    setOwnValue(extras, k, v);
   }
 
   let nextConfig;
@@ -1083,7 +1083,7 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
     if (!managerSeg) {
       const serversObj = {};
       for (const [name, server] of managerUpserts) {
-        serversObj[name] = buildMcpManagerServerEntry(server, null);
+        setOwnValue(serversObj, name, buildMcpManagerServerEntry(server, null));
       }
       segments.push({
         leadingTrivia: segments.length > 0 ? [""] : [],
@@ -1108,7 +1108,7 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
           ? { ...cfg.servers }
           : {};
       for (const [name, server] of managerUpserts) {
-        serversObj[name] = buildMcpManagerServerEntry(server, serversObj[name]);
+        setOwnValue(serversObj, name, buildMcpManagerServerEntry(server, Object.hasOwn(serversObj, name) ? serversObj[name] : undefined));
       }
       cfg.servers = serversObj;
       managerSeg.parsed = { ...managerSeg.parsed, config: cfg };

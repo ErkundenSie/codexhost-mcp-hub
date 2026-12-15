@@ -6,7 +6,7 @@
  * byte-for-byte when updating or removing managed MCP server entries.
  */
 
-import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
+import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/models.mjs";
 
 const BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const MANAGED_MCP_KEYS = new Set([
@@ -25,6 +25,44 @@ const TOML_NUMBER_RE =
 const TOML_DATETIME_RE =
   /^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
 
+// TOML basic strings differ from JSON: they allow \UXXXXXXXX scalar escapes
+// and multiline whitespace folding, but never unknown escapes or surrogates.
+function decodeBasicString(body, multiline = false, lineNo = 1) {
+  const fail = (detail) => { throw new Error(`TOML syntax error at line ${lineNo}: ${detail}`); };
+  const escapes = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+  let value = "";
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== "\\") {
+      const code = body.charCodeAt(i);
+      if ((code < 0x20 && ch !== "\t" && !(multiline && (ch === "\n" || ch === "\r"))) || code === 0x7f) {
+        fail("unescaped control character in string");
+      }
+      value += ch;
+      continue;
+    }
+    const next = body[++i];
+    if (Object.hasOwn(escapes, next)) {
+      value += escapes[next];
+    } else if (next === "u" || next === "U") {
+      const size = next === "u" ? 4 : 8;
+      const digits = body.slice(i + 1, i + 1 + size);
+      if (digits.length !== size || !/^[0-9a-fA-F]+$/.test(digits)) fail("invalid Unicode escape");
+      const scalar = Number.parseInt(digits, 16);
+      if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) fail("invalid Unicode scalar value");
+      value += String.fromCodePoint(scalar);
+      i += size;
+    } else if (multiline && /[ \t\r\n]/.test(next || "")) {
+      const continuation = /^[ \t]*\r?\n[ \t\r\n]*/.exec(body.slice(i));
+      if (!continuation) fail("invalid multiline continuation");
+      i += continuation[0].length - 1;
+    } else {
+      fail(next === undefined ? "unclosed string escape" : `invalid string escape \\${next}`);
+    }
+  }
+  return value;
+}
+
 function parseTomlKeySegmentsStrict(rawKey, lineNo) {
   const s = String(rawKey ?? "").trim();
   if (!s) throw new Error(`TOML syntax error at line ${lineNo}: empty key`);
@@ -39,26 +77,19 @@ function parseTomlKeySegmentsStrict(rawKey, lineNo) {
     }
     if (s[i] === '"') {
       let end = i + 1;
-      let val = "";
       let closed = false;
       while (end < s.length) {
         if (s[end] === "\\" && end + 1 < s.length) {
-          const next = s[end + 1];
-          if (next === '"') val += '"';
-          else if (next === "\\") val += "\\";
-          else if (next === "n") val += "\n";
-          else if (next === "t") val += "\t";
-          else val += next;
           end += 2;
         } else if (s[end] === '"') {
           closed = true;
           break;
         } else {
-          val += s[end++];
+          end++;
         }
       }
       if (!closed) throw new Error(`TOML syntax error at line ${lineNo}: unclosed quoted key`);
-      segments.push(val);
+      segments.push(decodeBasicString(s.slice(i + 1, end), false, lineNo));
       i = end + 1;
     } else if (s[i] === "'") {
       const end = s.indexOf("'", i + 1);
@@ -93,7 +124,10 @@ function validateTomlValueStrict(rawVal, lineNo) {
   if (!s) throw new Error(`TOML syntax error at line ${lineNo}: missing value`);
   if (s === "true" || s === "false") return;
   if (TOML_NUMBER_RE.test(s) || TOML_DATETIME_RE.test(s)) return;
-  if (s.startsWith('"""') && s.endsWith('"""') && s.length >= 6) return;
+  if (s.startsWith('"""') && s.endsWith('"""') && s.length >= 6) {
+    decodeBasicString(s.slice(3, -3), true, lineNo);
+    return;
+  }
   if (s.startsWith("'''") && s.endsWith("'''") && s.length >= 6) return;
   if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
     // Ensure no unescaped closing quote before the final character
@@ -108,6 +142,7 @@ function validateTomlValueStrict(rawVal, lineNo) {
       }
     }
     if (escaped) throw new Error(`TOML syntax error at line ${lineNo}: unclosed string escape`);
+    decodeBasicString(s.slice(1, -1), false, lineNo);
     return;
   }
   if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
@@ -168,23 +203,16 @@ export function parseTomlHeaderPath(headerInner) {
     if (i >= s.length) break;
     if (s[i] === '"') {
       let end = i + 1;
-      let val = "";
       while (end < s.length) {
         if (s[end] === "\\" && end + 1 < s.length) {
-          const next = s[end + 1];
-          if (next === '"') val += '"';
-          else if (next === "\\") val += "\\";
-          else if (next === "n") val += "\n";
-          else if (next === "t") val += "\t";
-          else val += next;
           end += 2;
         } else if (s[end] === '"') {
           break;
         } else {
-          val += s[end++];
+          end++;
         }
       }
-      segments.push(val);
+      segments.push(decodeBasicString(s.slice(i + 1, end)));
       i = end + 1;
     } else if (s[i] === "'") {
       const end = s.indexOf("'", i + 1);
@@ -243,9 +271,7 @@ function parseTomlValue(raw) {
     let body = s.slice(3, -3);
     if (body.startsWith("\r\n")) body = body.slice(2);
     else if (body.startsWith("\n")) body = body.slice(1);
-    return body
-      .replace(/\\\r?\n[ \t]*/g, "")
-      .replace(/\\(["\\bfnrt])/g, (_, ch) => ({ '"': '"', "\\": "\\", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" })[ch] ?? ch);
+    return decodeBasicString(body, true);
   }
   if (s.startsWith("'''") && s.endsWith("'''") && s.length >= 6) {
     let body = s.slice(3, -3);
@@ -254,11 +280,7 @@ function parseTomlValue(raw) {
     return body;
   }
   if (s.startsWith('"') && s.endsWith('"')) {
-    try {
-      return JSON.parse(s);
-    } catch {
-      return s.slice(1, -1);
-    }
+    return decodeBasicString(s.slice(1, -1));
   }
   if (s.startsWith("'") && s.endsWith("'")) {
     return s.slice(1, -1);
@@ -277,7 +299,7 @@ function parseTomlValue(raw) {
       if (eq === -1) continue;
       const keySegs = parseTomlHeaderPath(pair.slice(0, eq));
       const key = keySegs[0] ?? pair.slice(0, eq).trim();
-      obj[key] = parseTomlValue(pair.slice(eq + 1));
+      setOwnValue(obj, key, parseTomlValue(pair.slice(eq + 1)));
     }
     return obj;
   }
@@ -347,7 +369,7 @@ function splitTopLevel(str, delimiter) {
 export function parseCodexMcpServers(tomlText, options = {}) {
   const { strict = false, onInvalidEntry = null } = options ?? {};
   const lines = String(tomlText ?? "").split(/\r?\n/);
-  const rawMap = {};
+  const rawMap = Object.create(null);
   let currentPath = [];
   let currentScopePrefix = "";
   const arrayTableCounters = new Map();
@@ -384,9 +406,9 @@ export function parseCodexMcpServers(tomlText, options = {}) {
       currentPath = segs;
       if (currentPath[0] === "mcp_servers" && currentPath.length >= 2) {
         const serverName = currentPath[1];
-        rawMap[serverName] ??= {};
+        rawMap[serverName] ??= Object.create(null);
         if (currentPath.length === 3) {
-          rawMap[serverName][currentPath[2]] ??= {};
+          rawMap[serverName][currentPath[2]] ??= Object.create(null);
         }
       }
       continue;
@@ -419,22 +441,22 @@ export function parseCodexMcpServers(tomlText, options = {}) {
 
     const val = parseTomlValue(valPart);
     const serverName = currentPath[1];
-    rawMap[serverName] ??= {};
+    rawMap[serverName] ??= Object.create(null);
     if (currentPath.length === 2) {
       if (keySegments.length === 2) {
         rawMap[serverName][key] =
           rawMap[serverName][key] && typeof rawMap[serverName][key] === "object"
             ? rawMap[serverName][key]
-            : {};
-        rawMap[serverName][key][keySegments[1]] = val;
+            : Object.create(null);
+        setOwnValue(rawMap[serverName][key], keySegments[1], val);
       } else {
         rawMap[serverName][key] = val;
       }
     } else if (currentPath.length === 3) {
       const subKey = currentPath[2];
-      rawMap[serverName][subKey] ??= {};
+      rawMap[serverName][subKey] ??= Object.create(null);
       if (typeof rawMap[serverName][subKey] === "object") {
-        rawMap[serverName][subKey][key] = val;
+        setOwnValue(rawMap[serverName][subKey], key, val);
       }
     }
   }
@@ -451,11 +473,11 @@ export function parseCodexMcpServers(tomlText, options = {}) {
         http_headers: obj.http_headers,
         bearer_token_env_var: obj.bearer_token_env_var,
       });
-      servers[name] = {
+      setOwnValue(servers, name, {
         name,
         enabled: obj.enabled !== false,
         transport,
-      };
+      });
     } catch (err) {
       if (strict) {
         throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);

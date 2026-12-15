@@ -908,18 +908,91 @@ export async function mount(root, api) {
     ]);
   }
 
+  function formatRelativeSyncTime(date) {
+    const diffMs = Math.max(0, Date.now() - date.getTime());
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return t("navSyncJustNow");
+    if (mins < 60) return t("navSyncMinutesAgo", { n: mins });
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return t("navSyncHoursAgo", { n: hours });
+    return t("navSyncDaysAgo", { n: Math.floor(hours / 24) });
+  }
+
+  function refreshRelativeSyncTime() {
+    const node = rootEl.querySelector(".mh-nav-sync")?.querySelector("time");
+    if (!node) return;
+    const date = new Date(node.getAttribute("datetime"));
+    if (Number.isNaN(date.getTime())) return;
+    const text = formatRelativeSyncTime(date);
+    // Update only the label: no backend read, input replacement, or focus loss.
+    if (node.textContent !== text) node.textContent = text;
+  }
+
   function renderTabs() {
     const autoSyncFeatureOn = state.overview?.features?.autoSyncEnabled !== false;
     const autoSyncOn = autoSyncFeatureOn && Boolean(state.overview?.autoSync?.enabled);
     const hasSyncStatus = !autoSyncFeatureOn || typeof state.overview?.autoSync?.enabled === "boolean";
     const lastSyncedAt = state.overview?.summary?.lastSyncedAt;
     const lastSync = lastSyncedAt ? new Date(lastSyncedAt) : null;
+    const validLastSync = lastSync && !Number.isNaN(lastSync.getTime()) ? lastSync : null;
+    const fullTimeText = validLastSync
+      ? t("navLastSync", { time: validLastSync.toLocaleString(state.locale, { dateStyle: "short", timeStyle: "short" }) })
+      : "";
+    const latestLog = (state.overview?.autoSyncLogs ?? [])[0];
+    const hasSyncError = autoSyncOn && latestLog?.status === "blocked";
+    const goAutoSync = () => {
+      if (state.tab !== "autosync") {
+        state.tab = "autosync";
+        render();
+      }
+    };
     const tabs = [
       ["servers", t("tabServers"), "package"],
       ["targets", t("tabTargets"), "layers"],
       ["autosync", t("tabAutoSync"), "sync"],
       ["project-backups", t("tabProjectBackups"), "database"],
     ];
+    let syncFeedback = null;
+    if (hasSyncStatus) {
+      if (hasSyncError) {
+        syncFeedback = el("button", {
+          type: "button",
+          className: "mh-nav-sync-btn is-error",
+          title: fullTimeText ? `${t("navAutoSyncError")} · ${fullTimeText}` : t("navAutoSyncError"),
+          onClick: goAutoSync,
+        }, [el("span", { text: t("navAutoSyncError") })]);
+      } else if (!autoSyncOn) {
+        syncFeedback = el("button", {
+          type: "button",
+          className: "mh-nav-sync-btn is-paused",
+          title: fullTimeText ? `${t("navAutoSyncOff")} · ${fullTimeText}` : t("navAutoSyncOff"),
+          onClick: goAutoSync,
+        }, [el("span", { text: t("navAutoSyncPaused") })]);
+      } else if (validLastSync) {
+        syncFeedback = el("button", {
+          type: "button",
+          className: "mh-nav-sync-btn",
+          title: fullTimeText,
+          onClick: goAutoSync,
+        }, [
+          icon("clock", 13),
+          el("time", {
+            datetime: validLastSync.toISOString(),
+            text: formatRelativeSyncTime(validLastSync),
+          }),
+        ]);
+      } else {
+        syncFeedback = el("button", {
+          type: "button",
+          className: "mh-nav-sync-btn",
+          title: t("navAutoSyncOn"),
+          onClick: goAutoSync,
+        }, [
+          icon("clock", 13),
+          el("span", { text: t("navAutoSyncOn") }),
+        ]);
+      }
+    }
     return el("div", { className: "mh-nav-bar" }, [
       el(
         "div",
@@ -944,26 +1017,7 @@ export async function mount(root, api) {
           ),
         ),
       ),
-      hasSyncStatus ? el("div", { className: "mh-nav-sync" }, [
-        el("button", {
-          type: "button",
-          className: `mh-status-pill mh-nav-sync-pill ${autoSyncOn ? "is-ok" : "is-muted"}`,
-          title: t(autoSyncOn ? "navAutoSyncOn" : "navAutoSyncOff"),
-          onClick: () => {
-            if (state.tab !== "autosync") {
-              state.tab = "autosync";
-              render();
-            }
-          },
-        }, [
-          el("span", { className: "mh-dot" }),
-          t("navAutoSync"),
-        ]),
-        lastSync && !Number.isNaN(lastSync.getTime()) ? el("time", {
-          datetime: lastSync.toISOString(),
-          text: t("navLastSync", { time: lastSync.toLocaleString(state.locale, { dateStyle: "short", timeStyle: "short" }) }),
-        }) : null,
-      ]) : null,
+      syncFeedback ? el("div", { className: "mh-nav-sync" }, [syncFeedback]) : null,
     ]);
   }
 
@@ -1157,7 +1211,9 @@ export async function mount(root, api) {
   // Zero-I/O revision heartbeat so background auto-sync updates reflect automatically in UI
   let pollInFlight = false;
   const pollTimer = setInterval(async () => {
-    if (api.signal.aborted || pollInFlight || state.loading || state.syncing || state.modal || state.searchComposing) {
+    if (disposed || api.signal.aborted) return;
+    refreshRelativeSyncTime();
+    if (pollInFlight || state.loading || state.syncing || state.modal || state.searchComposing || state.projectDirComposing) {
       return;
     }
     const knownRev = state.overview?.revision ?? 0;

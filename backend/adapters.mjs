@@ -8,7 +8,7 @@
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
+import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/models.mjs";
 import { parseDshCordisMcpServers, updateDshCordisYaml } from "./dsh-yaml.mjs";
 import { parseHermesMcpServers, updateHermesYaml } from "./hermes-yaml.mjs";
 import { parseCodexMcpServers, updateCodexToml } from "./toml.mjs";
@@ -804,11 +804,11 @@ export function parseTargetConfigText(target, rawText, { strict = false } = {}) 
     if (section && typeof section === "object" && !Array.isArray(section)) {
       for (const [name, entry] of Object.entries(section)) {
         try {
-          servers[name] = {
+          setOwnValue(servers, name, {
             name,
             enabled: entry.enabled !== false && entry.disabled !== true,
             transport: normalizeTransport(entry),
-          };
+          });
         } catch (err) {
           if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
           invalidEntries.push(name);
@@ -877,7 +877,7 @@ export async function applyTargetMutations(target, upserts, removals) {
       delete section[name];
     }
     for (const [name, server] of Object.entries(upserts)) {
-      section[name] = serializeJsonEntry(server, target.format, section[name]);
+      setOwnValue(section, name, serializeJsonEntry(server, target.format, Object.hasOwn(section, name) ? section[name] : undefined));
     }
     const nextDoc = { ...doc, mcp: { ...existingMcp, servers: section } };
     if (hasLegacyServers) {
@@ -899,7 +899,7 @@ export async function applyTargetMutations(target, upserts, removals) {
       delete section[name];
     }
     for (const [name, server] of Object.entries(upserts)) {
-      section[name] = serializeJsonEntry(server, target.format, section[name]);
+      setOwnValue(section, name, serializeJsonEntry(server, target.format, Object.hasOwn(section, name) ? section[name] : undefined));
     }
 
     const nextDoc = { ...doc, [rootKey]: section };

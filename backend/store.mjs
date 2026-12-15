@@ -1,16 +1,24 @@
 /**
- * Persistent state & backup store inside `$CODEXHOST_DATA_DIR/host-extension-data/mcp-hub/`.
+ * Persistent state & backup store inside `$CODEXHOST_DATA_DIR/host-extension-data/mcp-sync-hub/`.
  */
 
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteText } from "./adapters.mjs";
+import { BACKUPS_PER_CONFIG_FILE } from "../shared/backup-policy.mjs";
 
 const STATE_FILE = "hub-state.json";
 const AUTOSYNC_LOGS_FILE = "autosync-logs.json";
 const BACKUPS_DIR = "backups";
-const MAX_BACKUPS = 40;
+
+function backupConfigKey(configPath) {
+  const value = String(configPath ?? "");
+  // Handle Windows metadata consistently even when inspecting it on another OS.
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(value)) return path.win32.resolve(value).toLowerCase();
+  const absolute = path.resolve(value);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
 
 export function createDefaultAutoSync() {
   return {
@@ -74,6 +82,7 @@ export class HubStore {
     this.statePath = path.join(dataDir, STATE_FILE);
     this.autoSyncLogsPath = path.join(dataDir, AUTOSYNC_LOGS_FILE);
     this.backupsDir = path.join(dataDir, BACKUPS_DIR);
+    this.lastBackupTime = 0;
   }
 
   async loadAutoSyncLogs() {
@@ -149,9 +158,11 @@ export class HubStore {
 
   async createBackup({ targetId, targetName, configPath, content }) {
     await mkdir(this.backupsDir, { recursive: true });
-    const now = new Date();
+    // Preserve creation order even when several backups share one clock tick.
+    const now = new Date(Math.max(Date.now(), this.lastBackupTime + 1));
+    this.lastBackupTime = now.getTime();
     const stamp = now.toISOString().replace(/[:.]/g, "-");
-    const suffix = randomBytes(2).toString("hex");
+    const suffix = randomBytes(6).toString("hex");
     const safeTarget = String(targetId).replace(/[^a-zA-Z0-9_-]/g, "_");
     const id = `${stamp}_${suffix}_${safeTarget}`;
     const ext = configPath.endsWith(".toml")
@@ -175,7 +186,7 @@ export class HubStore {
     await atomicWriteText(path.join(this.backupsDir, metaFile), JSON.stringify(meta, null, 2) + "\n", {
       mode: 0o600,
     });
-    await this.#pruneBackups();
+    await this.#pruneBackups(configPath);
     return meta;
   }
 
@@ -212,15 +223,26 @@ export class HubStore {
     const meta = await this.readBackupMeta(backupId);
     const payloadPath = path.join(this.backupsDir, path.basename(meta.payloadFile));
     const content = await readFile(payloadPath, "utf8");
-    beforeRestore?.(meta);
+    // Read the selected payload before pruning: the safety backup may evict it.
+    let current;
+    try { current = await readFile(meta.configPath, "utf8"); }
+    catch (err) { if (err?.code !== "ENOENT") throw err; }
+    if (current !== undefined && current !== content) {
+      await this.createBackup({ targetId: meta.targetId, targetName: meta.targetName,
+        configPath: meta.configPath, content: current });
+    }
+    await beforeRestore?.(meta);
     await atomicWriteText(meta.configPath, content);
     return meta;
   }
 
-  async #pruneBackups() {
-    const metas = await this.listBackups();
-    if (metas.length <= MAX_BACKUPS) return;
-    for (const old of metas.slice(MAX_BACKUPS)) {
+  async #pruneBackups(configPath) {
+    const key = backupConfigKey(configPath);
+    // A busy AI must not evict another AI's history. Different projects and
+    // changed configuration paths also have independent retention budgets.
+    const metas = (await this.listBackups()).filter((meta) =>
+      typeof meta.configPath === "string" && backupConfigKey(meta.configPath) === key);
+    for (const old of metas.slice(BACKUPS_PER_CONFIG_FILE)) {
       await rm(path.join(this.backupsDir, `${old.id}.meta.json`), { force: true }).catch(() => {});
       await rm(path.join(this.backupsDir, path.basename(old.payloadFile)), { force: true }).catch(() => {});
     }

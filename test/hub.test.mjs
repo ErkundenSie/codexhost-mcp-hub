@@ -4749,9 +4749,9 @@ test("AI top-selector layout has no ambiguous client switch and formats JSONC co
   const sync=renderAutoSyncTab(ctx);assert.match(sync.textContent,/语法损坏/);await findButton(sync,'清空日志').fire('click');assert.deepEqual(calls,['autosync/clear-logs']);assert.deepEqual(state.overview.autoSyncLogs,[]);
   const removeAction=sync.querySelectorAll('.mh-as-action-row')[2];
   assert.equal(removeAction.querySelector('.mh-as-action-title').textContent,'联动移除');
-  const warning=removeAction.querySelector('.mh-as-action-desc');assert.equal(warning.textContent,'谨慎开启');assert.ok(warning.classList.contains('is-warning'));
+  const warning=removeAction.querySelector('.mh-as-action-desc');assert.equal(warning.textContent,'删除配置时同步移除其他 AI 中的对应项，请谨慎开启');assert.ok(warning.classList.contains('is-warning'));
   assert.equal(removeAction.querySelectorAll('.mh-as-badge-warn').length,0);
-  ctx.t=createTranslator('en');assert.equal(renderAutoSyncTab(ctx).querySelectorAll('.mh-as-action-row')[2].querySelector('.mh-as-action-desc').textContent,'Enable with care');
+  ctx.t=createTranslator('en');assert.equal(renderAutoSyncTab(ctx).querySelectorAll('.mh-as-action-row')[2].querySelector('.mh-as-action-desc').textContent,'Also removes this MCP from other AIs; enable with care');
 });
 
 test("Figma bilingual buttons and option labels never end in parenthesized counts; CSS retains native responsive tokens",async()=>{
@@ -5118,7 +5118,7 @@ test("AI targets custom add and native edit flow across clients open their exist
   t.after(() => { abort.abort(); unmount(); });
   await findButton(root, "AI 配置").fire("click");
 
-  const addButtons = root.querySelectorAll("button").filter(button => button.textContent === "+ 添加");
+  const addButtons = root.querySelectorAll("button").filter(button => button.textContent === "添加");
   assert.equal(addButtons.length, 1);
   await addButtons[0].fire("click");
   const dialog = () => root.querySelector('[role="dialog"]');
@@ -5166,8 +5166,8 @@ test("Shared header keeps both configuration shortcuts usable across all four mo
     assert.equal(tab().getAttribute("aria-selected"), "true");
     assert.equal(root.querySelector("h1").textContent, "MCP 统一中心");
     const sync = root.querySelector(".mh-nav-sync");
-    assert.equal(sync.textContent, "自动同步");
-    assert.equal(sync.querySelector(".mh-status-pill").getAttribute("title"), "自动同步已关闭");
+    assert.equal(sync.textContent, "已暂停");
+    assert.equal(sync.querySelector(".mh-nav-sync-btn").getAttribute("title"), "自动同步已关闭");
     assert.equal(sync.querySelector("time"), null);
 
     assert.equal(shortcut("快速配置").disabled, false);
@@ -6015,7 +6015,7 @@ test("v2.7.1 P2: frontend 401/403 needsAuth priority, modal busy/stale-close gua
     },
   };
   pCtx.render();
-  await findButton(pTree, "应用").fire("click");
+  await findButton(pTree, "写入").fire("click");
   assert.equal(projToasts.at(-1)?.isErr, true);
   assert.match(pTree.textContent, /TOML parse error/);
   assert.match(pTree.textContent, /shared/);
@@ -6228,8 +6228,9 @@ test("UI/UX interactions: target whole-card toggle, inline Enter/Escape shortcut
     state: { overview: { targets: [tgCodex], servers: [srvA], features: {}, autoSync: { enabled: true, targetIds: ["codex"] }, autoSyncLogs: [] } },
     t: tr, sortedTargets: () => [tgCodex], managedTargets: () => [tgCodex], render: () => {}, showToast: () => {},
   });
-  const scopeHead = asTree.querySelector(`[aria-label="${tr("autoSyncScopeTitle")}"] .mh-as-card-head`);
-  assert.ok(scopeHead || asTree.querySelectorAll(".mh-as-card-head").some((h) => h.textContent === tr("autoSyncScopeTitle")), "scopeCard uses a real DOM header");
+  const scopeCardEl = asTree.querySelector(".mh-as-card-scope");
+  const scopeHead = scopeCardEl?.querySelector(".mh-as-card-head");
+  assert.ok(scopeHead && scopeHead.textContent.includes(tr("autoSyncTargetsTitle")), "scopeCard uses a real DOM header");
 
   // 6. Mounted page: toast ARIA live attributes & modal close restores focus to opener
   const controller = new AbortController();
@@ -7121,7 +7122,7 @@ test("AI target native config preview handles async race conditions, error clear
   pendingByTarget.set("cursor", slowCursor);
   await findButton(root, "AI 配置").fire("click");
   assert.equal(root.querySelector(".mh-target-mcp-title").textContent, "MCP 服务");
-  assert.equal(root.querySelector(".mh-target-mcp-scope").textContent, "仅切换当前 AI");
+  assert.equal(root.querySelector(".mh-target-mcp-scope").textContent, "开关仅对当前 AI 生效");
   assert.equal(root.querySelectorAll(".mh-detail-path").length, 1, "config path is shown only once");
   assert.match(root.querySelector(".mh-target-raw-box").textContent, /正在读取配置文件/);
 
@@ -7150,7 +7151,7 @@ test("AI target native config preview handles async race conditions, error clear
   assert.match(codeNode.textContent, /<script>alert\(1\)<\/script>/);
   assert.equal(codeNode.querySelector("script"), null, "raw config text must be rendered via safe textContent");
   const readsBeforeRerender = readCalls.length;
-  await root.querySelector(".mh-path-help-button").fire("click");
+  await root.querySelectorAll(".mh-client-select")[0].fire("click");
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(readCalls.length, readsBeforeRerender, "unrelated re-renders must not refetch targets/read-raw");
 

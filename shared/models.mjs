@@ -5,6 +5,12 @@
 
 export const TRANSPORT_TYPES = ["stdio", "http", "sse"];
 
+/** Store user-supplied dictionary keys as data, including the legacy __proto__ accessor. */
+export function setOwnValue(record, key, value) {
+  Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true });
+  return value;
+}
+
 /**
  * Clean a string-to-string map (env or headers).
  */
@@ -14,7 +20,7 @@ export function cleanStringMap(input) {
   for (const [k, v] of Object.entries(input)) {
     const key = String(k).trim();
     if (!key || v === undefined || v === null) continue;
-    out[key] = String(v);
+    setOwnValue(out, key, String(v));
   }
   return out;
 }
@@ -210,7 +216,7 @@ export function resolveTransportForTarget(transport, target, homeDir) {
     for (const [k, v] of Object.entries(obj)) {
       const next = expandStr(v);
       if (next !== v) changed = true;
-      out[k] = next;
+      setOwnValue(out, k, next);
     }
     return changed ? out : obj;
   };
@@ -332,7 +338,7 @@ export function transportSignature(transport) {
     const keys = Object.keys(obj).sort();
     if (keys.length === 0) return undefined;
     const out = {};
-    for (const k of keys) out[k] = obj[k];
+    for (const k of keys) setOwnValue(out, k, obj[k]);
     return out;
   };
   if (transport.type === "stdio") {

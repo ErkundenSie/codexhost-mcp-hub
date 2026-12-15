@@ -17,6 +17,7 @@ import {
   parseMcpJsonInput,
   resolveTargetServerName,
   resolveTransportForTarget,
+  setOwnValue,
   transportSignature,
 } from "../shared/models.mjs";
 import {
@@ -65,6 +66,12 @@ export function createHubController({
   };
 
   let revision = 1;
+  // Publish persistent mutations only after a successful atomic save. All state
+  // writers share this entry so other mounted pages never miss a CRUD update.
+  async function saveState(state) {
+    await store.save(state);
+    revision++;
+  }
   /** @type {Map<string, Map<string, { sig: string, enabled: boolean, transport: object }>>} */
   const baselineByTarget = new Map();
   /** @type {Array<object>} */
@@ -401,7 +408,7 @@ export function createHubController({
   }
 
   function computeTargetDiff(state, targetScan, includeDisabled = false) {
-    const desired = {};
+    const desired = Object.create(null);
     if (targetScan.enabled || includeDisabled) {
       for (const server of state.servers) {
         if (!server.enabled) continue;
@@ -488,8 +495,9 @@ export function createHubController({
   }
 
   function getManagedOwnerId(state, targetId, serverName) {
-    const explicit = state.managedOwnersByTarget?.[targetId]?.[serverName];
-    if (explicit) return explicit;
+    const owners = state.managedOwnersByTarget?.[targetId];
+    const explicit = owners && Object.hasOwn(owners, serverName) ? owners[serverName] : null;
+    if (typeof explicit === "string" && explicit) return explicit;
     if ((state.managedKeysByTarget?.[targetId] ?? []).includes(serverName)) {
       const matching = state.servers.filter((s) => s.name === serverName);
       if (matching.length === 1) return matching[0].id;
@@ -520,7 +528,7 @@ export function createHubController({
     }
     state.managedOwnersByTarget ??= {};
     state.managedOwnersByTarget[targetId] ??= {};
-    state.managedOwnersByTarget[targetId][serverName] = serverId;
+    setOwnValue(state.managedOwnersByTarget[targetId], serverName, serverId);
     const set = new Set(state.managedKeysByTarget[targetId] ?? []);
     set.add(serverName);
     state.managedKeysByTarget[targetId] = [...set];
@@ -690,7 +698,7 @@ export function createHubController({
         const persistReconcile = async () => {
           const fresh = locked ? state : await store.load();
           if (reconcileAutoSyncWithSetting(fresh, autoSyncEnabled)) {
-            await store.save(fresh);
+            await saveState(fresh);
           }
           state = fresh;
           targets = await scanTargets(state);
@@ -949,7 +957,7 @@ export function createHubController({
         });
       }
 
-      await store.save(state);
+      await saveState(state);
       return buildOverview({ locked: true });
     });
   }
@@ -963,7 +971,7 @@ export function createHubController({
       }
       state.servers = state.servers.filter((s) => s.id !== id);
       normalizeSingleVariantAlias(state, target.name);
-      await store.save(state);
+      await saveState(state);
       oauth.cancelLogin(id);
       await oauth.deleteCardToken(id);
       return buildOverview({ locked: true });
@@ -977,7 +985,7 @@ export function createHubController({
       if (!server) throw new Error("Server not found");
       server.enabled = typeof enabled === "boolean" ? enabled : !server.enabled;
       server.updatedAt = new Date().toISOString();
-      await store.save(state);
+      await saveState(state);
       return buildOverview({ locked: true });
     });
   }
@@ -999,7 +1007,7 @@ export function createHubController({
         server.enabled = true;
       }
       server.updatedAt = new Date().toISOString();
-      await store.save(state);
+      await saveState(state);
       return buildOverview({ locked: true });
     });
   }
@@ -1120,7 +1128,7 @@ export function createHubController({
       }
 
       if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
-      await store.save(state);
+      await saveState(state);
       return {
         updatedCount,
         errorCount: results.filter((r) => r.status === "error").length,
@@ -1155,7 +1163,7 @@ export function createHubController({
       server.targets = syncedIds;
       if (syncedIds.length > 0) server.enabled = true;
       server.updatedAt = new Date().toISOString();
-      await store.save(state);
+      await saveState(state);
       return buildOverview({ locked: true });
     });
   }
@@ -1190,7 +1198,7 @@ export function createHubController({
         if (!targetScan || !targetScan.enabled) continue;
 
         const nativeByName = new Map(targetScan.nativeServers.map((ns) => [ns.name, ns]));
-        const upserts = {};
+        const upserts = Object.create(null);
         const removals = [];
         const upsertOwners = new Map();
         const plannedMutations = [];
@@ -1312,7 +1320,7 @@ export function createHubController({
         }
       }
       if (updatedCount > 0) state.lastSyncedAt = now;
-      await store.save(state);
+      await saveState(state);
       return {
         updatedCount,
         skippedCount,
@@ -1355,7 +1363,7 @@ export function createHubController({
         affected++;
       }
 
-      await store.save(state);
+      await saveState(state);
       return { affected, overview: await buildOverview({ locked: true }) };
     });
   }
@@ -1407,7 +1415,7 @@ export function createHubController({
         }
       }
 
-      await store.save(state);
+      await saveState(state);
       return { added, updated, overview: await buildOverview({ locked: true }) };
     });
   }
@@ -1582,7 +1590,7 @@ export function createHubController({
         }
       }
 
-      await store.save(state);
+      await saveState(state);
       return { added, updated, skippedBuiltin, overview: await buildOverview({ locked: true }) };
     });
   }
@@ -1629,7 +1637,7 @@ export function createHubController({
           continue;
         }
 
-        const upserts = {};
+        const upserts = Object.create(null);
         for (const name of [...diff.adds, ...diff.updates]) {
           upserts[name] = diff.desired[name];
         }
@@ -1672,7 +1680,7 @@ export function createHubController({
       if (updatedCount > 0) {
         state.lastSyncedAt = new Date().toISOString();
       }
-      await store.save(state);
+      await saveState(state);
       return {
         updatedCount,
         errorCount: results.filter((r) => r.status === "error").length,
@@ -1704,8 +1712,7 @@ export function createHubController({
         }
         state.targetEnabledOverrides[targetId] = enabled;
       }
-      await store.save(state);
-      revision++;
+      await saveState(state);
       await syncWatchers(state, await scanTargets(state));
       return buildOverview({ locked: true });
     });
@@ -1724,7 +1731,12 @@ export function createHubController({
       if (!before) throw new Error("Target not found");
       const trimmed = String(configPath ?? "").trim();
       if (trimmed && !path.isAbsolute(trimmed)) throw new Error("Expected an absolute configuration path");
-      if (!trimmed) {
+      const custom = state.customTargets.find((t) => t.id === targetId);
+      if (custom) {
+        if (!trimmed) throw new Error("Custom target requires an absolute configuration path");
+        custom.configPath = trimmed;
+        delete state.targetPathOverrides[targetId];
+      } else if (!trimmed) {
         delete state.targetPathOverrides[targetId];
       } else {
         state.targetPathOverrides[targetId] = trimmed;
@@ -1734,7 +1746,7 @@ export function createHubController({
       target.bindingsPathChanged ||= pathKey(before.configPath) !== pathKey(target.configPath);
       target.requiresPathConfirmation ||= pathKey(before.configPath) !== pathKey(target.configPath);
       acceptTargetConfigPath(state, target);
-      await store.save(state);
+      await saveState(state);
       baselineByTarget.delete(targetId);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
@@ -1747,7 +1759,7 @@ export function createHubController({
       const cleanName = String(name ?? "").trim();
       const cleanPath = String(configPath ?? "").trim();
       const cleanKey = String(rootKey ?? "mcpServers").trim() || "mcpServers";
-      if (!cleanName || !cleanPath) {
+      if (!cleanName || !cleanPath || !path.isAbsolute(cleanPath)) {
         throw new Error("Custom target requires both name and absolute configPath");
       }
       const state = await store.load();
@@ -1759,7 +1771,7 @@ export function createHubController({
       if (Array.isArray(state.enabledTargets) && !state.enabledTargets.includes(id)) {
         state.enabledTargets.push(id);
       }
-      await store.save(state);
+      await saveState(state);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
       return buildOverview({ locked: true });
@@ -1782,7 +1794,7 @@ export function createHubController({
       for (const s of state.servers) {
         s.targets = (s.targets ?? []).filter((id) => id !== targetId);
       }
-      await store.save(state);
+      await saveState(state);
       const scanned = await scanTargets(state);
       await syncWatchers(state, scanned);
       return buildOverview({ locked: true });
@@ -1817,7 +1829,7 @@ export function createHubController({
       const enabledServers = state.servers.filter(
         (s) => s.enabled && !s.isLoopback && !detectBuiltinMcp(s.name, s.transport).isBuiltin,
       );
-      const upserts = {};
+      const upserts = Object.create(null);
       const duplicateNames = [];
       for (const srv of enabledServers) {
         if (!upserts[srv.name]) {
@@ -1837,7 +1849,7 @@ export function createHubController({
       for (const desc of descriptors) {
         if (!selected.has(desc.id)) continue;
         try {
-          const descUpserts = {};
+          const descUpserts = Object.create(null);
           for (const srv of Object.values(upserts)) {
             const nativeName = resolveTargetServerName(srv.name, desc);
             descUpserts[nativeName] = {
@@ -1922,7 +1934,7 @@ export function createHubController({
               status: nextStatus,
               checkedAt: new Date().toISOString(),
             };
-            await store.save(st);
+            await saveState(st);
           }
         });
       } catch {
@@ -2003,8 +2015,7 @@ export function createHubController({
             freshState.authHintsByUrl[urlKey] = hint;
             if (hint.needsAuth) needsAuthCount++;
           }
-          await store.save(freshState);
-          revision++;
+          await saveState(freshState);
         });
       }
 
@@ -2044,7 +2055,7 @@ export function createHubController({
         watcher.markSelfWrite(restoredTarget.id, 1800, restoredFresh?.rawText);
       }
       revision++;
-      return { restored: meta, overview: await buildOverview({ locked: true }) };
+      return { restored: meta, backups: await store.listBackups(), overview: await buildOverview({ locked: true }) };
     });
   }
 
@@ -2244,20 +2255,17 @@ export function createHubController({
       let stateDirty = false;
 
       const findOrCreateHubServer = (name, entry, prevSig) => {
+        const sameName = state.servers.filter(
+          (s) => resolveTargetServerName(s.name, sourceTarget) === name,
+        );
         const ownerId = getManagedOwnerId(state, sourceTargetId, name);
         let srv = ownerId ? state.servers.find((s) => s.id === ownerId) : null;
-        if (!srv && prevSig) {
-          srv = state.servers.find(
-            (s) =>
-              resolveTargetServerName(s.name, sourceTarget) === name &&
-              transportSignature(resolveTransportForTarget(s.transport, sourceTarget, home)) === prevSig,
-          );
-        }
         if (!srv) {
-          const sameName = state.servers.filter(
-            (s) => resolveTargetServerName(s.name, sourceTarget) === name,
+          // A name is not an account identity. Reuse only the previous exact
+          // configuration (updates), or an identical new configuration (adds).
+          srv = sameName.find(
+            (s) => transportSignature(resolveTransportForTarget(s.transport, sourceTarget, home)) === (prevSig ?? entry.sig),
           );
-          if (sameName.length === 1) srv = sameName[0];
         }
         if (srv) {
           const prevAuth = Object.entries(srv.transport?.headers ?? {}).find(
@@ -2275,11 +2283,27 @@ export function createHubController({
           srv.isLoopback = isCodexhostLoopbackServer(srv.name, entry.transport);
           srv.updatedAt = now;
         } else {
+          const canonicalNames = new Set(sameName.map((s) => s.name));
+          const hubName = canonicalNames.size === 1 ? sameName[0].name : name;
+          const siblings = state.servers.filter((s) => s.name === hubName);
+          const label = (ids) => ids.slice(0, 2)
+            .map((id) => scanById.get(id)?.shortName || scanById.get(id)?.name || id).join("/");
+          const uniqueAlias = (base) => {
+            let value = base;
+            for (let n = 2; siblings.some((s) => s.alias === value); n++) value = `${base} (${n})`;
+            return value;
+          };
+          for (const sibling of siblings) {
+            if (sibling.alias) continue;
+            sibling.alias = uniqueAlias(label(sibling.targets || []) || sibling.transport.type || "v1");
+            sibling.autoAlias = true;
+          }
+          const alias = siblings.length ? uniqueAlias(label([sourceTargetId])) : "";
           srv = {
             id: randomUUID(),
-            name,
-            alias: "",
-            autoAlias: false,
+            name: hubName,
+            alias,
+            autoAlias: Boolean(alias),
             description: "",
             enabled: entry.enabled !== false,
             transport: entry.transport,
@@ -2335,6 +2359,8 @@ export function createHubController({
             const destOwnerId = getManagedOwnerId(state, destId, destName);
             // Respect intentional same-name variant isolation
             if (destOwnerId && destOwnerId !== hubSrv.id) continue;
+            if (destNative && !destOwnerId &&
+              transportSignature(destNative.transport) !== transportSignature(resolveTransportForTarget(prev.transport, plan.target, home))) continue;
             if (cfg.updateScope === "existing-only") {
               const hasExisting = Boolean(destNative) || (hubSrv.targets ?? []).includes(destId);
               if (!hasExisting) continue;
@@ -2383,6 +2409,8 @@ export function createHubController({
             }
             const destOwnerId = getManagedOwnerId(state, destId, destName);
             if (destOwnerId && (!hubSrv || destOwnerId !== hubSrv.id)) continue;
+            if (!destOwnerId && transportSignature(destNative.transport) !==
+              transportSignature(resolveTransportForTarget(prev.transport, plan.target, home))) continue;
             plan.removals.push(destName);
             plan.changes.push({ hubSrv, destName, log });
           }
@@ -2422,8 +2450,7 @@ export function createHubController({
 
       if (stateDirty) {
         if (propagated > 0) state.lastSyncedAt = now;
-        await store.save(state);
-        revision++;
+        await saveState(state);
       }
       await logPersistChain;
       return { propagated };
@@ -2519,8 +2546,7 @@ export function createHubController({
         setManagedOwner(state, targetId, change.nativeName, server.id);
         change.serverId = server.id;
       }
-      await store.save(state);
-      revision++;
+      await saveState(state);
 
       const plans = new Map();
       const candidates = [];
@@ -2620,8 +2646,7 @@ export function createHubController({
         }
       }
       if (updatedCount) state.lastSyncedAt = new Date().toISOString();
-      await store.save(state);
-      revision++;
+      await saveState(state);
       return { updatedCount, errorCount: results.filter((r) => r.status === "error").length,
         results, overview: await buildOverview({ locked: true }) };
     });
@@ -2738,8 +2763,7 @@ export function createHubController({
       }
 
       if (stateDirty) {
-        await store.save(state);
-        revision++;
+        await saveState(state);
       }
       return { updatedTargets };
     });
@@ -2779,7 +2803,7 @@ export function createHubController({
       if (disposed) return;
       let changed = false;
       if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
-        await store.save(state);
+        await saveState(state);
         changed = true;
         if (disposed) return;
       }
@@ -2822,7 +2846,7 @@ export function createHubController({
         lastPluginSetting: autoSyncEnabled,
       });
       state.autoSync = next;
-      await store.save(state);
+      await saveState(state);
       const scanned = await scanTargets(state);
       // Reset baselines when enabling so existing differences never burst-sync
       if (next.enabled && !prev.enabled) {
@@ -2916,7 +2940,7 @@ export function createHubController({
           },
           updatedAt: new Date().toISOString(),
         };
-        await store.save(state);
+        await saveState(state);
       }
       return buildOverview({ locked: true });
     });
@@ -2971,8 +2995,7 @@ export function createHubController({
         },
         updatedAt: new Date().toISOString(),
       };
-      await store.save(state);
-      revision++;
+      await saveState(state);
       return buildOverview({ locked: true });
     });
   }
@@ -2992,7 +3015,7 @@ export function createHubController({
         const scanned = await scanTargets(state);
         if (backgroundInitialized) {
           if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
-            await store.save(state);
+            await saveState(state);
           }
           await syncWatchers(state, scanned, autoSyncEnabled);
           syncOAuthAutoRefresh(oauthEnabled);

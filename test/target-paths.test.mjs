@@ -426,11 +426,11 @@ test("compact AI cards retain full-name access, separate readonly cards, and hav
   assert.match(css, /\.mh-target-mcp-card\.is-on\s*\{[^}]*background:var\(--mh-primary-soft\)/, 'enabled MCP cards should show a subtle primary tint alongside the toggle switch');
   const manageCss = css.match(/\.mh-detail-manage-control\s*\{([^}]+)\}/)[1];
   assert.match(manageCss, /border:0;[^}]*background:transparent/, 'management toggle row must not render a button-like outer box');
-  assert.match(css.match(/\.mh-path-edit-trigger\s*\{([^}]+)\}/)[1], /border:1px solid var\(--mh-border-strong\);[^}]*color:var\(--mh-text-secondary\)/);
-  assert.match(css.match(/\.mh-target-raw-copy\s*\{([^}]+)\}/)[1], /color:var\(--mh-text-secondary\)/);
+  assert.match(css.match(/\.mh-path-edit-trigger\s*\{([^}]+)\}/)[1], /border:1px solid var\(--mh-border-strong\);[^}]*color:#1e293b/);
+  assert.match(css.match(/\.mh-target-raw-copy\s*\{([^}]+)\}/)[1], /color:#1e293b/);
   assert.match(css, /\.mh-path-edit-trigger:hover,\.mh-path-edit-trigger:focus-visible\s*\{[^}]*color:var\(--mh-text\)/);
-  assert.match(css, /\.mh-target-raw-copy:hover,\.mh-target-raw-copy:focus-visible\s*\{[^}]*color:var\(--mh-primary\)/);
-  assert.match(css.match(/\.mh-clients-list \.mh-panel-head \.mh-btn\s*\{([^}]+)\}/)[1], /background:var\(--mh-surface\);[^}]*border-color:var\(--mh-border-strong\);[^}]*color:var\(--mh-text-secondary\)/);
+  assert.match(css, /\.mh-target-raw-copy:hover,\.mh-target-raw-copy:focus-visible\s*\{[^}]*color:var\(--mh-text\)/);
+  assert.match(css.match(/\.mh-clients-list \.mh-panel-head \.mh-btn\s*\{([^}]+)\}/)[1], /background:var\(--mh-surface\);[^}]*border-color:var\(--mh-border-strong\);[^}]*color:#1e293b/);
   assert.match(css.match(/\.mh-client-select\.is-selected\s*\{([^}]+)\}/)[1], /background:var\(--mh-primary-soft\);[^}]*border-color:var\(--mh-primary-border\)/);
   assert.doesNotMatch(css.match(/\.mh-target-mcp-meta\s*\{([^}]+)\}/)[1], /flex-direction:column/);
 });

@@ -90,6 +90,7 @@ export function renderServersTab(ctx) {
         [["all", "filterAll", groups.size], ["attention", "filterAttention", attentionCount]].map(([id, key, n]) =>
           el("button", { className: state.statusFilter === id ? "is-active" : "", "aria-pressed": String(state.statusFilter === id),
             onClick: () => { state.statusFilter = id; render(); } }, [el("span", { text: t(key) }), el("span", { className: `mh-filter-count ${id === "attention" && n > 0 ? "is-warn" : ""}`, text: n })]))),
+      count > 0 && !q ? el("span", { className: "mh-toolbar-divider", "aria-hidden": "true" }) : null,
       count > 0 && !q ? el("button", { className: "mh-discover-pill", text: t("discoverImport", { count }), onClick: () => openUnifiedAddModal("import") }) : null,
     ]),
     el("div", { className: "mh-toolbar-search" }, [
@@ -179,11 +180,15 @@ export function renderServersTab(ctx) {
     const isEnabled = s.enabled !== false && (selectedManagedIds.length > 0 || effective > 0);
     const isToggleOn = isEnabled || (state.modal?.type === "server-targets" && state.modal.fromEnableToggle && state.modal.serverId === s.id);
     const countText = changes.hasChanges && !grouped ? t("effectiveCount", { count: effective }) : effective ? t("syncedAiCount", { count: effective }) : "—";
-    const button = (text, onClick, { className = "", busy = false, glyph } = {}) => el("button", {
-      className: `mh-btn mh-btn-sm ${className} ${busy ? "is-busy" : ""}`, onClick, disabled: busy, "aria-busy": String(busy),
-    }, [busy ? el("span", { className: "mh-spinner", "aria-hidden": "true" }) : glyph ? icon(glyph, 14) : null, text]);
+    const button = (text, onClick, { className = "", busy = false, glyph, title } = {}) => el("button", {
+      className: `mh-btn mh-btn-sm ${glyph ? "mh-btn-has-glyph" : ""} ${className} ${busy ? "is-busy" : ""}`.trim(),
+      title: title || (glyph ? text : undefined),
+      "aria-label": glyph ? `${text} · ${name}` : undefined,
+      onClick, disabled: busy, "aria-busy": String(busy),
+    }, [busy ? el("span", { className: "mh-spinner", "aria-hidden": "true" }) : glyph ? icon(glyph, 13) : null, el("span", { className: "mh-btn-label", text })]);
     const busy = state.probingIds.has(s.id) || Boolean(state.batchProbe?.ids.has(s.id)) || state.applyingServerIds.has(s.id) || state.oauthStartingIds?.has(s.id) || oauthBusy || Boolean(pending);
     const name = child ? s.alias || t("variantDefaultLabel") : s.name;
+    const transportLabel = s.transport?.type === "stdio" ? "stdio" : s.transport?.type?.toUpperCase() || "HTTP";
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
     const description = grouped ? t("groupDescription") : s.description || transportPreview;
     const descriptionTip = transportPreview && transportPreview !== description ? `${description}\n${transportPreview}` : description;
@@ -194,7 +199,10 @@ export function renderServersTab(ctx) {
         el("div", { className: "mh-service-title" }, [
           el("strong", { className: "mh-service-name", text: name, title: name }),
           el("div", { className: "mh-service-meta" }, [
-            el("span", { className: "mh-service-desc", title: descriptionTip, text: description }),
+            el("span", { className: "mh-service-desc", title: descriptionTip }, [
+              !grouped ? el("span", { className: "mh-service-proto", text: `${transportLabel} · ` }) : null,
+              description,
+            ]),
             grouped ? el("button", { className: "mh-variant-expand", "aria-expanded": String(expanded),
               onClick: () => { expanded ? state.expandedGroups.delete(s.name) : state.expandedGroups.add(s.name); render(); } },
               [el("span", { text: t("variantConfigCountBadge", { count: variants.length }) }), icon("chevronDown", 12)]) : null,
@@ -203,7 +211,7 @@ export function renderServersTab(ctx) {
           s.isBuiltin ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeBuiltinCard", { vendor: s.builtinVendor || "Vendor" }) }) : null,
           s.vscodeInputVars?.length ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeVscodeVars"), title: t("vscodeVarsTip", { vars: s.vscodeInputVars.join(", ") }) }) : null,
         ])]),
-      el("div", { className: "mh-cell-transport", role: "cell", text: s.transport?.type === "stdio" ? "stdio" : s.transport?.type?.toUpperCase() || "HTTP" }),
+      el("div", { className: "mh-cell-transport", role: "cell", text: transportLabel }),
       el("div", { className: "mh-cell-status", role: "cell" }, [statusPill(s),
         error ? el("span", { className: "mh-status-error", title: error,
           text: timeout ? t("connectionTimeout", { seconds: Number(timeout[1]) / 1000 }) : error,
@@ -237,7 +245,10 @@ export function renderServersTab(ctx) {
             render();
           },
         }, [
-          el("span", { className: "mh-sync-count-main", text: countText }),
+          el("span", { className: "mh-sync-count-row" }, [
+            el("span", { className: "mh-sync-count-main", text: countText }),
+            el("span", { className: "mh-sync-count-arrow", "aria-hidden": "true" }, [icon("chevron", 12)]),
+          ]),
           ...pendingItems,
         ]);
       })()]),

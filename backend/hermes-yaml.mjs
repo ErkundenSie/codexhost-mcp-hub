@@ -5,7 +5,7 @@
  * while updating only the `mcp_servers:` section. Zero external dependencies.
  */
 
-import { cleanStringMap, normalizeTransport } from "../shared/models.mjs";
+import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/models.mjs";
 import {
   containsYamlAnchorOrAlias,
   isDashItemStart,
@@ -158,11 +158,11 @@ export function parseHermesMcpServers(yamlText, options = {}) {
         url: entry.url,
         headers: entry.headers,
       });
-      servers[name] = {
+      setOwnValue(servers, name, {
         name,
         enabled: entry.enabled !== false && entry.disabled !== true,
         transport,
-      };
+      });
     } catch (err) {
       if (strict) throw new Error(`Invalid MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
       if (typeof onInvalidEntry === "function") onInvalidEntry(name);
@@ -183,7 +183,7 @@ function buildHermesServerEntry(server, existing = null) {
     for (const [k, v] of Object.entries(existing)) {
       if (k === "enabled" || k === "disabled" || k === "type" || k === "transport") continue;
       if (STDIO_KEYS.has(k) || HTTP_KEYS.has(k)) continue;
-      extras[k] = v;
+      setOwnValue(extras, k, v);
     }
   }
 
@@ -242,7 +242,7 @@ export function updateHermesYaml(originalText, upserts, removals) {
     }
   }
   for (const [name, server] of upsertEntries) {
-    existingMap[name] = buildHermesServerEntry(server, existingMap[name]);
+    setOwnValue(existingMap, name, buildHermesServerEntry(server, Object.hasOwn(existingMap, name) ? existingMap[name] : undefined));
     changed = true;
   }
 
