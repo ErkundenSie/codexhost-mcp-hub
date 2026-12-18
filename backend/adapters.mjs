@@ -851,7 +851,9 @@ export async function applyTargetMutations(target, upserts, removals) {
   if (target.format === "codex-toml") {
     nextText = updateCodexToml(originalText, upserts, removals);
   } else if (target.format === "dsh-cordis-yaml") {
-    nextText = updateDshCordisYaml(originalText, upserts, removals);
+    nextText = updateDshCordisYaml(originalText, upserts, removals, {
+      defaultToolLoading: target.dshToolLoadingOnDemand === false ? undefined : "on-demand",
+    });
   } else if (target.format === "hermes-yaml") {
     nextText = updateHermesYaml(originalText, upserts, removals);
   } else if (target.format === "zcode-json") {
@@ -906,6 +908,6 @@ export async function applyTargetMutations(target, upserts, removals) {
     nextText = JSON.stringify(nextDoc, null, 2) + "\n";
   }
 
-  await atomicWriteText(filePath, nextText);
+  if (nextText !== originalText) await atomicWriteText(filePath, nextText);
   return { nextText, hadOriginal: exists, originalText };
 }

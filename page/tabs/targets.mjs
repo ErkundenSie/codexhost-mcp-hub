@@ -1,6 +1,6 @@
 /** Master-Detail AI configuration view (left client sidebar + right workspace, collapsing cleanly on narrow panels). */
 import { resolveTargetServerName } from "../../shared/models.mjs";
-import { el, icon, pathText } from "../dom.mjs";
+import { acceptOverview, el, icon, pathText } from "../dom.mjs";
 
 export function targetFormat(target) {
   return target.format === "codex-toml" ? "TOML" : target.format?.endsWith("-yaml") ? "YAML" : target.supportsJsonc || /vscode|zed|jsonc/.test(target.format || "") ? "JSONC" : "JSON";
@@ -66,7 +66,7 @@ export function renderTargetsTab(ctx) {
   const selected = targets.find(tg => tg.id === state.selectedTargetId) || detected[0] || hidden[0];
   if (selected) state.selectedTargetId = selected.id;
   async function run(method, params, done) {
-    try { state.overview = await api.backend.invoke(method, params); ctx.invalidateTargetRawPreview?.(); done?.(); render(); }
+    try { acceptOverview(state, await api.backend.invoke(method, params)); ctx.invalidateTargetRawPreview?.(); done?.(); render(); }
     catch (err) { showToast(err.message || String(err), true); }
   }
   async function refreshDetection() {
@@ -84,6 +84,14 @@ export function renderTargetsTab(ctx) {
     try { await run("targets/set-enabled", { targetId: target.id, enabled,
       ...(enabled && target.requiresPathConfirmation ? { configPath: target.configPath } : {}) }); }
     finally { state.togglingTargetId = null; render(); }
+  }
+  async function setDshToolLoadingOnDemand(target) {
+    if (state.togglingTargetOptionId || state.syncing) return;
+    state.togglingTargetOptionId = target.id;
+    render();
+    const onDemand = target.dshToolLoadingOnDemand === false;
+    try { await run("targets/set-tool-loading", { targetId: target.id, onDemand }); }
+    finally { state.togglingTargetOptionId = null; render(); }
   }
   async function openConfigEditor(tg) {
     try {
@@ -199,14 +207,14 @@ export function renderTargetsTab(ctx) {
       else nextSet.delete(tg.id);
       const nextTargets = [...nextSet];
       const hasActive = nextTargets.some(tid => managedIds.has(tid));
-      state.overview = await api.backend.invoke("servers/set-targets", {
+      acceptOverview(state, await api.backend.invoke("servers/set-targets", {
         id: server.id,
         targets: nextTargets,
         autoEnable: enable || hasActive,
         enabled: enable ? true : hasActive,
-      });
+      }));
       const res = await api.backend.invoke("servers/apply-single", { id: server.id, targetIds: [tg.id] });
-      state.overview = res.overview;
+      acceptOverview(state, res.overview);
       ctx.invalidateTargetRawPreview?.();
       if (res.errorCount > 0) {
         showToast(t("syncPartialErr", { count: res.errorCount }), true);
@@ -331,6 +339,24 @@ export function renderTargetsTab(ctx) {
         el("button", { type: "button", className: "mh-btn", text: t("btnCancel"), onClick: cancelPath }),
         el("button", { type: "button", className: "mh-btn mh-btn-primary", text: t("btnSave"), onClick: savePath }),
       ])]) : null,
+      tg.format === "dsh-cordis-yaml"
+        ? el("div", { className: "mh-target-option-bar" }, [
+            el("div", { className: "mh-target-option-copy" }, [
+              el("span", { className: "mh-target-option-label", text: t("dshToolLoadingOnDemand") }),
+              el("span", { className: "mh-target-option-hint", text: t("dshToolLoadingOnDemandHint") }),
+            ]),
+            el("button", {
+              type: "button",
+              className: `mh-toggle-btn ${tg.dshToolLoadingOnDemand !== false ? "is-on" : ""}`,
+              role: "switch",
+              "aria-checked": String(tg.dshToolLoadingOnDemand !== false),
+              "aria-label": `${t("dshToolLoadingOnDemand")} · ${tg.name}`,
+              "data-keep-focus": `target-tool-loading-${tg.id}`,
+              disabled: Boolean(state.togglingTargetOptionId || state.syncing),
+              onClick: () => setDshToolLoadingOnDemand(tg),
+            }, [el("span", { className: "mh-toggle-thumb" })]),
+          ])
+        : null,
     ]),
     el("div", { className: "mh-client-detail-body", "data-scroll-region": `target-detail-${tg.id}` }, [
       tg.error ? el("div", { className: "mh-hint-box mh-text-danger mh-detail-error", text: tg.error }) : null,

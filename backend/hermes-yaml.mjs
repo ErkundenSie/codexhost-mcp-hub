@@ -9,6 +9,7 @@ import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/model
 import {
   containsYamlAnchorOrAlias,
   isDashItemStart,
+  isYamlDocumentEnd,
   measureIndent,
   parseYamlBlock,
   serializeYamlNode,
@@ -53,13 +54,13 @@ function locateHermesMcpSection(yamlText) {
   if (firstStripped === "{}") {
     for (let k = firstContentIdx + 1; k < lines.length; k++) {
       const tr = lines[k].trim();
-      if (tr !== "" && !tr.startsWith("#") && tr !== "...") {
+      if (tr !== "" && !tr.startsWith("#") && !isYamlDocumentEnd(lines[k])) {
         throw new Error(`YAML parse error at line ${k + 1}: unexpected content after empty mapping {}`);
       }
     }
     return {
       eol,
-      lines: lines.slice(0, firstContentIdx),
+      lines: [...lines.slice(0, firstContentIdx), ...lines.slice(firstContentIdx + 1)],
       sectionStart: -1,
       sectionEnd: -1,
       isEmptyFlow: true,
@@ -77,12 +78,20 @@ function locateHermesMcpSection(yamlText) {
   let sectionEnd = -1;
   let lastContentInSection = -1;
   let activeTopKey = "";
+  let documentEnded = false;
 
   for (let i = firstContentIdx; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#") || trimmed === "...") {
+    if (isYamlDocumentEnd(line)) {
+      documentEnded = true;
       continue;
+    }
+    if (trimmed === "" || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (documentEnded) {
+      throw new Error(`YAML parse error at line ${i + 1}: unexpected content after document end`);
     }
 
     const indent = measureIndent(line, i + 1);
@@ -224,12 +233,12 @@ export function updateHermesYaml(originalText, upserts, removals) {
   if (sectionStart !== -1) {
     const blockLines = lines.slice(sectionStart, sectionEnd);
     const parsed = parseYamlBlock(blockLines, 0, sectionStart + 1);
-    if (
-      parsed.value?.mcp_servers &&
-      typeof parsed.value.mcp_servers === "object" &&
-      !Array.isArray(parsed.value.mcp_servers)
-    ) {
-      existingMap = { ...parsed.value.mcp_servers };
+    const section = parsed.value?.mcp_servers;
+    if (section != null) {
+      if (typeof section !== "object" || Array.isArray(section)) {
+        throw new Error("YAML parse error: mcp_servers must be a mapping");
+      }
+      existingMap = { ...section };
     }
   }
 
@@ -246,13 +255,7 @@ export function updateHermesYaml(originalText, upserts, removals) {
     changed = true;
   }
 
-  // No-op: return original text untouched (preserving exact trailing newline)
-  if (!changed && sectionStart !== -1) {
-    return lines.join(eol) + eol;
-  }
-  if (!changed && sectionStart === -1) {
-    return lines.length > 0 ? lines.join(eol) + eol : `{}${eol}`;
-  }
+  if (!changed) return String(originalText ?? "");
 
   if (sectionStart !== -1 && containsYamlAnchorOrAlias(lines.slice(sectionStart, sectionEnd))) {
     throw new Error(
@@ -266,12 +269,14 @@ export function updateHermesYaml(originalText, upserts, removals) {
   if (sectionStart !== -1) {
     outLines = [...lines.slice(0, sectionStart), ...nextSectionLines, ...lines.slice(sectionEnd)];
   } else {
-    outLines = [...lines];
+    const documentEnd = lines.findIndex(isYamlDocumentEnd);
+    const insertAt = documentEnd === -1 ? lines.length : documentEnd;
+    outLines = lines.slice(0, insertAt);
     while (outLines.length > 0 && outLines[outLines.length - 1].trim() === "") {
       outLines.pop();
     }
     if (outLines.length > 0) outLines.push("");
-    outLines.push(...nextSectionLines);
+    outLines.push(...nextSectionLines, ...lines.slice(insertAt));
   }
 
   return outLines.join(eol) + eol;

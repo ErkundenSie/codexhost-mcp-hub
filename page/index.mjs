@@ -7,7 +7,7 @@
 
 import { createTranslator } from "../shared/i18n.mjs";
 import { toStandardMcpJson } from "../shared/models.mjs";
-import { brandIcon, el, formatKvLines, svgEl, icon } from "./dom.mjs";
+import { acceptOverview, brandIcon, el, formatKvLines, svgEl, icon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderAutoSyncTab } from "./tabs/autosync.mjs";
 import { renderProjectAndBackupsTab } from "./tabs/project-backups.mjs";
@@ -275,7 +275,7 @@ export async function mount(root, api) {
       const res = await api.backend.invoke("oauth/probe-auth-hints");
       if (api.signal.aborted) return;
       if (res?.overview) {
-        state.overview = res.overview;
+        acceptOverview(state, res.overview);
         hydratePendingOAuth(state.overview);
         render();
       }
@@ -292,7 +292,7 @@ export async function mount(root, api) {
       render();
     }
     try {
-      state.overview = await api.backend.invoke("overview");
+      acceptOverview(state, await api.backend.invoke("overview"));
       hydratePendingOAuth(state.overview);
       void maybeProbeUncheckedAuthHints(state.overview);
     } catch (err) {
@@ -540,7 +540,7 @@ export async function mount(root, api) {
     render();
     try {
       const res = await api.backend.invoke("servers/apply-single", { id: server.id });
-      state.overview = res.overview;
+      acceptOverview(state, res.overview);
       if (res.errorCount > 0) {
         showToast(t("syncPartialErr", { count: res.errorCount }), true);
       } else {
@@ -557,7 +557,7 @@ export async function mount(root, api) {
 
   async function revertSingleServer(server) {
     try {
-      state.overview = await api.backend.invoke("servers/revert-single", { id: server.id });
+      acceptOverview(state, await api.backend.invoke("servers/revert-single", { id: server.id }));
       showToast(t("toastReverted", { name: server.name }));
       render();
     } catch (err) {
@@ -720,7 +720,7 @@ export async function mount(root, api) {
         return;
       }
       if (res?.overview) {
-        state.overview = res.overview;
+        acceptOverview(state, res.overview);
         hydratePendingOAuth(state.overview);
       }
       showToast(
@@ -744,7 +744,7 @@ export async function mount(root, api) {
     try {
       stopOAuthPolling(server.id);
       delete state.oauthPendingById[server.id];
-      state.overview = await api.backend.invoke("oauth/logout", { id: server.id });
+      acceptOverview(state, await api.backend.invoke("oauth/logout", { id: server.id }));
       hydratePendingOAuth(state.overview);
       if (state.probes[server.id]?.usedOAuth) {
         delete state.probes[server.id];
@@ -797,7 +797,7 @@ export async function mount(root, api) {
         return;
       }
       const res = await api.backend.invoke("servers/apply-single", { id: serverId });
-      state.overview = res.overview;
+      acceptOverview(state, res.overview);
       hydratePendingOAuth(state.overview);
       state.modal = null;
       if (res.errorCount > 0) {
@@ -1216,12 +1216,13 @@ export async function mount(root, api) {
     if (pollInFlight || state.loading || state.syncing || state.modal || state.searchComposing || state.projectDirComposing) {
       return;
     }
-    const knownRev = state.overview?.revision ?? 0;
+    const { revision: knownRev, revisionEpoch: knownEpoch } = state.overview ?? {};
     if (!knownRev) return;
     pollInFlight = true;
     try {
       const res = await api.backend.invoke("overview/revision");
-      if (res && typeof res.revision === "number" && res.revision !== knownRev) {
+      if (res && typeof res.revision === "number" &&
+          (res.revision !== knownRev || res.revisionEpoch !== knownEpoch)) {
         await refreshOverview(true);
       }
     } catch {

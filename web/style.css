@@ -1708,6 +1708,34 @@
 .mh-config-path-section.is-editing .mh-config-path-bar {
   margin-bottom:8px
 }
+.mh-target-option-bar {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  margin-top:8px;
+  padding:8px 12px;
+  border:1px solid var(--mh-border);
+  border-radius:8px;
+  background:var(--mh-surface-subtle)
+}
+.mh-target-option-copy {
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+  min-width:0
+}
+.mh-target-option-label {
+  font-size:12px;
+  line-height:18px;
+  font-weight:500;
+  color:var(--mh-text-secondary)
+}
+.mh-target-option-hint {
+  font-size:11px;
+  line-height:16px;
+  color:var(--mh-text-muted)
+}
 .mh-config-path-label,.mh-path-help {
   display:inline-flex;
   align-items:center;

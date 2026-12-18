@@ -6,6 +6,14 @@ import { setOwnValue } from "../shared/models.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+/** RPC responses can arrive out of order, even when backend mutations are serialized. */
+export function acceptOverview(state, overview) {
+  if (!overview || (overview.revisionEpoch === state.overview?.revisionEpoch &&
+      overview.revision < state.overview?.revision)) return false;
+  state.overview = overview;
+  return true;
+}
+
 export function svgEl(tag, attrs = {}, children = []) {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {

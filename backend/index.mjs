@@ -65,6 +65,7 @@ export function createHubController({
     return next;
   };
 
+  const revisionEpoch = randomUUID();
   let revision = 1;
   // Publish persistent mutations only after a successful atomic save. All state
   // writers share this entry so other mounted pages never miss a CRUD update.
@@ -211,7 +212,9 @@ export function createHubController({
     if (target.configPathError || target.requiresPathConfirmation) throw new Error(target.configPathError || "Confirm the changed configuration path before syncing");
     watcher.markSelfWrite(target.id, 1800);
     const res = await applyTargetMutations(target, upserts, removals);
-    await refreshBaselineForTarget(target);
+    // Use what the Hub wrote, not a later read that may include an external edit.
+    const written = parseTargetConfigText(target, res.nextText);
+    if (!written.error) baselineByTarget.set(target.id, makeNativeSnapshot(written.servers));
     watcher.markSelfWrite(target.id, 1800, res.nextText);
     revision++;
     return res;
@@ -267,7 +270,14 @@ export function createHubController({
       const hasClaims = (state.managedKeysByTarget[t.id] || []).length > 0 ||
         Object.keys(state.managedOwnersByTarget?.[t.id] || {}).length > 0 || state.servers.some((s) => s.targets?.includes(t.id));
       const bindingsPathChanged = Boolean(hasClaims && pathKey(previous) !== pathKey(resolved.configPath));
-      return { ...resolved, bindingsPathChanged, requiresPathConfirmation: Boolean(resolved.configPathNeedsConfirmation || bindingsPathChanged) };
+      return {
+        ...resolved,
+        bindingsPathChanged,
+        requiresPathConfirmation: Boolean(resolved.configPathNeedsConfirmation || bindingsPathChanged),
+        ...(resolved.format === "dsh-cordis-yaml"
+          ? { dshToolLoadingOnDemand: state.targetToolLoadingOnDemand?.[t.id] !== false }
+          : {}),
+      };
     }));
     const customs = (state.customTargets ?? []).map((c) => ({
       id: c.id,
@@ -370,6 +380,9 @@ export function createHubController({
           nativeCount: nativeList.length,
           nativeServers: nativeList,
           managedKeys,
+          ...(target.format === "dsh-cordis-yaml"
+            ? { dshToolLoadingOnDemand: target.dshToolLoadingOnDemand !== false }
+            : {}),
         };
       }),
     );
@@ -679,37 +692,27 @@ export function createHubController({
   }
 
   async function buildOverview({ locked = false } = {}) {
+    // Keep the state, target snapshots, and revision on the same side of a mutation.
+    if (!locked) return serialize(() => buildOverview({ locked: true }));
     if (backgroundInitRequested && !backgroundInitialized && !disposed && !backgroundInitPromise) {
       void startBackgroundInit();
     }
     await ensureAutoSyncLogsLoaded();
     const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
-    let state = await store.load();
+    const state = await store.load();
     if (oauthEnabled) {
       await oauth.migrateLegacyTokens(state.servers);
     }
-    let targets = await scanTargets(state);
+    if (backgroundInitialized && reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
+      await saveState(state);
+    }
+    const targets = await scanTargets(state);
     if (backgroundInitialized && targetPathsChanged) {
       await syncWatchers(state, targets, autoSyncEnabled);
       targetPathsChanged = false;
     }
     if (backgroundInitialized) {
-      if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
-        const persistReconcile = async () => {
-          const fresh = locked ? state : await store.load();
-          if (reconcileAutoSyncWithSetting(fresh, autoSyncEnabled)) {
-            await saveState(fresh);
-          }
-          state = fresh;
-          targets = await scanTargets(state);
-          await syncWatchers(state, targets, autoSyncEnabled);
-        };
-        if (locked) {
-          await persistReconcile();
-        } else {
-          await serialize(persistReconcile);
-        }
-      } else if (lastKnownFeatures.autoSyncEnabled !== autoSyncEnabled) {
+      if (lastKnownFeatures.autoSyncEnabled !== autoSyncEnabled) {
         await syncWatchers(state, targets, autoSyncEnabled);
       }
       if (lastKnownFeatures.oauthEnabled !== oauthEnabled) {
@@ -868,6 +871,7 @@ export function createHubController({
       platform,
       dataDir,
       revision,
+      revisionEpoch,
       features: {
         autoSyncEnabled,
         oauthEnabled,
@@ -1718,10 +1722,28 @@ export function createHubController({
     });
   }
 
+  async function setTargetToolLoading({ targetId, onDemand }) {
+    return serialize(async () => {
+      const state = await store.load();
+      const target = (await resolveTargets(state)).find((t) => t.id === targetId);
+      if (!target) throw new Error("Target not found");
+      if (target.format !== "dsh-cordis-yaml") {
+        throw new Error("On-demand MCP tool loading is only supported for DeepSeek Harness targets");
+      }
+      if (typeof onDemand !== "boolean") throw new Error("Expected a boolean onDemand value");
+      state.targetToolLoadingOnDemand ??= {};
+      state.targetToolLoadingOnDemand[targetId] = onDemand;
+      await saveState(state);
+      return buildOverview({ locked: true });
+    });
+  }
+
   async function refreshDetection() {
-    detectInstallation.invalidate?.();
-    revision++;
-    return buildOverview();
+    return serialize(async () => {
+      detectInstallation.invalidate?.();
+      revision++;
+      return buildOverview({ locked: true });
+    });
   }
 
   async function setTargetPath({ targetId, configPath }) {
@@ -3024,7 +3046,7 @@ export function createHubController({
         revision++;
       });
     }
-    return { revision };
+    return { revision, revisionEpoch };
   }
 
   function dispose() {
@@ -3056,6 +3078,7 @@ export function createHubController({
     previewSync,
     applySync,
     setTargetEnabled,
+    setTargetToolLoading,
     refreshDetection,
     setTargetPath,
     readTargetRaw,
@@ -3127,6 +3150,7 @@ export async function activate(ctx) {
   ctx.handle("sync/preview", (params) => controller.previewSync(params ?? {}));
   ctx.handle("sync/apply", (params) => controller.applySync(params ?? {}));
   ctx.handle("targets/set-enabled", (params) => controller.setTargetEnabled(params ?? {}));
+  ctx.handle("targets/set-tool-loading", (params) => controller.setTargetToolLoading(params ?? {}));
   ctx.handle("targets/refresh-detection", () => controller.refreshDetection());
   ctx.handle("targets/set-path", (params) => controller.setTargetPath(params ?? {}));
   ctx.handle("targets/read-raw", (params) => controller.readTargetRaw(params ?? {}));

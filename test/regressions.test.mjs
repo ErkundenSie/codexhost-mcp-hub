@@ -5,11 +5,16 @@ import path from "node:path";
 import test from "node:test";
 import { createHubController } from "../backend/index.mjs";
 import { applyTargetMutations, getBuiltinTargets, parseTargetConfigText, readTargetConfig } from "../backend/adapters.mjs";
+import { parseDshCordisMcpServers, updateDshCordisYaml } from "../backend/dsh-yaml.mjs";
+import { parseHermesMcpServers, updateHermesYaml } from "../backend/hermes-yaml.mjs";
 import { HubStore } from "../backend/store.mjs";
+import { McpFileWatcher } from "../backend/watcher.mjs";
 import { parseCodexMcpServers } from "../backend/toml.mjs";
 import { cleanStringMap, resolveTransportForTarget, transportSignature } from "../shared/models.mjs";
-import { parseKvLines } from "../page/dom.mjs";
+import { createTranslator } from "../shared/i18n.mjs";
+import { acceptOverview, parseKvLines } from "../page/dom.mjs";
 import { mount } from "../page/index.mjs";
+import { renderTargetsTab } from "../page/tabs/targets.mjs";
 import { FixtureElement, installFixtureDom } from "./dom-fixture.mjs";
 
 const recordNames = ["constructor", "toString", "__proto__"];
@@ -124,15 +129,15 @@ test("Confirmed raw config edits preserve prototype-key MCP names across targets
   assert.equal(JSON.parse(await readFile(dest.configPath, "utf8")).mcpServers.__proto__.command, "updated-fixture");
 });
 
-async function fixture(t, { autoSync = false } = {}) {
+async function fixture(t, { autoSync = false, detectInstallation = async () => ({ installed: false }) } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-regressions-"));
   const home = path.join(root, "home");
   await mkdir(home);
   const dataDir = path.join(root, "data");
   const hub = createHubController({ home, dataDir, platform: "win32", environment: {},
     watchDebounceMs: 60_000,
-    detectInstallation: async () => ({ installed: false }),
-    readSettings: async () => ({ enableAutoSync: autoSync, enableBuiltinOAuth: false }),
+    detectInstallation,
+    readSettings: async () => ({ enableAutoSync: typeof autoSync === "function" ? autoSync() : autoSync, enableBuiltinOAuth: false }),
   });
   t.after(async () => {
     hub.dispose();
@@ -324,4 +329,357 @@ test("Relative sync time updates without a new revision, backend overview fetch,
     globalThis.setInterval = originalInterval;
     globalThis.clearInterval = originalClear;
   }
+});
+
+test("DSH and Hermes YAML parsers handle multiline double-quoted escaped line breaks, backslash parity, and continuation comments", () => {
+  const cordisYaml = [
+    "- id: mcp-manager",
+    '  name: "@deepseek-ai/dsh-mcp-manager"',
+    "  config:",
+    "    servers:",
+    "      figma-console:",
+    "        transport: stdio",
+    '        command: "D:\\\\NVM\\\\.nodejs\\\\node.exe"',
+    "        args:",
+    '          - "C:\\\\Users\\\\Demo\\\\.codex\\\\mcp-servers\\\\figma-console\\\\node_modul\\',
+    '            es\\\\figma-console-mcp\\\\dist\\\\local.js" # trailing comment',
+    '          - "C:\\\\dir\\\\',
+    '            after-even-backslash"',
+    '          - "C:\\\\dir\\\\\\',
+    '            after-odd-backslash"',
+    '          - "https://example.com/\\',
+    '            path #not-a-comment" # real comment',
+    "        env:",
+    '          MULTILINE: "line1',
+    "",
+    '            line2"',
+    "        enabled: true",
+    "      notion:",
+    "        transport: streamable-http",
+    '        url: "https://mcp.notion.com/mcp"',
+    "        headers:",
+    '          Authorization: "bearer',
+    '            abc-123:def_456:MaUwhwwyDD9oq\\',
+    '            F6vy6oMz-zFQ5qhlHQI"',
+    "        enabled: true",
+    "      cua-driver:",
+    "        transport: stdio",
+    '        command: "C:\\\\Users\\\\Demo\\\\AppData\\\\Local\\\\Programs\\\\Cua\\\\cua-driver\\\\bin\\\\c\\',
+    '          ua-driver.exe"',
+    "        args:",
+    "          - mcp",
+    "        enabled: true",
+    "",
+  ].join("\n");
+
+  const parsed = parseDshCordisMcpServers(cordisYaml, { strict: true });
+  assert.deepEqual(parsed["figma-console"].transport.args, [
+    "C:\\Users\\Demo\\.codex\\mcp-servers\\figma-console\\node_modules\\figma-console-mcp\\dist\\local.js",
+    "C:\\dir\\ after-even-backslash",
+    "C:\\dir\\after-odd-backslash",
+    "https://example.com/path #not-a-comment",
+  ]);
+  assert.equal(parsed["figma-console"].transport.env.MULTILINE, "line1\nline2");
+  assert.equal(parsed.notion.transport.headers.Authorization, "bearer abc-123:def_456:MaUwhwwyDD9oqF6vy6oMz-zFQ5qhlHQI");
+  assert.equal(parsed["cua-driver"].transport.command, "C:\\Users\\Demo\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe");
+
+  const hermesYaml = [
+    "mcp_servers:",
+    "  longpath:",
+    '    command: "C:\\\\Tools\\\\very_long_dir\\\\bin\\\\my_\\',
+    '      server.exe"',
+    "    args:",
+    '      - "--flag"',
+    "",
+  ].join("\n");
+  const hermesParsed = parseHermesMcpServers(hermesYaml, { strict: true });
+  assert.equal(hermesParsed.longpath.transport.command, "C:\\Tools\\very_long_dir\\bin\\my_server.exe");
+});
+
+test("DSH default toolLoading: on-demand toggle defaults ON, persists per target, and respects explicit per-server values", async t => {
+  const { hub, store, targets } = await fixture(t);
+  const desktop = targets.get("deepseek-desktop");
+  const web = targets.get("deepseek-web");
+
+  // Pre-seed desktop with one explicit `toolLoading: eager` server
+  await writeConfig(
+    desktop.configPath,
+    [
+      "- id: mcp-manager",
+      '  name: "@deepseek-ai/dsh-mcp-manager"',
+      "  config:",
+      "    servers:",
+      "      pinned-eager:",
+      "        transport: stdio",
+      '        command: "node"',
+      "        enabled: true",
+      "        toolLoading: eager",
+      "",
+    ].join("\n"),
+  );
+  await writeConfig(web.configPath, "[]\n");
+
+  const initial = await hub.buildOverview();
+  assert.equal(initial.targets.find(tg => tg.id === "deepseek-desktop").dshToolLoadingOnDemand, true);
+  assert.equal(initial.targets.find(tg => tg.id === "deepseek-web").dshToolLoadingOnDemand, true);
+  assert.equal(initial.targets.find(tg => tg.id === "codex").dshToolLoadingOnDemand, undefined);
+
+  // Sync new server & update existing eager server -> new gets on-demand, existing keeps eager
+  const savedNew = await hub.saveServer({
+    name: "lazy-demo",
+    transport: { type: "http", url: "https://mcp.example.com/mcp" },
+    targets: ["deepseek-desktop", "deepseek-web"],
+  });
+  const newId = savedNew.servers.find(s => s.name === "lazy-demo").id;
+  await hub.applySingleServer({ id: newId, targetIds: ["deepseek-desktop", "deepseek-web"] });
+
+  const desktopText1 = await readFile(desktop.configPath, "utf8");
+  const webText1 = await readFile(web.configPath, "utf8");
+  assert.match(desktopText1, /lazy-demo:[\s\S]*?toolLoading: on-demand/);
+  assert.match(desktopText1, /pinned-eager:[\s\S]*?toolLoading: eager/);
+  assert.match(webText1, /lazy-demo:[\s\S]*?toolLoading: on-demand/);
+
+  // Updating pinned-eager must preserve its explicit `toolLoading: eager`
+  const updatedExplicit = updateDshCordisYaml(
+    desktopText1,
+    { "pinned-eager": { name: "pinned-eager", enabled: true, transport: { type: "stdio", command: "node", args: ["--v2"] } } },
+    [],
+    { defaultToolLoading: "on-demand" },
+  );
+  assert.match(updatedExplicit, /pinned-eager:[\s\S]*?toolLoading: eager/);
+
+  // Turn OFF default on-demand for deepseek-web only
+  const revBefore = (await hub.getRevision()).revision;
+  const afterToggle = await hub.setTargetToolLoading({ targetId: "deepseek-web", onDemand: false });
+  assert.equal(afterToggle.targets.find(tg => tg.id === "deepseek-web").dshToolLoadingOnDemand, false);
+  assert.equal(afterToggle.targets.find(tg => tg.id === "deepseek-desktop").dshToolLoadingOnDemand, true);
+  assert.ok((await hub.getRevision()).revision > revBefore);
+  assert.equal((await store.load()).targetToolLoadingOnDemand["deepseek-web"], false);
+
+  const savedEager = await hub.saveServer({
+    name: "no-lazy-demo",
+    transport: { type: "http", url: "https://mcp2.example.com/mcp" },
+    targets: ["deepseek-web"],
+  });
+  const eagerId = savedEager.servers.find(s => s.name === "no-lazy-demo").id;
+  await hub.applySingleServer({ id: eagerId, targetIds: ["deepseek-web"] });
+  const webText2 = await readFile(web.configPath, "utf8");
+  const noLazyBlock = webText2.slice(webText2.indexOf("no-lazy-demo:"));
+  assert.equal(noLazyBlock.includes("toolLoading"), false);
+
+  // Reject non-DSH targets
+  await assert.rejects(hub.setTargetToolLoading({ targetId: "codex", onDemand: true }), /DeepSeek Harness/);
+});
+
+test("AI Targets tab shows DSH lazy-loading switch only for DeepSeek targets and dispatches targets/set-tool-loading", async t => {
+  installFixtureDom(t);
+  const translator = createTranslator("zh-CN");
+  const calls = [];
+  const dshTarget = {
+    id: "deepseek-desktop",
+    name: "DeepSeek Desktop",
+    format: "dsh-cordis-yaml",
+    configPath: "/home/demo/.dsh/profiles/desktop/cordis.patch.yml",
+    installed: true,
+    detected: true,
+    enabled: true,
+    managementEnabled: true,
+    dshToolLoadingOnDemand: true,
+    nativeCount: 0,
+    nativeServers: [],
+  };
+  const codexTarget = {
+    id: "codex",
+    name: "Codex",
+    format: "codex-toml",
+    configPath: "/home/demo/.codex/config.toml",
+    installed: true,
+    detected: true,
+    enabled: true,
+    managementEnabled: true,
+    nativeCount: 0,
+    nativeServers: [],
+  };
+  const baseCtx = (selectedTargetId) => ({
+    state: {
+      selectedTargetId,
+      overview: { servers: [], targets: [dshTarget, codexTarget] },
+      applyingServerIds: new Set(),
+    },
+    api: {
+      backend: {
+        invoke: async (method, params) => {
+          calls.push({ method, params });
+          return { servers: [], targets: [{ ...dshTarget, dshToolLoadingOnDemand: params.onDemand }, codexTarget] };
+        },
+      },
+    },
+    t: translator,
+    render: () => {},
+    showToast: () => {},
+    sortedTargets: () => [dshTarget, codexTarget],
+  });
+
+  const dshView = renderTargetsTab(baseCtx("deepseek-desktop"));
+  const optionBar = dshView.querySelector(".mh-target-option-bar");
+  assert.ok(optionBar, "DeepSeek target should render the lazy-loading option bar");
+  const toggleBtn = optionBar.querySelector("button");
+  assert.equal(toggleBtn.getAttribute("aria-checked"), "true");
+  await toggleBtn.fire("click");
+  assert.deepEqual(calls, [{ method: "targets/set-tool-loading", params: { targetId: "deepseek-desktop", onDemand: false } }]);
+
+  const codexView = renderTargetsTab(baseCtx("codex"));
+  assert.equal(codexView.querySelector(".mh-target-option-bar"), null, "Non-DSH target should not render DSH lazy-loading option");
+});
+const yamlFixtureServer = { name: "added", enabled: true, transport: { type: "stdio", command: "node" } };
+
+for (const format of ["DeepSeek Harness", "Hermes"]) {
+  test(`${format} YAML preserves empty continuation lines, YAML escapes and literal quotes/anchors`, () => {
+    const cordis = format === "DeepSeek Harness";
+    const parse = cordis ? parseDshCordisMcpServers : parseHermesMcpServers;
+    const update = cordis ? updateDshCordisYaml : updateHermesYaml;
+    const prefix = cordis ? ["- id: mcp-manager", '  name: "@deepseek-ai/dsh-mcp-manager"', "  config:", "    servers:"] : ["mcp_servers:"];
+    const body = [
+      "test:",
+      "  command: node",
+      "  args:",
+      '    - "first\\',
+      "",
+      "",
+      '      second"',
+      '    - "abc\\',
+      '      # &literal *literal\" # comment',
+      String.raw`    - "\x41\U0001F600\e\ "`,
+      "    - that's [literal # comment",
+    ];
+    const doc = [...prefix, ...body.map(line => line && " ".repeat(cordis ? 6 : 2) + line), ""].join("\n");
+    const expected = ["first\n\nsecond", "abc# &literal *literal", "A😀\x1b ", "that's [literal"];
+    assert.deepEqual(parse(doc, { strict: true }).test.transport.args, expected);
+    const rewritten = update(doc, { added: yamlFixtureServer }, []);
+    assert.deepEqual(parse(rewritten, { strict: true }).test.transport.args, expected);
+    assert.throws(() => parse(doc.replace("\\x41", "\\q"), { strict: true }), /invalid double-quoted/);
+    const flow = [...prefix, ...["test:", "  command: node", '  args: [that\'s, "quoted # value", final] # comment']
+      .map(line => " ".repeat(cordis ? 6 : 2) + line), ""].join("\n");
+    assert.deepEqual(parse(flow, { strict: true }).test.transport.args, ["that's", "quoted # value", "final"]);
+  });
+}
+
+test("YAML writes stay before the document terminator and Hermes leaves no-op files intact", () => {
+  for (const root of ["{}", "unrelated: true"]) {
+    const before = `---\r\n${root}\r\n... # end\r\n# trailing`;
+    assert.equal(updateHermesYaml(before, {}, ["absent"]), before);
+    const after = updateHermesYaml(before, { added: yamlFixtureServer }, []);
+    assert.match(after, /mcp_servers:[\s\S]*\r\n\.\.\. # end\r\n# trailing/);
+    assert.equal(parseHermesMcpServers(after, { strict: true }).added.transport.command, "node");
+  }
+  const malformed = "mcp_servers: invalid\n";
+  assert.throws(() => updateHermesYaml(malformed, { added: yamlFixtureServer }, []), /must be a mapping/);
+  const empty = "---\n[]\n... # end\n";
+  const written = updateDshCordisYaml(empty, { added: yamlFixtureServer }, []);
+  assert.match(written, /- id: mcp-manager[\s\S]*\n\.\.\. # end/);
+  assert.deepEqual(parseDshCordisMcpServers(updateDshCordisYaml(written, {}, ["added"]), { strict: true }), {});
+  const standalone = '---\n- name: "@deepseek-ai/dsh-mcp-client"\n  config: { serverName: added, command: node }\n... # end\n';
+  assert.equal(updateDshCordisYaml(standalone, {}, ["added"]), empty);
+  assert.equal(updateDshCordisYaml(standalone.trimEnd(), {}, ["absent"]), standalone.trimEnd());
+  for (const parse of [parseDshCordisMcpServers, parseHermesMcpServers]) {
+    const before = parse === parseDshCordisMcpServers ? written : "mcp_servers: {}\n... # end\n";
+    assert.throws(() => parse(before + (parse === parseDshCordisMcpServers ? "- id: another\n" : "extra: true\n")), /after document end/);
+  }
+});
+
+test("Overview does not label a pre-toggle snapshot with the post-toggle revision", async t => {
+  const targetId = "deepseek-desktop";
+  let intercept = false;
+  const entered = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  const { hub } = await fixture(t, { detectInstallation: async () => {
+    if (intercept) {
+      intercept = false;
+      entered.resolve();
+      await proceed.promise;
+    }
+    return { installed: false };
+  } });
+  intercept = true;
+  const beforeRequest = hub.buildOverview();
+  await entered.promise;
+  const toggleRequest = hub.setTargetToolLoading({ targetId, onDemand: false });
+  // Let the mutation queue behind the blocked overview.
+  await new Promise(resolve => setImmediate(resolve));
+  proceed.resolve();
+  const [before, after] = await Promise.all([beforeRequest, toggleRequest]);
+  assert.equal(before.targets.find(tg => tg.id === targetId).dshToolLoadingOnDemand, true);
+  assert.equal(after.targets.find(tg => tg.id === targetId).dshToolLoadingOnDemand, false);
+  assert.ok(after.revision > before.revision);
+  assert.equal(after.revisionEpoch, before.revisionEpoch);
+});
+
+test("Overview reconciliation during a locked RPC persists the plugin setting transition", async t => {
+  let autoSync = false;
+  const { hub, store } = await fixture(t, { autoSync: () => autoSync });
+  await hub.initAutoSync();
+  assert.equal((await store.load()).autoSync.lastPluginSetting, false);
+  autoSync = true;
+  const overview = await hub.setTargetToolLoading({ targetId: "deepseek-desktop", onDemand: false });
+  assert.equal(overview.autoSync.enabled, true);
+  assert.equal((await store.load()).autoSync.lastPluginSetting, true);
+});
+
+test("UI rejects out-of-order overview replies but accepts a restarted backend", () => {
+  const current = { revisionEpoch: "session-a", revision: 7, targets: [] };
+  const state = { overview: current };
+  assert.equal(acceptOverview(state, { revisionEpoch: "session-a", revision: 6 }), false);
+  assert.equal(state.overview, current);
+  assert.equal(acceptOverview(state, { revisionEpoch: "session-b", revision: 1 }), true);
+  assert.equal(state.overview.revisionEpoch, "session-b");
+});
+
+test("Watcher drops stale notifications and suppression when a target changes files", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-watcher-"));
+  const oldFile = path.join(dir, "old.json");
+  const newFile = path.join(dir, "new.json");
+  const events = [];
+  const watcher = new McpFileWatcher({ debounceMs: 200, onTargetChanged: id => events.push(id) });
+  t.after(async () => { watcher.dispose(); await rm(dir, { recursive: true, force: true }); });
+  await writeFile(oldFile, "{}");
+  await writeFile(newFile, "{}");
+  watcher.setTargets([{ id: "test", configPath: oldFile }]);
+  watcher.markSelfWrite("test", 10000, "{}");
+  await writeFile(oldFile, '{"edit":1}');
+  const deadline = Date.now() + 3000;
+  while (!watcher.recheckTimers.has("test") && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(watcher.recheckTimers.has("test"));
+  watcher.setTargets([{ id: "test", configPath: newFile }]);
+  assert.equal(watcher.recheckTimers.has("test"), false);
+  assert.equal(watcher.isSuppressed("test"), false);
+  await writeFile(newFile, '{"edit":2}');
+  const eventDeadline = Date.now() + 3000;
+  while (!events.length && Date.now() < eventDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(events, ["test"]);
+});
+
+test("Watcher rechecks an external edit received before the Hub records its write hash", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-recheck-"));
+  const file = path.join(dir, "config.json");
+  const changed = Promise.withResolvers();
+  const watcher = new McpFileWatcher({ debounceMs: 50, onTargetChanged: changed.resolve });
+  t.after(async () => { watcher.dispose(); await rm(dir, { recursive: true, force: true }); });
+  await writeFile(file, "{}");
+  watcher.setTargets([{ id: "test", configPath: file }]);
+  watcher.markSelfWrite("test", 1000);
+  await writeFile(file, '{"external":true}');
+  const deadline = Date.now() + 3000;
+  while (!watcher.recheckTimers.has("test") && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(watcher.recheckTimers.has("test"));
+  watcher.markSelfWrite("test", 250, '{"hub":true}');
+  assert.ok(watcher.recheckTimers.has("test"));
+  const timeout = setTimeout(() => changed.reject(new Error("watch notification timed out")), 3000);
+  try { assert.equal(await changed.promise, "test"); }
+  finally { clearTimeout(timeout); }
 });

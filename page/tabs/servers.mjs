@@ -1,5 +1,5 @@
 /** Compact MCP table, responsive cards, real connection state and account hierarchy. */
-import { el, formatTransportPreview, icon } from "../dom.mjs";
+import { acceptOverview, el, formatTransportPreview, icon } from "../dom.mjs";
 
 export function computeServerCardChanges(server, managed) {
   const result = { synced: [], adds: [], overwrites: [], removes: [] };
@@ -264,9 +264,9 @@ export function renderServersTab(ctx) {
           state.syncing = true;
           render();
           try {
-            state.overview = await api.backend.invoke("servers/set-targets", { id: s.id, targets: hiddenTargetIds, autoEnable: false, enabled: false });
+            acceptOverview(state, await api.backend.invoke("servers/set-targets", { id: s.id, targets: hiddenTargetIds, autoEnable: false, enabled: false }));
             const res = await api.backend.invoke("servers/apply-single", { id: s.id });
-            state.overview = res.overview;
+            acceptOverview(state, res.overview);
             if (res.errorCount > 0) {
               showToast(t("syncPartialErr", { count: res.errorCount }), true);
             } else if (res.updatedCount > 0) {

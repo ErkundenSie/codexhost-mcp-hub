@@ -28,29 +28,7 @@ const HTTP_TRANSPORT_KEYS = new Set(["url", "headers"]);
  * In YAML, `#` begins a comment only at column 0 or when preceded by whitespace.
  */
 export function stripYamlInlineComment(line) {
-  let inDouble = false;
-  let inSingle = false;
-  let escaped = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inDouble) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inDouble = false;
-    } else if (inSingle) {
-      if (ch === "'") {
-        if (line[i + 1] === "'") i++;
-        else inSingle = false;
-      }
-    } else {
-      if (ch === '"') inDouble = true;
-      else if (ch === "'") inSingle = true;
-      else if (ch === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
-        return line.slice(0, i);
-      }
-    }
-  }
-  return line;
+  return stripYamlInlineCommentWithState(line);
 }
 
 /**
@@ -74,12 +52,21 @@ export function isDashItemStart(trimmed) {
   return trimmed === "-" || trimmed.startsWith("- ") || trimmed.startsWith("-\t");
 }
 
-function hasUnclosedFlow(str) {
-  let inDouble = false;
-  let inSingle = false;
+export function isYamlDocumentEnd(line) {
+  return /^\.\.\.(?:[ \t]+(?:#.*)?)?$/.test(line);
+}
+
+function startsQuotedToken(line, index) {
+  const prefix = line.slice(0, index);
+  return /^(?:[ \t]*|[ \t]*-[ \t]+)$|(?:[\[{,][ \t]*|:[ \t]+|["']:[ \t]*|(?:^|[ \t])![^ \t]+[ \t]+)$/.test(prefix);
+}
+
+function scanFlowState(str, initialState) {
+  let inDouble = Boolean(initialState?.inDouble);
+  let inSingle = Boolean(initialState?.inSingle);
   let escaped = false;
-  let sq = 0;
-  let curly = 0;
+  let sq = initialState?.sq ?? 0;
+  let curly = initialState?.curly ?? 0;
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
     if (inDouble) {
@@ -92,15 +79,41 @@ function hasUnclosedFlow(str) {
         else inSingle = false;
       }
     } else {
-      if (ch === '"') inDouble = true;
-      else if (ch === "'") inSingle = true;
+      if (ch === '"' && startsQuotedToken(str, i)) inDouble = true;
+      else if (ch === "'" && startsQuotedToken(str, i)) inSingle = true;
       else if (ch === "[") sq++;
       else if (ch === "]") sq--;
       else if (ch === "{") curly++;
       else if (ch === "}") curly--;
     }
   }
-  return inDouble || inSingle || sq > 0 || curly > 0;
+  return { inDouble, inSingle, escaped, sq, curly };
+}
+
+function stripYamlInlineCommentWithState(line, initialState) {
+  let inDouble = Boolean(initialState?.inDouble);
+  let inSingle = Boolean(initialState?.inSingle);
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") {
+        if (line[i + 1] === "'") i++;
+        else inSingle = false;
+      }
+    } else {
+      if (ch === '"' && startsQuotedToken(line, i)) inDouble = true;
+      else if (ch === "'" && startsQuotedToken(line, i)) inSingle = true;
+      else if (ch === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+        return line.slice(0, i);
+      }
+    }
+  }
+  return line;
 }
 
 /**
@@ -125,8 +138,8 @@ function splitFlowTopLevel(str, delimiter) {
         else inSingle = false;
       }
     } else {
-      if (ch === '"') inDouble = true;
-      else if (ch === "'") inSingle = true;
+      if (ch === '"' && startsQuotedToken(str, i)) inDouble = true;
+      else if (ch === "'" && startsQuotedToken(str, i)) inSingle = true;
       else if (ch === "[" || ch === "{") depth++;
       else if (ch === "]" || ch === "}") depth--;
       else if (depth === 0 && ch === delimiter) {
@@ -172,10 +185,10 @@ function findMappingColon(str) {
       }
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"' && startsQuotedToken(str, i)) {
       inDouble = true;
       justClosedQuote = false;
-    } else if (ch === "'") {
+    } else if (ch === "'" && startsQuotedToken(str, i)) {
       inSingle = true;
       justClosedQuote = false;
     } else if (ch === "[" || ch === "{") {
@@ -213,17 +226,20 @@ function parseYamlScalar(raw) {
     if (s.length < 2 || !s.endsWith('"')) {
       throw new Error(`YAML parse error: unclosed double-quoted string (${s.slice(0, 32)})`);
     }
-    try {
-      return JSON.parse(s);
-    } catch {
-      // Fallback for non-JSON YAML double-quoted escapes (e.g. \/)
-      return s.slice(1, -1).replace(/\\(.)/g, (_, ch) => {
-        if (ch === "n") return "\n";
-        if (ch === "r") return "\r";
-        if (ch === "t") return "\t";
-        return ch;
-      });
-    }
+    const escapes = {
+      "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v",
+      f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+      N: "\x85", _: "\u00a0", L: "\u2028", P: "\u2029",
+    };
+    return s.slice(1, -1).replace(/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)?|"/g, (token) => {
+      if (token.length > 2) {
+        const codePoint = Number.parseInt(token.slice(2), 16);
+        if (codePoint <= 0x10ffff) return String.fromCodePoint(codePoint);
+      } else if (token.length === 2 && Object.hasOwn(escapes, token[1])) {
+        return escapes[token[1]];
+      }
+      throw new Error("YAML parse error: invalid double-quoted string or escape");
+    });
   }
 
   if (s.startsWith("'")) {
@@ -353,14 +369,39 @@ function consumeInlineOrFlowValue(lines, idx, valueRaw, parentIndent, baseLineOf
   if (BLOCK_SCALAR_HEADER_RE.test(valueRaw)) {
     return consumeBlockScalar(lines, idx, parentIndent, valueRaw, baseLineOffset);
   }
+  // Quotes and brackets inside a plain scalar are ordinary characters.
+  if (!/^["'\[{!]/.test(valueRaw)) {
+    return { value: parseYamlScalar(valueRaw), nextIndex: idx + 1 };
+  }
   let acc = valueRaw;
+  let state = scanFlowState(acc);
   let nextIdx = idx + 1;
-  while (hasUnclosedFlow(acc)) {
+  let pendingEmptyLines = 0;
+  let joinWithoutSpace = false;
+  while (state.inDouble || state.inSingle || state.sq > 0 || state.curly > 0) {
     if (nextIdx >= lines.length) {
       throw new Error(`YAML parse error at line ${baseLineOffset + idx}: unclosed quote or flow bracket`);
     }
-    const cont = stripYamlInlineComment(lines[nextIdx]).trim();
-    if (cont) acc += " " + cont;
+    if (state.inDouble && state.escaped) {
+      // YAML 1.2 §7.3.1: an unescaped trailing `\` in a double-quoted scalar
+      // escapes the line break and discards leading whitespace on the next line.
+      acc = acc.slice(0, -1);
+      joinWithoutSpace = true;
+    }
+    const strippedNext = stripYamlInlineCommentWithState(lines[nextIdx], state);
+    const cont = strippedNext.trim();
+    if (!cont) {
+      if (state.inDouble || state.inSingle) pendingEmptyLines++;
+      state = { ...state, escaped: false };
+    } else {
+      const separator = pendingEmptyLines
+        ? (state.inDouble ? "\\n" : "\n").repeat(pendingEmptyLines)
+        : joinWithoutSpace ? "" : " ";
+      acc += separator + cont;
+      state = scanFlowState(cont, state);
+      pendingEmptyLines = 0;
+      joinWithoutSpace = false;
+    }
     nextIdx++;
   }
   return { value: parseYamlScalar(acc), nextIndex: nextIdx };
@@ -533,7 +574,7 @@ function splitTopLevelCordisItems(yamlText) {
     const trailing = lines.slice(i + 1);
     for (let k = 0; k < trailing.length; k++) {
       const tr = trailing[k].trim();
-      if (tr !== "" && !tr.startsWith("#") && tr !== "...") {
+      if (tr !== "" && !tr.startsWith("#") && !isYamlDocumentEnd(trailing[k])) {
         throw new Error(`YAML parse error at line ${i + 2 + k}: unexpected content after empty sequence []`);
       }
     }
@@ -550,13 +591,15 @@ function splitTopLevelCordisItems(yamlText) {
   const rawSegments = [];
   let current = null;
   let pendingTrivia = [];
+  let documentEnded = false;
 
   for (; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    if (trimmed === "...") {
+    if (isYamlDocumentEnd(line)) {
       // Document end marker
+      documentEnded = true;
       pendingTrivia.push(line);
       continue;
     }
@@ -566,6 +609,14 @@ function splitTopLevelCordisItems(yamlText) {
       // inside the same item, we flush it back into current.rawLines.
       pendingTrivia.push(line);
       continue;
+    }
+
+    if (documentEnded) {
+      if (trimmed.startsWith("#")) {
+        pendingTrivia.push(line);
+        continue;
+      }
+      throw new Error(`YAML parse error at line ${i + 1}: unexpected content after document end`);
     }
 
     const indent = measureIndent(line, i + 1);
@@ -680,11 +731,11 @@ function normalizeDshEntry(name, entry, parentDisabled = false) {
  * Strips inline comments and quoted strings before scanning so URLs/args/comments never false-positive.
  */
 export function containsYamlAnchorOrAlias(blockLines) {
+  let inDouble = false;
+  let inSingle = false;
   for (const rawLine of blockLines ?? []) {
-    const noComment = stripYamlInlineComment(String(rawLine ?? ""));
+    const noComment = stripYamlInlineCommentWithState(String(rawLine ?? ""), { inDouble, inSingle });
     let stripped = "";
-    let inDouble = false;
-    let inSingle = false;
     let escaped = false;
     for (let i = 0; i < noComment.length; i++) {
       const ch = noComment[i];
@@ -696,10 +747,10 @@ export function containsYamlAnchorOrAlias(blockLines) {
         if (ch === "'" && noComment[i + 1] === "'") i++;
         else if (ch === "'") inSingle = false;
       } else {
-        if (ch === '"') {
+        if (ch === '"' && startsQuotedToken(noComment, i)) {
           inDouble = true;
           stripped += '""';
-        } else if (ch === "'") {
+        } else if (ch === "'" && startsQuotedToken(noComment, i)) {
           inSingle = true;
           stripped += "''";
         } else {
@@ -889,7 +940,7 @@ function serializeEntryLines(key, value, indent) {
  * Build a `dsh-mcp-manager` `config.servers.<name>` entry, preserving any extra vendor keys
  * (e.g. `toolCallTimeoutMs`, `reconnect`) while strictly stripping cross-transport fields.
  */
-function buildMcpManagerServerEntry(server, existing = null) {
+function buildMcpManagerServerEntry(server, existing = null, defaultToolLoading = undefined) {
   const t = server.transport;
   const extras = {};
   if (existing && typeof existing === "object" && !Array.isArray(existing)) {
@@ -898,6 +949,9 @@ function buildMcpManagerServerEntry(server, existing = null) {
       if (STDIO_TRANSPORT_KEYS.has(k) || HTTP_TRANSPORT_KEYS.has(k)) continue;
       setOwnValue(extras, k, v);
     }
+  }
+  if (defaultToolLoading && !Object.hasOwn(extras, "toolLoading")) {
+    setOwnValue(extras, "toolLoading", defaultToolLoading);
   }
 
   if (t.type === "stdio") {
@@ -927,7 +981,7 @@ function buildMcpManagerServerEntry(server, existing = null) {
  * Update an existing standalone `@deepseek-ai/dsh-mcp-client` item in-place, preserving `id`,
  * `name`, and extra `config` fields (such as `toolCallTimeoutMs`).
  */
-function buildUpdatedMcpClientItem(existingItem, serverName, server) {
+function buildUpdatedMcpClientItem(existingItem, serverName, server, defaultToolLoading = undefined) {
   const t = server.transport;
   const existingConfig =
     existingItem.config && typeof existingItem.config === "object" ? existingItem.config : {};
@@ -936,6 +990,9 @@ function buildUpdatedMcpClientItem(existingItem, serverName, server) {
     if (k === "serverName" || k === "transport" || k === "enabled" || k === "disabled") continue;
     if (STDIO_TRANSPORT_KEYS.has(k) || HTTP_TRANSPORT_KEYS.has(k)) continue;
     setOwnValue(extras, k, v);
+  }
+  if (defaultToolLoading && !Object.hasOwn(extras, "toolLoading")) {
+    setOwnValue(extras, "toolLoading", defaultToolLoading);
   }
 
   let nextConfig;
@@ -982,7 +1039,11 @@ function buildUpdatedMcpClientItem(existingItem, serverName, server) {
  *    `- id: mcp-manager` block if absent).
  *  - Every unrelated top-level Cordis patch entry is preserved byte-for-byte.
  */
-export function updateDshCordisYaml(originalText, upserts, removals) {
+export function updateDshCordisYaml(originalText, upserts, removals, options = {}) {
+  const defaultToolLoading =
+    options?.defaultToolLoading === "on-demand" || options?.defaultToolLoading === "eager"
+      ? options.defaultToolLoading
+      : undefined;
   const parsedDoc = splitTopLevelCordisItems(originalText);
   const { eol, preamble, trailingTrivia } = parsedDoc;
   const removeSet = new Set(removals ?? []);
@@ -1058,14 +1119,19 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
     const owner = standaloneOwners.get(name);
     if (owner && !owner.seg.dropped) {
       if (owner.kind === "direct") {
-        owner.seg.parsed = buildUpdatedMcpClientItem(owner.seg.parsed, name, server);
+        owner.seg.parsed = buildUpdatedMcpClientItem(owner.seg.parsed, name, server, defaultToolLoading);
         owner.seg.modified = true;
       } else if (owner.kind === "insert") {
         const idx = owner.seg.parsed.insert.findIndex(
           (sub) => isMcpClientItem(sub) && String(sub.config.serverName ?? "").trim() === name,
         );
         if (idx !== -1) {
-          owner.seg.parsed.insert[idx] = buildUpdatedMcpClientItem(owner.seg.parsed.insert[idx], name, server);
+          owner.seg.parsed.insert[idx] = buildUpdatedMcpClientItem(
+            owner.seg.parsed.insert[idx],
+            name,
+            server,
+            defaultToolLoading,
+          );
           owner.seg.modified = true;
         }
       }
@@ -1083,7 +1149,7 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
     if (!managerSeg) {
       const serversObj = {};
       for (const [name, server] of managerUpserts) {
-        setOwnValue(serversObj, name, buildMcpManagerServerEntry(server, null));
+        setOwnValue(serversObj, name, buildMcpManagerServerEntry(server, null, defaultToolLoading));
       }
       segments.push({
         leadingTrivia: segments.length > 0 ? [""] : [],
@@ -1108,7 +1174,15 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
           ? { ...cfg.servers }
           : {};
       for (const [name, server] of managerUpserts) {
-        setOwnValue(serversObj, name, buildMcpManagerServerEntry(server, Object.hasOwn(serversObj, name) ? serversObj[name] : undefined));
+        setOwnValue(
+          serversObj,
+          name,
+          buildMcpManagerServerEntry(
+            server,
+            Object.hasOwn(serversObj, name) ? serversObj[name] : undefined,
+            defaultToolLoading,
+          ),
+        );
       }
       cfg.servers = serversObj;
       managerSeg.parsed = { ...managerSeg.parsed, config: cfg };
@@ -1117,6 +1191,7 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
   }
 
   // 3. Reassemble output preserving all untouched blocks byte-for-byte
+  if (!segments.some((seg) => seg.modified || seg.dropped)) return String(originalText ?? "");
   const outLines = [...preamble];
   const kept = segments.filter((s) => !s.dropped);
 
@@ -1143,19 +1218,15 @@ export function updateDshCordisYaml(originalText, upserts, removals) {
     }
   }
 
+  // The empty sequence must precede the document end marker and its trailing trivia.
+  if (kept.length === 0) outLines.push("[]");
+
   // Keep any non-empty trailing comments (trim redundant trailing blank lines)
   const cleanTrailing = [...trailingTrivia];
   while (cleanTrailing.length > 0 && cleanTrailing[cleanTrailing.length - 1].trim() === "") {
     cleanTrailing.pop();
   }
   outLines.push(...cleanTrailing);
-
-  // If file became completely empty of items (and no preamble comments), emit valid empty YAML sequence
-  const hasNonTrivia = outLines.some((l) => l.trim() !== "" && !l.trim().startsWith("#") && l.trim() !== "---");
-  if (!hasNonTrivia) {
-    if (outLines.length === 0) return `[]${eol}`;
-    outLines.push("[]");
-  }
 
   return outLines.join(eol) + eol;
 }

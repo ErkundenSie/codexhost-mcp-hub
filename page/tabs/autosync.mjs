@@ -4,7 +4,7 @@
  * and live semantic activity logs.
  */
 
-import { el, icon } from "../dom.mjs";
+import { acceptOverview, el, icon } from "../dom.mjs";
 
 function formatShortTime(iso) {
   if (!iso) return "";
@@ -59,7 +59,7 @@ export function renderAutoSyncTab(ctx) {
         try {
           const nextOverview = await api.backend.invoke("autosync/set-config", patch);
           if (state._autoSyncSeq === seq) {
-            state.overview = nextOverview;
+            acceptOverview(state, nextOverview);
             render();
           }
         } catch (err) {

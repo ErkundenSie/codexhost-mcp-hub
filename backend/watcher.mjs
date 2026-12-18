@@ -64,6 +64,11 @@ export class McpFileWatcher {
       clearTimeout(recheck);
       this.recheckTimers.delete(targetId);
     }
+    // An event may already have arrived between beginning a write and receiving
+    // its expected content. Keep the recheck when extending the window.
+    if ((pending || recheck) && this.targetPaths.has(targetId)) {
+      this.#scheduleSuppressedRecheck(targetId);
+    }
   }
 
   isSuppressed(targetId) {
@@ -97,6 +102,16 @@ export class McpFileWatcher {
       }
       entry.targets.set(tg.id, baseKey);
     }
+    for (const [id, oldPath] of this.targetPaths) {
+      if (!nextPaths.has(id) || normName(nextPaths.get(id)) !== normName(oldPath)) {
+        clearTimeout(this.pendingTimers.get(id));
+        clearTimeout(this.recheckTimers.get(id));
+        this.pendingTimers.delete(id);
+        this.recheckTimers.delete(id);
+        this.suppressedUntil.delete(id);
+        this.selfWriteHashes.delete(id);
+      }
+    }
     this.targetPaths = nextPaths;
 
     // Close watchers for directories no longer needed
@@ -127,7 +142,7 @@ export class McpFileWatcher {
           try {
             w.close();
           } catch {}
-          this.dirWatchers.delete(dirKey);
+          if (this.dirWatchers.get(dirKey)?.watcher === w) this.dirWatchers.delete(dirKey);
         });
         this.dirWatchers.set(dirKey, { watcher: w, targets: desired.targets });
       } catch {
@@ -161,17 +176,18 @@ export class McpFileWatcher {
       this.recheckTimers.delete(targetId);
       if (this.disposed || this.isSuppressed(targetId)) return;
       const expectedHash = this.selfWriteHashes.get(targetId);
-      if (!expectedHash) return;
       this.selfWriteHashes.delete(targetId);
       const filePath = this.targetPaths.get(targetId);
       if (!filePath) return;
-      try {
-        const currentText = await readFile(filePath, "utf8");
-        if (hashText(currentText) === expectedHash) return;
-      } catch {
-        // File removed or unreadable — let controller handle the change safely
+      if (expectedHash) {
+        try {
+          const currentText = await readFile(filePath, "utf8");
+          if (hashText(currentText) === expectedHash) return;
+        } catch {
+          // File removed or unreadable — let controller handle the change safely
+        }
       }
-      if (this.disposed || this.isSuppressed(targetId)) return;
+      if (this.disposed || this.targetPaths.get(targetId) !== filePath || this.isSuppressed(targetId)) return;
       Promise.resolve(this.onTargetChanged?.(targetId)).catch(() => {
         // Errors are captured and logged inside controller
       });
@@ -186,20 +202,19 @@ export class McpFileWatcher {
     const timer = setTimeout(async () => {
       this.pendingTimers.delete(targetId);
       if (this.disposed || this.isSuppressed(targetId)) return;
+      const filePath = this.targetPaths.get(targetId);
+      if (!filePath) return;
       const expectedHash = this.selfWriteHashes.get(targetId);
       if (expectedHash) {
         this.selfWriteHashes.delete(targetId);
-        const filePath = this.targetPaths.get(targetId);
-        if (filePath) {
-          try {
-            const currentText = await readFile(filePath, "utf8");
-            if (hashText(currentText) === expectedHash) return;
-          } catch {
-            // Fall through so controller handles file state
-          }
+        try {
+          const currentText = await readFile(filePath, "utf8");
+          if (hashText(currentText) === expectedHash) return;
+        } catch {
+          // Fall through so controller handles file state
         }
       }
-      if (this.disposed || this.isSuppressed(targetId)) return;
+      if (this.disposed || this.targetPaths.get(targetId) !== filePath || this.isSuppressed(targetId)) return;
       Promise.resolve(this.onTargetChanged?.(targetId)).catch(() => {
         // Errors are captured and logged inside controller
       });
@@ -223,13 +238,13 @@ export class McpFileWatcher {
       } catch {}
     }
     this.dirWatchers.clear();
+    this.targetPaths.clear();
+    this.suppressedUntil.clear();
+    this.selfWriteHashes.clear();
   }
 
   dispose() {
     this.disposed = true;
     this.stopAll();
-    this.suppressedUntil.clear();
-    this.selfWriteHashes.clear();
-    this.targetPaths.clear();
   }
 }

@@ -8,7 +8,7 @@ import {
   resolveTransportForTarget,
   transportSignature,
 } from "../shared/models.mjs";
-import { el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor, pathText } from "./dom.mjs";
+import { acceptOverview, el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor, pathText } from "./dom.mjs";
 
 function makeWizardBoltIcon() {
   return svgEl(
@@ -347,7 +347,7 @@ export function renderModal(ctx) {
           m.error = null;
           render();
           try {
-            state.overview = await api.backend.invoke("targets/custom-add", { ...custom });
+            acceptOverview(state, await api.backend.invoke("targets/custom-add", { ...custom }));
             state.customTargetDraft = null;
             state.modal = null;
           } catch (err) {
@@ -421,9 +421,9 @@ export function renderModal(ctx) {
               m.error = null;
               render();
               try {
-                state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: false, enabled: false });
+                acceptOverview(state, await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: false, enabled: false }));
                 const res = await api.backend.invoke("servers/apply-single", { id: m.serverId });
-                state.overview = res.overview;
+                acceptOverview(state, res.overview);
                 if (res.errorCount > 0) {
                   m.error = t("syncPartialErr", { count: res.errorCount });
                   m.results = res.results;
@@ -449,9 +449,9 @@ export function renderModal(ctx) {
           render();
           try {
             const enable = selectedManagedCount > 0;
-            state.overview = await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: enable, enabled: enable });
+            acceptOverview(state, await api.backend.invoke("servers/set-targets", { id: m.serverId, targets: [...m.targets], autoEnable: enable, enabled: enable }));
             const res = await api.backend.invoke("servers/apply-single", { id: m.serverId });
-            state.overview = res.overview;
+            acceptOverview(state, res.overview);
             if (res.errorCount > 0) {
               m.error = t("syncPartialErr", { count: res.errorCount });
               m.results = res.results;
@@ -709,7 +709,7 @@ export function renderModal(ctx) {
                 mode: m.mode,
                 skipExisting: m.skipExisting,
               });
-              state.overview = res.overview;
+              acceptOverview(state, res.overview);
               state.selectedServerIds.clear();
               state.modal = null;
               if (res.errorCount > 0) {
@@ -847,7 +847,7 @@ export function renderModal(ctx) {
                 targets: [...m.jsonTargets],
                 overwrite: m.jsonOverwrite,
               });
-              state.overview = res.overview;
+              acceptOverview(state, res.overview);
               showToast(t("toastImported", { added: res.added, updated: res.updated }));
               if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
@@ -878,7 +878,7 @@ export function renderModal(ctx) {
             m.busy = true;
             render();
             try {
-              state.overview = await api.backend.invoke("servers/save", {
+              acceptOverview(state, await api.backend.invoke("servers/save", {
                 name: m.name,
                 alias: m.alias,
                 description: m.description,
@@ -886,7 +886,7 @@ export function renderModal(ctx) {
                 transport: buildTransportFromForm(m),
                 targets: [...m.formTargets],
                 allowOverwrite: false,
-              });
+              }));
               showToast(t("toastSaved", { name: m.name.trim() }));
               if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
@@ -990,7 +990,7 @@ export function renderModal(ctx) {
                 selectedVariants: [...m.importSelected],
                 overwrite: false,
               });
-              state.overview = res.overview;
+              acceptOverview(state, res.overview);
               showToast(
                 res.skippedBuiltin > 0
                   ? t("toastImportedWithSkipped", {
@@ -1164,7 +1164,7 @@ export function renderModal(ctx) {
             };
             if (m.id) payload.id = m.id;
             else payload.allowOverwrite = false;
-            state.overview = await api.backend.invoke("servers/save", payload);
+            acceptOverview(state, await api.backend.invoke("servers/save", payload));
             const savedName = m.name.trim();
             let created = null;
             if (m.isClone) {
@@ -1364,7 +1364,7 @@ export function renderModal(ctx) {
           m.busy = true;
           render();
           try {
-            state.overview = await api.backend.invoke("servers/delete", { id: m.server.id });
+            acceptOverview(state, await api.backend.invoke("servers/delete", { id: m.server.id }));
             showToast(t("toastDeleted", { name: m.server.name }));
             if (state.modal === m) state.modal = null;
           } catch (err) {
@@ -1396,7 +1396,7 @@ export function renderModal(ctx) {
             targetId: m.targetId, rawText: m.draft, expectedRevision: m.configRevision,
           });
           if (!res.ok) { m.error = editError(res); return; }
-          state.overview = res.overview;
+          acceptOverview(state, res.overview);
           ctx.invalidateTargetRawPreview?.();
           if (res.changes.length) {
             state.modal = { type: "confirm-config-sync", sourceName: m.targetName || m.targetId,
@@ -1512,7 +1512,7 @@ export function renderModal(ctx) {
                 : res.code === "CONFIG_SYNC_EXPIRED" ? t("configEditExpired") : res.error;
               return;
             }
-            state.overview = res.overview;
+            acceptOverview(state, res.overview);
             ctx.invalidateTargetRawPreview?.();
             showToast(t("configEditSynced", { count: res.updatedCount }), res.errorCount > 0);
             if (res.errorCount) { m.results = res.results; m.finished = true; }
@@ -1542,7 +1542,7 @@ export function renderModal(ctx) {
           render();
           try {
             const res = await api.backend.invoke("backups/restore", { backupId: m.backup.id });
-            state.overview = res.overview;
+            acceptOverview(state, res.overview);
             if (Array.isArray(res.backups)) state.backups = res.backups;
             ctx.invalidateTargetRawPreview?.();
             showToast(t("toastRestored", { path: res.restored.configPath }));
