@@ -6,11 +6,71 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteText } from "./adapters.mjs";
+import { isValidGatewayPort } from "../shared/models.mjs";
 import { BACKUPS_PER_CONFIG_FILE } from "../shared/backup-policy.mjs";
 
 const STATE_FILE = "hub-state.json";
 const AUTOSYNC_LOGS_FILE = "autosync-logs.json";
+const GATEWAY_CATALOG_FILE = "gateway-catalog.json";
 const BACKUPS_DIR = "backups";
+
+export const DEFAULT_GATEWAY_PORT = 18766;
+export const DEFAULT_GATEWAY_IDLE_SLEEP_SEC = 300;
+export const DEFAULT_GATEWAY_ENDPOINT_NAME = "mcp-sync-hub";
+
+export function createDefaultGateway() {
+  return {
+    enabled: false,
+    featureEnabled: true,
+    runtimeMode: "builtin",
+    port: DEFAULT_GATEWAY_PORT,
+    idleSleepSeconds: DEFAULT_GATEWAY_IDLE_SLEEP_SEC,
+    routingMode: "per-server",
+    endpointName: DEFAULT_GATEWAY_ENDPOINT_NAME,
+    token: "",
+    daemonScriptPath: "",
+    hostedServerIds: [],
+    initializedHosting: false,
+  };
+}
+
+export function normalizeGatewayConfig(raw) {
+  const base = createDefaultGateway();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const parsedPort = Number(raw.port);
+  const port =
+    isValidGatewayPort(parsedPort)
+      ? parsedPort
+      : DEFAULT_GATEWAY_PORT;
+  const parsedIdle = Number(raw.idleSleepSeconds);
+  const idleSleepSeconds =
+    Number.isFinite(parsedIdle) && parsedIdle >= 0 && parsedIdle <= 86400
+      ? Math.round(parsedIdle)
+      : DEFAULT_GATEWAY_IDLE_SLEEP_SEC;
+  const endpointRaw = typeof raw.endpointName === "string" ? raw.endpointName.trim() : "";
+  const endpointName =
+    /^[A-Za-z0-9_-]{1,64}$/.test(endpointRaw) ? endpointRaw : DEFAULT_GATEWAY_ENDPOINT_NAME;
+  return {
+    enabled: Boolean(raw.enabled),
+    featureEnabled: raw.featureEnabled !== false,
+    runtimeMode: raw.runtimeMode === "daemon" ? "daemon" : "builtin",
+    port,
+    idleSleepSeconds,
+    routingMode: raw.routingMode === "unified" ? "unified" : "per-server",
+    endpointName,
+    token: typeof raw.token === "string" && /^[A-Za-z0-9._~+/-]+=*$/.test(raw.token.trim())
+      ? raw.token.trim()
+      : "",
+    daemonScriptPath: typeof raw.daemonScriptPath === "string" ? raw.daemonScriptPath.trim() : "",
+    hostedServerIds: Array.isArray(raw.hostedServerIds)
+      ? [...new Set(raw.hostedServerIds.map((x) => String(x).trim()).filter(Boolean))]
+      : [],
+    initializedHosting: Boolean(raw.initializedHosting),
+    connectionErrors: Array.isArray(raw.connectionErrors) ? raw.connectionErrors
+      .filter((entry) => entry && typeof entry.targetId === "string" && typeof entry.error === "string")
+      .slice(0, 100).map(({ targetId, targetName, error }) => ({ targetId, targetName: String(targetName || targetId), error })) : [],
+  };
+}
 
 function backupConfigKey(configPath) {
   const value = String(configPath ?? "");
@@ -71,8 +131,10 @@ export function createEmptyState() {
     customTargets: [],
     managedKeysByTarget: {},
     managedOwnersByTarget: {},
+    gatewayMembersByTarget: {},
     authHintsByUrl: {},
     autoSync: createDefaultAutoSync(),
+    gateway: createDefaultGateway(),
     lastSyncedAt: null,
   };
 }
@@ -82,8 +144,25 @@ export class HubStore {
     this.dataDir = dataDir;
     this.statePath = path.join(dataDir, STATE_FILE);
     this.autoSyncLogsPath = path.join(dataDir, AUTOSYNC_LOGS_FILE);
+    this.gatewayCatalogPath = path.join(dataDir, GATEWAY_CATALOG_FILE);
     this.backupsDir = path.join(dataDir, BACKUPS_DIR);
     this.lastBackupTime = 0;
+  }
+
+  async loadGatewayCatalog() {
+    try {
+      const text = await readFile(this.gatewayCatalogPath, "utf8");
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async saveGatewayCatalog(catalog) {
+    const safe = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog : {};
+    await atomicWriteText(this.gatewayCatalogPath, JSON.stringify(safe, null, 2) + "\n", { mode: 0o600 });
+    return safe;
   }
 
   async loadAutoSyncLogs() {
@@ -145,11 +224,17 @@ export class HubStore {
         parsed.managedOwnersByTarget && typeof parsed.managedOwnersByTarget === "object"
           ? parsed.managedOwnersByTarget
           : {},
+      gatewayMembersByTarget: Object.fromEntries(
+        Object.entries(parsed.gatewayMembersByTarget || {})
+          .filter(([id, members]) => /^[a-z][a-z0-9._-]*$/.test(id) && Array.isArray(members))
+          .map(([id, members]) => [id, [...new Set(members.filter((member) => typeof member === "string"))]]),
+      ),
       authHintsByUrl:
         parsed.authHintsByUrl && typeof parsed.authHintsByUrl === "object" && !Array.isArray(parsed.authHintsByUrl)
           ? parsed.authHintsByUrl
           : {},
       autoSync: normalizeAutoSyncConfig(parsed.autoSync),
+      gateway: normalizeGatewayConfig(parsed.gateway),
       lastSyncedAt: typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : null,
     };
   }

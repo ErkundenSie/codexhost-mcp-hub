@@ -10,6 +10,7 @@ import { toStandardMcpJson } from "../shared/models.mjs";
 import { acceptOverview, brandIcon, el, formatKvLines, svgEl, icon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderAutoSyncTab } from "./tabs/autosync.mjs";
+import { renderGatewayTab } from "./tabs/gateway.mjs";
 import { renderProjectAndBackupsTab } from "./tabs/project-backups.mjs";
 import { renderServersTab } from "./tabs/servers.mjs";
 import { renderTargetsTab } from "./tabs/targets.mjs";
@@ -949,6 +950,7 @@ export async function mount(root, api) {
     const tabs = [
       ["servers", t("tabServers"), "package"],
       ["targets", t("tabTargets"), "layers"],
+      ["gateway", t("tabGateway"), "server"],
       ["autosync", t("tabAutoSync"), "sync"],
       ["project-backups", t("tabProjectBackups"), "database"],
     ];
@@ -1007,6 +1009,16 @@ export async function mount(root, api) {
               onClick: () => {
                 state.tab = id;
                 if (id === "project-backups") void refreshBackups();
+                if (id === "gateway") {
+                  const overview = state.overview;
+                  void api.backend.invoke("gateway/runtime", { includeMemory: true })
+                    .then((rt) => {
+                      if (overview !== state.overview || state.gatewayConfigBusy) return;
+                      state.gatewayRuntime = rt;
+                      render();
+                    })
+                    .catch(() => {});
+                }
                 render();
               },
             },
@@ -1156,7 +1168,8 @@ export async function mount(root, api) {
         ensureTargetRawPreview(selectedTarget);
       }
       bodyContent = renderTargetsTab(ctx);
-    } else if (state.tab === "autosync") bodyContent = renderAutoSyncTab(ctx);
+    } else if (state.tab === "gateway") bodyContent = renderGatewayTab(ctx);
+    else if (state.tab === "autosync") bodyContent = renderAutoSyncTab(ctx);
     else bodyContent = renderProjectAndBackupsTab(ctx);
 
     const shell = el("div", { className: "mh-shell" }, [
@@ -1213,7 +1226,8 @@ export async function mount(root, api) {
   const pollTimer = setInterval(async () => {
     if (disposed || api.signal.aborted) return;
     refreshRelativeSyncTime();
-    if (pollInFlight || state.loading || state.syncing || state.modal || state.searchComposing || state.projectDirComposing) {
+    if (pollInFlight || state.loading || state.syncing || state.gatewayBusy || state.gatewayConfigBusy ||
+        state.gatewayBusyIds?.size || state.modal || state.searchComposing || state.projectDirComposing) {
       return;
     }
     const { revision: knownRev, revisionEpoch: knownEpoch } = state.overview ?? {};
@@ -1224,6 +1238,24 @@ export async function mount(root, api) {
       if (res && typeof res.revision === "number" &&
           (res.revision !== knownRev || res.revisionEpoch !== knownEpoch)) {
         await refreshOverview(true);
+      } else if (state.overview?.gateway?.enabled && state.overview.gateway.runtimeMode === "daemon" &&
+          state.overview.features?.gatewayEnabled !== false && ["gateway", "servers", "targets"].includes(state.tab)) {
+        const overview = state.overview;
+        const runtime = await api.backend.invoke("gateway/runtime", { includeMemory: false });
+        if (overview === state.overview && !state.gatewayConfigBusy && !state.gatewayBusy && !state.gatewayBusyIds?.size) {
+          const prev = state.gatewayRuntime;
+          if (prev?.listening && runtime.listening) {
+            runtime.upstreamsMemoryBytes = runtime.upstreams.reduce((sum, upstream) => {
+              const previousMemory = prev.upstreams?.find((entry) => entry.serverId === upstream.serverId && entry.pid === upstream.pid)?.memoryBytes || 0;
+              upstream.memoryBytes = previousMemory;
+              return sum + previousMemory;
+            }, 0);
+          }
+          if (JSON.stringify(prev) !== JSON.stringify(runtime)) {
+            state.gatewayRuntime = runtime;
+            render();
+          }
+        }
       }
     } catch {
       // Ignore transient poll errors

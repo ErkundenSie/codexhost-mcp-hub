@@ -21,6 +21,7 @@ const INCLUDE_PATHS = [
   "page",
   "web",
   "backend",
+  "scripts/gateway-daemon.mjs",
 ];
 
 async function collectFiles(relPath, out) {

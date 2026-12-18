@@ -37,11 +37,25 @@ export function hasManualAuth(server) {
   return false;
 }
 
-export function connectionState(server, probe, oauthEnabled) {
+export function connectionState(server, probe, oauthEnabled, gatewayCtx = null) {
   if (server.enabled === false) return { key: "statusDisabled", tone: "muted" };
+  if (server.isGatewayHosted && gatewayCtx) {
+    if (!gatewayCtx.listening) return { key: "statusGatewayOffline", tone: "warn" };
+    const up = gatewayCtx.upstreamsById?.get(server.id);
+    if (up?.status === "error") return { key: "statusFailed", tone: "danger" };
+    if (up?.status === "running") return { key: "statusGatewayRunning", tone: "ok" };
+    if (up?.status === "starting") return { key: "gatewayStateStarting", tone: "warn" };
+    return { key: "statusGatewayReady", tone: "ok" };
+  }
+  if (probe?.viaGateway) probe = null;
   if (probe?.needsAuth) return { key: "statusLogin", tone: "warn" };
   if (probe?.ok) {
-    return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
+    return {
+      key: server.transport?.type === "stdio"
+          ? "statusPathOk"
+          : "statusConnected",
+      tone: "ok",
+    };
   }
   if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
   if (server.oauth?.authenticated && !server.oauth?.expired) {
@@ -61,11 +75,21 @@ export function renderServersTab(ctx) {
   const all = state.overview?.servers ?? [];
   const managed = managedTargets();
   const oauthEnabled = Boolean(state.overview?.features?.oauthEnabled);
+  const gw = state.overview?.gateway;
+  const gwRuntime = state.gatewayRuntime || gw?.runtime || null;
+  const gatewayCtx = gw?.enabled && state.overview?.features?.gatewayEnabled !== false
+    ? {
+        listening: Boolean(gwRuntime?.listening),
+        routingMode: gw.routingMode || "per-server",
+        port: gwRuntime?.port || gw.port || 18766,
+        upstreamsById: new Map((gwRuntime?.upstreams ?? []).map((u) => [u.serverId, u])),
+      }
+    : null;
   const groups = new Map();
   for (const s of all) { if (!groups.has(s.name)) groups.set(s.name, []); groups.get(s.name).push(s); }
   const ids = new Set(all.map(s => s.id));
   for (const id of state.selectedServerIds) if (!ids.has(id)) state.selectedServerIds.delete(id);
-  const needsAttention = s => ["warn", "danger"].includes(connectionState(s, state.probes[s.id], oauthEnabled).tone);
+  const needsAttention = s => ["warn", "danger"].includes(connectionState(s, state.probes[s.id], oauthEnabled, gatewayCtx).tone);
   const attentionCount = [...groups.values()].filter(v => v.some(needsAttention)).length;
   const q = state.search.trim().toLowerCase();
   const visible = [...groups.values()].filter(v => v.some(s =>
@@ -161,8 +185,13 @@ export function renderServersTab(ctx) {
       ? { key: "statusTesting", tone: "info" }
       : state.oauthPendingById[s.id]
         ? { key: "statusAuthorizing", tone: "info" }
-        : connectionState(s, state.probes[s.id], oauthEnabled);
-    return el("span", { className: `mh-status-pill is-${st.tone} ${probing ? "is-pulsing" : ""}` }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
+        : connectionState(s, state.probes[s.id], oauthEnabled, gatewayCtx);
+    const gwUp = s.isGatewayHosted ? gatewayCtx?.upstreamsById?.get(s.id) : null;
+    const tip =
+      s.isGatewayHosted && gwUp && typeof gwUp.cachedToolCount === "number"
+        ? `${t(st.key)} · ${t("toolCount", { count: gwUp.cachedToolCount })}`
+        : undefined;
+    return el("span", { className: `mh-status-pill is-${st.tone} ${probing ? "is-pulsing" : ""}`, title: tip }, [el("span", { className: "mh-dot" }), el("span", { text: t(st.key) })]);
   }
   function row(s, variants = null, child = false, isLastChild = false) {
     const grouped = variants?.length > 1;
@@ -171,7 +200,7 @@ export function renderServersTab(ctx) {
     const timeout = error?.match(/^Timeout after (\d+)ms$/);
     const pending = !grouped ? state.oauthPendingById[s.id] : null;
     const oauthBusy = Boolean(state.oauthBusyIds?.has(s.id));
-    const login = connectionState(s, state.probes[s.id], oauthEnabled).key === "statusLogin" && oauthEnabled;
+    const login = connectionState(s, state.probes[s.id], oauthEnabled, gatewayCtx).key === "statusLogin" && oauthEnabled;
     const expanded = state.expandedGroups.has(s.name);
     const managedIds = new Set(managed.map(tg => tg.id));
     const selectedManagedIds = (s.targets ?? []).filter(id => managedIds.has(id));
@@ -188,7 +217,17 @@ export function renderServersTab(ctx) {
     }, [busy ? el("span", { className: "mh-spinner", "aria-hidden": "true" }) : glyph ? icon(glyph, 13) : null, el("span", { className: "mh-btn-label", text })]);
     const busy = state.probingIds.has(s.id) || Boolean(state.batchProbe?.ids.has(s.id)) || state.applyingServerIds.has(s.id) || state.oauthStartingIds?.has(s.id) || oauthBusy || Boolean(pending);
     const name = child ? s.alias || t("variantDefaultLabel") : s.name;
-    const transportLabel = s.transport?.type === "stdio" ? "stdio" : s.transport?.type?.toUpperCase() || "HTTP";
+    const gwUp = s.isGatewayHosted ? gatewayCtx?.upstreamsById?.get(s.id) : null;
+    const gwRouteLabel = s.isGatewayHosted
+      ? gatewayCtx?.routingMode === "per-server"
+        ? `/mcp/${gwUp?.slug || s.gatewaySlug || s.name}`
+        : `/mcp (${gwUp?.slug || s.gatewaySlug || s.name}__*)`
+      : "";
+    const transportLabel = s.isGatewayHosted
+      ? t("transportViaGateway")
+      : s.transport?.type === "stdio"
+        ? "stdio"
+        : s.transport?.type?.toUpperCase() || "HTTP";
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
     const description = grouped ? t("groupDescription") : s.description || transportPreview;
     const descriptionTip = transportPreview && transportPreview !== description ? `${description}\n${transportPreview}` : description;
@@ -211,7 +250,7 @@ export function renderServersTab(ctx) {
           s.isBuiltin ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeBuiltinCard", { vendor: s.builtinVendor || "Vendor" }) }) : null,
           s.vscodeInputVars?.length ? el("span", { className: "mh-tag mh-tag-warn", text: t("badgeVscodeVars"), title: t("vscodeVarsTip", { vars: s.vscodeInputVars.join(", ") }) }) : null,
         ])]),
-      el("div", { className: "mh-cell-transport", role: "cell", text: transportLabel }),
+      el("div", { className: "mh-cell-transport", role: "cell", title: s.isGatewayHosted ? gwRouteLabel : undefined, text: transportLabel }),
       el("div", { className: "mh-cell-status", role: "cell" }, [statusPill(s),
         error ? el("span", { className: "mh-status-error", title: error,
           text: timeout ? t("connectionTimeout", { seconds: Number(timeout[1]) / 1000 }) : error,

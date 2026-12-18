@@ -20,7 +20,7 @@ import { parseCodexMcpServers, updateCodexToml } from "../backend/toml.mjs";
 import { McpFileWatcher } from "../backend/watcher.mjs";
 import { mount } from "../page/index.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
-import { detectBuiltinMcp, isCodexhostLoopbackServer, parseMcpJsonInput, resolveTransportForTarget, toVscodeUserHomePath } from "../shared/models.mjs";
+import { detectBuiltinMcp, isCodexhostLoopbackServer, isValidGatewayPort, parseMcpJsonInput, resolveTransportForTarget, toVscodeUserHomePath } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -35,12 +35,11 @@ const createHubController = (options) => createRealHubController({
 });
 
 // WHATWG Fetch / undici rejects restricted ports (e.g. 6000) with ERR_UNSAFE_PORT.
-const FETCH_UNSAFE_PORTS = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
 async function listenSafePort(server) {
   for (let i = 0; i < 8; i++) {
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = server.address().port;
-    if (!FETCH_UNSAFE_PORTS.has(port)) return port;
+    if (isValidGatewayPort(port)) return port;
     await new Promise((resolve) => server.close(resolve));
   }
   throw new Error("Could not allocate a Fetch-safe ephemeral port");
@@ -386,6 +385,7 @@ test("manifest.json conforms to codexhost manifestVersion 2 contract and assets 
     "page/tabs/servers.mjs",
     "page/tabs/targets.mjs",
     "page/tabs/autosync.mjs",
+    "page/tabs/gateway.mjs",
     "page/tabs/project-backups.mjs",
     "shared/models.mjs",
     "shared/i18n.mjs",
@@ -2213,6 +2213,7 @@ test("i18n dictionaries have 1:1 zh-CN/en key parity and all frontend t() calls 
     "page/tabs/servers.mjs",
     "page/tabs/targets.mjs",
     "page/tabs/autosync.mjs",
+    "page/tabs/gateway.mjs",
     "page/tabs/project-backups.mjs",
   ];
   const unknownKeys = [];
@@ -2484,6 +2485,7 @@ test("v2.5.4: enableAutoSync and enableBuiltinOAuth plugin settings default ON a
     excludeBuiltinMcp: true,
     enableAutoSync: false,
     enableBuiltinOAuth: false,
+    enableLocalGateway: false,
   };
   const hub = createHubController({
     dataDir,
@@ -2496,7 +2498,7 @@ test("v2.5.4: enableAutoSync and enableBuiltinOAuth plugin settings default ON a
   try {
     await hub.initAutoSync();
     const ovOff = await hub.buildOverview();
-    assert.deepEqual(ovOff.features, { autoSyncEnabled: false, oauthEnabled: false });
+    assert.deepEqual(ovOff.features, { autoSyncEnabled: false, oauthEnabled: false, gatewayEnabled: false });
     assert.equal(ovOff.autoSync.enabled, false);
     assert.equal(ovOff.autoSync.watchingCount, 0);
 
@@ -3297,9 +3299,11 @@ test("v2.5.4: persistent one-time auth-hint discovery detects 401 vs 200 once an
   }
 });
 
-test("v2.5.4: packaged extension source passes CodexHost static safety scan (zero eval, Function, or subprocess imports)", async () => {
+test("v2.5.4: packaged extension source passes CodexHost static safety scan (zero eval/Function; child_process isolated to gateway core)", async () => {
   const dirs = ["backend", "page", "shared", "web"];
-  const forbidden = /\beval\s*\(|\bnew\s+Function\b|\bchild_process\b/;
+  const forbiddenEverywhere = /\beval\s*\(|\bnew\s+Function\b/;
+  const forbiddenSubprocess = /\bchild_process\b/;
+  const allowedSubprocessFiles = new Set(["backend/gateway-core.mjs"]);
   const violations = [];
 
   async function walk(relDir) {
@@ -3310,8 +3314,10 @@ test("v2.5.4: packaged extension source passes CodexHost static safety scan (zer
         await walk(rel);
       } else if (entry.name.endsWith(".mjs") || entry.name.endsWith(".js")) {
         const src = await readFile(path.join(rootDir, rel), "utf8");
-        if (forbidden.test(src)) {
-          violations.push(rel);
+        if (forbiddenEverywhere.test(src)) {
+          violations.push(`${rel} (eval/Function)`);
+        } else if (forbiddenSubprocess.test(src) && !allowedSubprocessFiles.has(rel)) {
+          violations.push(`${rel} (child_process)`);
         }
       }
     }

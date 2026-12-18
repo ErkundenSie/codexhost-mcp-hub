@@ -168,12 +168,17 @@ export function renderTargetsTab(ctx) {
     hubNameSet.add(s.name.toLowerCase());
     hubNameSet.add(resolveTargetServerName(s.name, tg).toLowerCase());
   }
-  const nativeOnly = (tg.nativeServers || []).filter(ns => !ns.isBuiltin && !hubNameSet.has(ns.name.toLowerCase()));
+  const nativeOnly = (tg.nativeServers || []).filter(
+    ns => !ns.isBuiltin && !ns.isHubGateway && !hubNameSet.has(ns.name.toLowerCase()),
+  );
   const mcpItems = [
     ...hubServers.map(s => ({
       id: s.id,
       label: (nameCounts.get(s.name) || 0) > 1 ? `${s.name} · ${s.alias || t("variantDefaultLabel")}` : s.name,
-      transportLabel: formatMcpTransport(s.transport),
+      transportLabel: s.isGatewayHosted ? t("badgeGatewayShort") : formatMcpTransport(s.transport),
+      transportHint: s.isGatewayHosted
+        ? t(s.targetStatuses?.[tg.id] === "synced" ? "targetGatewaySynced" : "targetGatewayDesired")
+        : undefined,
       isOn: s.enabled !== false && ((s.targets ?? []).includes(tg.id) || s.targetStatuses?.[tg.id] === "synced"),
       server: s,
       unmanaged: false,
@@ -391,7 +396,7 @@ export function renderTargetsTab(ctx) {
                 }, [
                   el("div", { className: "mh-target-mcp-meta" }, [
                     el("span", { className: "mh-target-mcp-name", text: item.label }),
-                    item.transportLabel ? el("span", { className: "mh-target-mcp-type", text: item.transportLabel }) : null,
+                    item.transportLabel ? el("span", { className: "mh-target-mcp-type", title: item.transportHint, text: item.transportLabel }) : null,
                   ]),
                   el("button", {
                     type: "button",

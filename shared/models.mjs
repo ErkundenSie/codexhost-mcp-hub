@@ -329,6 +329,90 @@ export function isCodexhostLoopbackServer(name, transport) {
 }
 
 /**
+ * Produce a URL-safe, stable slug for a Hub MCP server hosted by the built-in local gateway.
+ */
+// Fetch port blocking (https://fetch.spec.whatwg.org/#port-blocking), plus
+// CodexHost's bridge port. Only ports in the gateway's valid range are listed.
+const RESERVED_GATEWAY_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 4398, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+export function isValidGatewayPort(port) {
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 && !RESERVED_GATEWAY_PORTS.has(port);
+}
+
+export function gatewaySlugForServer(name, fallbackId = "") {
+  const cleaned = String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (cleaned) return cleaned;
+  const suffix = String(fallbackId ?? "").replace(/[^a-z0-9]/gi, "").slice(0, 8).toLowerCase();
+  return suffix ? `mcp-${suffix}` : "mcp-server";
+}
+
+// Reserve routes for disabled/unhosted services too. Toggling one service must
+// not change the URL of another service with the same normalized name.
+export function gatewaySlugsById(servers) {
+  const groups = new Map();
+  for (const s of servers ?? []) {
+    if (!s?.id || s.transport?.type !== "stdio") continue;
+    const base = gatewaySlugForServer(s.name, s.id);
+    if (!groups.has(base)) groups.set(base, []);
+    groups.get(base).push(s.id);
+  }
+  const routes = new Map();
+  const used = new Set(groups.keys());
+  for (const [base, ids] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    if (ids.length === 1) {
+      routes.set(ids[0], base);
+      continue;
+    }
+    for (const id of [...new Set(ids)].sort()) {
+      const key = `${base}-${gatewaySlugForServer(id).slice(0, 12)}`;
+      let slug = key;
+      let n = 2;
+      while (used.has(slug)) slug = `${key}-${n++}`;
+      used.add(slug);
+      routes.set(id, slug);
+    }
+  }
+  return routes;
+}
+
+/**
+ * Detect whether a native MCP entry points to MCP Sync Hub's own built-in local HTTP gateway.
+ */
+export function isHubGatewayServer(name, transport, gatewayCfg = null) {
+  if (!transport || (transport.type !== "http" && transport.type !== "sse")) return false;
+  const rawUrl = String(transport.url ?? "").trim();
+  if (!rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost") return false;
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname !== "/mcp" && !pathname.startsWith("/mcp/")) return false;
+  const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  if (port === 4398) return false;
+  const configuredPort = Number(gatewayCfg?.port) || 18766;
+  const endpointName = String(gatewayCfg?.endpointName || "mcp-sync-hub").trim().toLowerCase();
+  const authorization = Object.entries(transport.headers || {}).find(([key]) => key.toLowerCase() === "authorization")?.[1];
+  // Recognize our generated credentials even after port, name or token rotation.
+  if (/^Bearer msh_[a-f0-9]{48}$/i.test(String(authorization || ""))) return true;
+  if (port !== configuredPort || !gatewayCfg?.token) return false;
+  return (pathname.startsWith("/mcp/") || String(name ?? "").trim().toLowerCase() === endpointName) &&
+    authorization === `Bearer ${gatewayCfg.token}`;
+}
+
+/**
  * Stable deterministic fingerprint of an MCP transport so diff comparisons are accurate.
  */
 export function transportSignature(transport) {

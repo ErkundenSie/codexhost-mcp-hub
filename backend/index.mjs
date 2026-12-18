@@ -11,7 +11,10 @@ import { realpath } from "node:fs/promises";
 import {
   detectBuiltinMcp,
   detectVscodeInputPlaceholders,
+  gatewaySlugsById,
   isCodexhostLoopbackServer,
+  isHubGatewayServer,
+  isValidGatewayPort,
   normalizeServerName,
   normalizeTransport,
   parseMcpJsonInput,
@@ -33,8 +36,15 @@ import { configEditError, configRevision, diffConfigServers, planConfigEditTarge
 import { createInstallationDetector } from "./detection.mjs";
 import { createTargetPathResolver } from "./target-paths.mjs";
 import { hasExplicitAuthHeader, normalizeOAuthServerKey, OAuthError, OAuthManager } from "./oauth.mjs";
+import {
+  buildDaemonLaunchCommand,
+  GatewayDaemonClient,
+  generateGatewayToken,
+  resolveDaemonScriptPath,
+} from "./gateway-client.mjs";
+import { LocalMcpGateway } from "./gateway-core.mjs";
 import { probeMcpServer } from "./probe.mjs";
-import { HubStore, normalizeAutoSyncConfig } from "./store.mjs";
+import { HubStore, normalizeAutoSyncConfig, normalizeGatewayConfig } from "./store.mjs";
 import { McpFileWatcher } from "./watcher.mjs";
 
 const MAX_AUTOSYNC_LOGS = 40;
@@ -110,7 +120,21 @@ export function createHubController({
     onTokenRefreshed: (item) => propagateRefreshedOAuthToken(item),
   });
 
-  let lastKnownFeatures = { autoSyncEnabled: null, oauthEnabled: null };
+  const gatewayClient = new GatewayDaemonClient({
+    loadCatalog: () => store.loadGatewayCatalog(),
+  });
+
+  const builtinGateway = new LocalMcpGateway({
+    home,
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (catalog) => store.saveGatewayCatalog(catalog),
+    onChange: () => {
+      revision++;
+    },
+  });
+
+  let lastKnownFeatures = { autoSyncEnabled: null, oauthEnabled: null, gatewayEnabled: null };
+  let lastKnownGatewayCfg = normalizeGatewayConfig(null);
   let lastPathSettingsSignature = null;
   let backgroundInitialized = false;
   let backgroundInitRequested = false;
@@ -132,7 +156,103 @@ export function createHubController({
     return {
       autoSyncEnabled: settings.enableAutoSync !== false,
       oauthEnabled: settings.enableBuiltinOAuth !== false,
+      gatewayEnabled: settings.enableLocalGateway !== false,
       settings,
+    };
+  }
+
+  function computeHostedSlugMap(state, gwCfg) {
+    const hostedSet = new Set(gwCfg?.hostedServerIds ?? []);
+    const slugById = gatewaySlugsById(state.servers);
+    for (const s of state.servers ?? []) {
+      if (!s?.enabled || !hostedSet.has(s.id) || detectBuiltinMcp(s.name, s.transport).isBuiltin) slugById.delete(s?.id);
+    }
+    return slugById;
+  }
+
+  function buildGatewayTransportForTarget(gwCfg, target, slug = null) {
+    const port = gwCfg.port || 18766;
+    const url = slug
+      ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}`
+      : `http://127.0.0.1:${port}/mcp?target=${encodeURIComponent(target.id)}`;
+    const raw = {
+      type: "http",
+      url,
+      ...(gwCfg.token ? { headers: { Authorization: `Bearer ${gwCfg.token}` } } : {}),
+    };
+    return resolveTransportForTarget(raw, target, home);
+  }
+
+  function resolveEffectiveGateway(state, gatewayFeatureEnabled) {
+    const cfg = normalizeGatewayConfig(state.gateway);
+    lastKnownGatewayCfg = cfg;
+    const isActive = Boolean(gatewayFeatureEnabled && cfg.enabled);
+    const hostedSlugById = isActive ? computeHostedSlugMap(state, cfg) : new Map();
+    return { cfg, isActive, hostedSlugById };
+  }
+
+  async function syncGatewayRuntime(state, gatewayFeatureEnabled) {
+    const cfg = normalizeGatewayConfig(state.gateway);
+    const needsSave = cfg.featureEnabled !== gatewayFeatureEnabled || (cfg.enabled && !cfg.token);
+    cfg.featureEnabled = gatewayFeatureEnabled;
+    if (cfg.enabled && !cfg.token) cfg.token = generateGatewayToken();
+    if (needsSave) {
+      state.gateway = cfg;
+      await saveState(state);
+    }
+    lastKnownGatewayCfg = cfg;
+    await builtinGateway.reconcile({
+      gatewayConfig: { ...cfg, appliedMembersByTarget: state.gatewayMembersByTarget },
+      servers: state.servers,
+      featureEnabled: gatewayFeatureEnabled && cfg.runtimeMode === "builtin",
+    });
+  }
+
+  async function resolveGatewayRuntimeSnapshot({ state, gwCfg, hostedSlugById, gatewayEnabled, includeMemory = false }) {
+    const active = Boolean(gatewayEnabled && gwCfg.enabled);
+    if (!active) {
+      const snap = await gatewayClient.getRuntimeSnapshot({
+        cfg: gwCfg,
+        servers: state.servers,
+        hostedSlugById,
+        includeMemory: false,
+        probeDaemon: false,
+      });
+      return { ...snap, activeRuntime: null };
+    }
+    if (gwCfg.runtimeMode === "builtin") {
+      if (builtinGateway.listening) {
+        const snap = await builtinGateway.getRuntimeSnapshot({ includeMemory });
+        return { ...snap, activeRuntime: "builtin" };
+      }
+      const snap = await builtinGateway.getRuntimeSnapshot({ includeMemory: false });
+      return { ...snap, activeRuntime: null };
+    }
+    const daemonSnap = await gatewayClient.getRuntimeSnapshot({
+      cfg: gwCfg,
+      servers: state.servers,
+      hostedSlugById,
+      includeMemory,
+      probeDaemon: true,
+    });
+    return { ...daemonSnap, activeRuntime: daemonSnap.daemonOnline ? "daemon" : null };
+  }
+
+  async function assertGatewayWriteReady(cfg) {
+    if (cfg.runtimeMode === "builtin") {
+      if (builtinGateway.listening && builtinGateway.boundPort === cfg.port) return;
+      throw new Error(builtinGateway.listenError || "Local gateway is not listening");
+    }
+    const runtime = await gatewayClient.getRuntimeSnapshot({ cfg });
+    if (!runtime.listening) throw new Error(runtime.listenError || "Local gateway is not listening");
+  }
+
+  function createGatewayWriteGuard(cfg) {
+    let ready;
+    return async (upserts) => {
+      if (Object.entries(upserts).some(([name, srv]) => isHubGatewayServer(name, srv.transport, cfg))) {
+        await (ready ??= assertGatewayWriteReady(cfg));
+      }
     };
   }
 
@@ -171,7 +291,9 @@ export function createHubController({
         enabled: srv.enabled !== false,
         transport: srv.transport,
         isBuiltin: detectBuiltinMcp(name, srv.transport).isBuiltin,
-        isLoopback: isCodexhostLoopbackServer(name, srv.transport),
+        isLoopback:
+          isCodexhostLoopbackServer(name, srv.transport) ||
+          isHubGatewayServer(name, srv.transport, lastKnownGatewayCfg),
       });
     }
     return snap;
@@ -339,10 +461,12 @@ export function createHubController({
         const managedKeys = state.managedKeysByTarget[target.id] ?? [];
         const nativeList = Object.values(result.servers).map((s) => {
           const builtin = detectBuiltinMcp(s.name, s.transport);
+          const isGw = isHubGatewayServer(s.name, s.transport, state.gateway);
           return {
             ...s,
             managed: managedKeys.includes(s.name),
-            isLoopback: isCodexhostLoopbackServer(s.name, s.transport),
+            isLoopback: isCodexhostLoopbackServer(s.name, s.transport) || isGw,
+            isHubGateway: isGw,
             isBuiltin: builtin.isBuiltin,
             builtinVendor: builtin.vendor,
             builtinOwnerTargetId: builtin.ownerTargetId,
@@ -420,19 +544,62 @@ export function createHubController({
     );
   }
 
-  function computeTargetDiff(state, targetScan, includeDisabled = false) {
+  function computeTargetDiff(state, targetScan, includeDisabled = false, gatewayFeatureEnabled = true) {
+    const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+      state,
+      gatewayFeatureEnabled,
+    );
     const desired = Object.create(null);
+    const hostedUnifiedRemoveNames = new Set();
+    const unifiedMembers = [];
+    let targetHasUnifiedHosted = false;
+
     if (targetScan.enabled || includeDisabled) {
       for (const server of state.servers) {
         if (!server.enabled) continue;
         if (Array.isArray(server.targets) && server.targets.includes(targetScan.id)) {
           const nativeName = resolveTargetServerName(server.name, targetScan);
+          if (isGatewayActive && hostedSlugById.has(server.id)) {
+            if (gwCfg.routingMode === "per-server") {
+              const gwTransport = buildGatewayTransportForTarget(gwCfg, targetScan, hostedSlugById.get(server.id));
+              desired[nativeName] = {
+                ...server,
+                transport: gwTransport,
+              };
+            } else {
+              targetHasUnifiedHosted = true;
+              unifiedMembers.push(server.id);
+              hostedUnifiedRemoveNames.add(nativeName);
+            }
+            continue;
+          }
           const effectiveTransport = resolveTransportForTarget(server.transport, targetScan, home);
           desired[nativeName] = {
             ...server,
             transport: effectiveTransport,
           };
         }
+      }
+
+      if (isGatewayActive && gwCfg.routingMode === "unified" && targetHasUnifiedHosted) {
+        const gwKey = resolveTargetServerName(gwCfg.endpointName || "mcp-sync-hub", targetScan);
+        const existing = targetScan.nativeServers.find((entry) => entry.name === gwKey);
+        if (desired[gwKey] || hostedUnifiedRemoveNames.has(gwKey) ||
+          (existing && !existing.isHubGateway && getManagedOwnerId(state, targetScan.id, gwKey) !== "__gateway__")) {
+          return {
+            targetId: targetScan.id, targetName: targetScan.name, error: `Gateway endpoint name conflicts with "${gwKey}"`,
+            gatewayConflict: true,
+            desired: Object.create(null), adds: [], updates: [], removes: [], unchanged: [],
+            preservedUnmanaged: [], hasChanges: false,
+          };
+        }
+        desired[gwKey] = {
+          id: "__gateway__",
+          name: gwKey,
+          enabled: true,
+          unifiedMembers,
+          transport: buildGatewayTransportForTarget(gwCfg, targetScan, null),
+        };
       }
     }
 
@@ -465,7 +632,8 @@ export function createHubController({
         }
       }
 
-      for (const managedName of previouslyManaged) {
+      const removeCandidates = new Set(previouslyManaged);
+      for (const managedName of removeCandidates) {
         if (!desired[managedName] && nativeByName.has(managedName)) {
           const native = nativeByName.get(managedName);
           // Never delete a vendor built-in MCP (e.g. Codex node_repl) from its native owner AI
@@ -487,7 +655,10 @@ export function createHubController({
       }
     }
 
-    const hasChanges = adds.length > 0 || updates.length > 0 || removes.length > 0;
+    const appliedMembers = state.gatewayMembersByTarget[targetScan.id];
+    const membershipChanged = Boolean(targetHasUnifiedHosted && appliedMembers &&
+      (appliedMembers.length !== unifiedMembers.length || unifiedMembers.some((id) => !appliedMembers.includes(id))));
+    const hasChanges = Boolean(adds.length || updates.length || removes.length || membershipChanged);
     return {
       targetId: targetScan.id,
       targetName: targetScan.name,
@@ -503,6 +674,7 @@ export function createHubController({
       unchanged,
       preservedUnmanaged,
       hasChanges,
+      membershipChanged,
       desired,
     };
   }
@@ -553,6 +725,7 @@ export function createHubController({
     if (target.bindingsPathChanged) {
       delete state.managedKeysByTarget[target.id];
       delete state.managedOwnersByTarget[target.id];
+      delete state.gatewayMembersByTarget[target.id];
       for (const server of state.servers) server.targets = (server.targets || []).filter((id) => id !== target.id);
       baselineByTarget.delete(target.id);
     }
@@ -562,6 +735,9 @@ export function createHubController({
   }
 
   function clearManagedOwner(state, targetId, serverName) {
+    if (getManagedOwnerId(state, targetId, serverName) === "__gateway__") {
+      delete state.gatewayMembersByTarget[targetId];
+    }
     if (state.managedOwnersByTarget?.[targetId]) {
       delete state.managedOwnersByTarget[targetId][serverName];
     }
@@ -605,6 +781,11 @@ export function createHubController({
   }
 
   async function confirmTargetOwner(state, targetScan, nativeName, server, wroteConfig) {
+    if (server?.id === "__gateway__") {
+      setManagedOwner(state, targetScan.id, nativeName, "__gateway__");
+      state.gatewayMembersByTarget[targetScan.id] = [...server.unifiedMembers];
+      return;
+    }
     const native = targetScan.nativeServers.find((s) => s.name === nativeName);
     if (wroteConfig || getNativeOwnerId(state, targetScan, native) !== server.id) {
       await cleanupRemovedServerOAuth(releaseSiblingTargetClaims(state, server, targetScan.id));
@@ -638,6 +819,9 @@ export function createHubController({
 
     for (const tg of targets) {
       for (const ns of tg.nativeServers) {
+        if (ns.isHubGateway || isHubGatewayServer(ns.name, ns.transport, state.gateway)) {
+          continue;
+        }
         if (ns.isBuiltin) {
           excludedBuiltins.push({
             name: ns.name,
@@ -698,7 +882,7 @@ export function createHubController({
       void startBackgroundInit();
     }
     await ensureAutoSyncLogsLoaded();
-    const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
+    const { autoSyncEnabled, oauthEnabled, gatewayEnabled } = await readFeatureFlags();
     const state = await store.load();
     if (oauthEnabled) {
       await oauth.migrateLegacyTokens(state.servers);
@@ -706,6 +890,7 @@ export function createHubController({
     if (backgroundInitialized && reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
       await saveState(state);
     }
+    await syncGatewayRuntime(state, gatewayEnabled);
     const targets = await scanTargets(state);
     if (backgroundInitialized && targetPathsChanged) {
       await syncWatchers(state, targets, autoSyncEnabled);
@@ -719,9 +904,13 @@ export function createHubController({
         syncOAuthAutoRefresh(oauthEnabled);
       }
     }
-    lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
+    lastKnownFeatures = { autoSyncEnabled, oauthEnabled, gatewayEnabled };
+    const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+      state,
+      gatewayEnabled,
+    );
     const diffs = targets.map((t) => {
-      const d = computeTargetDiff(state, t, false);
+      const d = computeTargetDiff(state, t, false, gatewayEnabled);
       const { desired: _omit, ...publicDiff } = d;
       return publicDiff;
     });
@@ -775,7 +964,37 @@ export function createHubController({
             other.targets.includes(tg.id),
         );
         if (selected) {
-          if (!native) {
+          if (isGatewayActive && hostedSlugById.has(s.id)) {
+            if (gwCfg.routingMode === "per-server") {
+              const gwTransport = buildGatewayTransportForTarget(gwCfg, tg, hostedSlugById.get(s.id));
+              if (!native) {
+                targetStatuses[tg.id] = "pending-add";
+              } else if (
+                transportSignature(native.transport) !== transportSignature(gwTransport) ||
+                native.enabled === false
+              ) {
+                targetStatuses[tg.id] = "pending-update";
+              } else {
+                targetStatuses[tg.id] = "synced";
+              }
+            } else {
+              const gwKey = resolveTargetServerName(gwCfg.endpointName || "mcp-sync-hub", tg);
+              const gwNative = nativeLookupByTarget.get(tg.id)?.get(gwKey);
+              const gwTransport = buildGatewayTransportForTarget(gwCfg, tg, null);
+              const hasRawStdioStill = Boolean(native && native.transport?.type === "stdio");
+              if (
+                gwNative &&
+                gwNative.enabled !== false &&
+                transportSignature(gwNative.transport) === transportSignature(gwTransport) &&
+                (state.gatewayMembersByTarget[tg.id]?.includes(s.id) ?? true) &&
+                !hasRawStdioStill
+              ) {
+                targetStatuses[tg.id] = "synced";
+              } else {
+                targetStatuses[tg.id] = gwNative || native ? "pending-update" : "pending-add";
+              }
+            }
+          } else if (!native) {
             targetStatuses[tg.id] = legacyOwnedByMe ? "pending-update" : "pending-add";
           } else if (
             transportSignature(native.transport) !== transportSignature(effectiveTransport) ||
@@ -787,6 +1006,11 @@ export function createHubController({
           } else {
             targetStatuses[tg.id] = "synced";
           }
+        } else if (
+          isGatewayActive && gwCfg.routingMode === "unified" &&
+          state.gatewayMembersByTarget[tg.id]?.includes(s.id)
+        ) {
+          targetStatuses[tg.id] = "pending-remove";
         } else if (
           (ownerId === s.id || legacyOwnedByMe) &&
           !siblingWantsTarget &&
@@ -837,6 +1061,8 @@ export function createHubController({
         isLoopback,
         isBuiltin: builtin.isBuiltin,
         builtinVendor: builtin.vendor,
+        isGatewayHosted: Boolean(isGatewayActive && hostedSlugById.has(s.id)),
+        gatewaySlug: hostedSlugById.get(s.id) || null,
         targetStatuses,
         targetNativeNames,
         vscodeInputVars: detectVscodeInputPlaceholders(s.transport),
@@ -860,11 +1086,31 @@ export function createHubController({
 
     const pendingTargets = diffs.filter((d) => d.hasChanges).length;
     const pendingChanges = diffs.reduce(
-      (sum, d) => sum + d.adds.length + d.updates.length + d.removes.length,
+      (sum, d) => sum + d.adds.length + d.updates.length + d.removes.length + Number(Boolean(d.membershipChanged)),
       0,
     );
     const { candidates: importCandidates, excludedBuiltins } = buildImportCandidates(state, targets);
     const autoSync = resolveAutoSyncView(state, targets, autoSyncEnabled);
+    const hostDataDir =
+      path.basename(path.dirname(dataDir)) === "host-extension-data"
+        ? path.dirname(path.dirname(dataDir))
+        : path.join(home, ".codexhost");
+    const [gatewayRuntimeSnapshot, daemonScript] = await Promise.all([
+      resolveGatewayRuntimeSnapshot({
+        state,
+        gwCfg,
+        hostedSlugById,
+        gatewayEnabled,
+        includeMemory: false,
+      }),
+      resolveDaemonScriptPath({
+        customPath: gwCfg.daemonScriptPath,
+        dataDir,
+        home,
+        hostDataDir,
+      }),
+    ]);
+    const launchCommand = buildDaemonLaunchCommand(daemonScript.path, dataDir);
 
     return {
       homeDir: home,
@@ -875,6 +1121,7 @@ export function createHubController({
       features: {
         autoSyncEnabled,
         oauthEnabled,
+        gatewayEnabled,
       },
       servers: enrichedServers,
       targets,
@@ -883,6 +1130,13 @@ export function createHubController({
       excludedBuiltins,
       autoSync,
       autoSyncLogs,
+      gateway: {
+        ...gwCfg,
+        featureEnabled: Boolean(gatewayEnabled),
+        daemonScript,
+        launchCommand,
+        runtime: gatewayRuntimeSnapshot,
+      },
       summary: {
         totalServers: state.servers.length,
         enabledServers: state.servers.filter((s) => s.enabled).length,
@@ -974,6 +1228,7 @@ export function createHubController({
         throw new Error("Server not found");
       }
       state.servers = state.servers.filter((s) => s.id !== id);
+      state.gateway.hostedServerIds = state.gateway.hostedServerIds.filter((serverId) => serverId !== id);
       normalizeSingleVariantAlias(state, target.name);
       await saveState(state);
       oauth.cancelLogin(id);
@@ -1018,20 +1273,81 @@ export function createHubController({
 
   async function applySingleServer({ id, targetIds } = {}) {
     return serialize(async () => {
+      const { gatewayEnabled, settings } = await readFeatureFlags();
       const state = await store.load();
       const server = state.servers.find((s) => s.id === id);
       if (!server) throw new Error("Server not found");
       const targetIdSet = Array.isArray(targetIds)
         ? new Set(targetIds.map((x) => String(x).trim()).filter(Boolean))
         : null;
-      const settings = await readSettings();
       const autoBackup = settings.autoBackup !== false;
+      const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+        state,
+        gatewayEnabled,
+      );
+      const isHostedInGateway = Boolean(
+        isGatewayActive &&
+          (hostedSlugById.has(server.id) || (gwCfg.hostedServerIds ?? []).includes(server.id)),
+      );
       const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
       const scanById = new Map(scanned.map((s) => [s.id, s]));
 
       const results = [];
       let updatedCount = 0;
+      const checkGatewayWrites = createGatewayWriteGuard(gwCfg);
+
+      // In unified gateway mode, hosted servers share one synthetic gateway entry per target,
+      // so reconcile affected targets using computeTargetDiff directly.
+      if (isHostedInGateway && gwCfg.routingMode === "unified") {
+        for (const target of targets) {
+          if (targetIdSet && !targetIdSet.has(target.id)) continue;
+          const targetScan = scanById.get(target.id);
+          if (!targetScan || !targetScan.enabled) continue;
+          if (targetScan.error) {
+            results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
+            continue;
+          }
+          const diff = scopedGatewayDiff(state, targetScan, [server], gatewayEnabled);
+          if (diff.error) {
+            results.push({ targetId: target.id, targetName: target.name, status: "error", error: diff.error });
+            continue;
+          }
+          const upserts = Object.create(null);
+          for (const name of [...diff.adds, ...diff.updates]) upserts[name] = diff.desired[name];
+          try {
+            if (diff.hasChanges) {
+              await checkGatewayWrites(upserts);
+              if (diff.adds.length || diff.updates.length || diff.removes.length) {
+                if (targetScan.exists) await backupTargetIfNeeded(target, autoBackup);
+                await writeTargetSafe(target, upserts, diff.removes);
+              }
+              for (const name of diff.removes) clearManagedOwner(state, target.id, name);
+              updatedCount++;
+              results.push({ targetId: target.id, targetName: target.name, status: "updated", action: "update" });
+            }
+            for (const [name, srv] of Object.entries(diff.desired)) {
+              await confirmTargetOwner(state, targetScan, name, srv, Object.hasOwn(upserts, name));
+            }
+          } catch (err) {
+            results.push({
+              targetId: target.id,
+              targetName: target.name,
+              status: "error",
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
+        await saveState(state);
+        await syncGatewayRuntime(state, gatewayEnabled);
+        return {
+          updatedCount,
+          errorCount: results.filter((r) => r.status === "error").length,
+          results,
+          overview: await buildOverview({ locked: true }),
+        };
+      }
 
       for (const target of targets) {
         if (targetIdSet && !targetIdSet.has(target.id)) continue;
@@ -1039,7 +1355,10 @@ export function createHubController({
         if (!targetScan || !targetScan.enabled) continue;
 
         const nativeName = resolveTargetServerName(server.name, target);
-        const effectiveTransport = resolveTransportForTarget(server.transport, target, home);
+        const effectiveTransport =
+          isGatewayActive && hostedSlugById.has(server.id) && gwCfg.routingMode === "per-server"
+            ? buildGatewayTransportForTarget(gwCfg, target, hostedSlugById.get(server.id))
+            : resolveTransportForTarget(server.transport, target, home);
         const effectiveServer = { ...server, transport: effectiveTransport };
         const native = targetScan.nativeServers.find((ns) => ns.name === nativeName);
         const legacyNative =
@@ -1114,6 +1433,7 @@ export function createHubController({
             clearManagedOwner(state, target.id, nativeName);
             if (legacyOwned) clearManagedOwner(state, target.id, server.name);
           } else {
+            await checkGatewayWrites({ [nativeName]: effectiveServer });
             const removals = legacyOwned ? [server.name] : [];
             await writeTargetSafe(target, { [nativeName]: effectiveServer }, removals);
             await confirmTargetOwner(state, targetScan, nativeName, server, true);
@@ -1133,6 +1453,7 @@ export function createHubController({
 
       if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
       await saveState(state);
+      if (isGatewayActive) await syncGatewayRuntime(state, gatewayEnabled);
       return {
         updatedCount,
         errorCount: results.filter((r) => r.status === "error").length,
@@ -1144,16 +1465,38 @@ export function createHubController({
 
   async function revertSingleServer({ id }) {
     return serialize(async () => {
+      const { gatewayEnabled } = await readFeatureFlags();
       const state = await store.load();
       const server = state.servers.find((s) => s.id === id);
       if (!server) throw new Error("Server not found");
       const scanned = await scanTargets(state);
+      const { cfg, isActive } = resolveEffectiveGateway(state, gatewayEnabled);
+      // The shared URL encodes only the AI ID. Recover the last synced
+      // membership, falling back to current membership for legacy state.
+      const isHosted = isActive && cfg.hostedServerIds.includes(id) && server.transport?.type === "stdio";
       const syncedIds = [];
       for (const tg of scanned) {
         if (!tg.enabled) continue;
         const nativeName = resolveTargetServerName(server.name, tg);
+        if (tg.error) {
+          if (server.targets.includes(tg.id)) syncedIds.push(tg.id);
+          continue;
+        }
         const effectiveTransport = resolveTransportForTarget(server.transport, tg, home);
         const native = tg.nativeServers.find((ns) => ns.name === nativeName);
+        if (isHosted) {
+          const unified = cfg.routingMode === "unified";
+          const gatewayNative = unified
+            ? tg.nativeServers.find((ns) => ns.name === resolveTargetServerName(cfg.endpointName, tg))
+            : native;
+          const slug = gatewaySlugsById(state.servers).get(id);
+          if (gatewayNative?.enabled !== false && gatewayNative?.isHubGateway &&
+              (unified ? (state.gatewayMembersByTarget[tg.id] ?? (server.targets.includes(tg.id) ? [id] : [])).includes(id) : slug &&
+                new URL(gatewayNative.transport.url).pathname === `/mcp/${encodeURIComponent(slug)}`)) {
+            syncedIds.push(tg.id);
+            continue;
+          }
+        }
         const nativeOwnerId = getNativeOwnerId(state, tg, native);
         if (
           native &&
@@ -1172,8 +1515,33 @@ export function createHubController({
     });
   }
 
+  function scopedGatewayDiff(state, target, servers, gatewayEnabled) {
+    const selected = new Set(servers.map((server) => server.id));
+    const applied = state.gatewayMembersByTarget[target.id];
+    const previous = new Set(applied || []);
+    const scope = !applied ? state : { ...state, servers: state.servers.map((server) => {
+      if (selected.has(server.id) || !state.gateway.hostedServerIds.includes(server.id)) return server;
+      const targets = (server.targets || []).filter((id) => id !== target.id);
+      if (previous.has(server.id)) targets.push(target.id);
+      return { ...server, targets };
+    }) };
+    const diff = computeTargetDiff(scope, target, false, gatewayEnabled);
+    if (diff.error) return diff;
+    const names = new Set([
+      resolveTargetServerName(state.gateway.endpointName, target),
+      ...servers.flatMap((server) => [server.name, resolveTargetServerName(server.name, target)]),
+    ]);
+    for (const key of ["adds", "updates", "removes", "unchanged"]) {
+      diff[key] = diff[key].filter((name) => names.has(name));
+    }
+    diff.desired = Object.fromEntries(Object.entries(diff.desired).filter(([name]) => names.has(name)));
+    diff.hasChanges = Boolean(diff.adds.length || diff.updates.length || diff.removes.length || diff.membershipChanged);
+    return diff;
+  }
+
   async function batchApplyTargets({ ids, targetIds, mode = "add", skipExisting = true }) {
     return serialize(async () => {
+      if (mode !== "add" && mode !== "remove") throw new Error("Invalid batch sync mode");
       const state = await store.load();
       const idSet = new Set(Array.isArray(ids) ? ids.map(String) : []);
       const cleanTargets = Array.isArray(targetIds)
@@ -1183,8 +1551,12 @@ export function createHubController({
       if (cleanTargets.length === 0) throw new Error("No target AIs selected");
 
       const selectedServers = state.servers.filter((s) => idSet.has(s.id));
-      const settings = await readSettings();
+      const { gatewayEnabled, settings } = await readFeatureFlags();
       const autoBackup = settings.autoBackup !== false;
+      const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+        state,
+        gatewayEnabled,
+      );
       const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
       const scanById = new Map(scanned.map((s) => [s.id, s]));
@@ -1195,6 +1567,79 @@ export function createHubController({
       let updatedCount = 0;
       let skippedCount = 0;
       const ownerTransfers = [];
+      const checkGatewayWrites = createGatewayWriteGuard(gwCfg);
+
+      // If any selected server is hosted in unified gateway mode, update targets cleanly via computeTargetDiff.
+      const touchesUnifiedHosted =
+        isGatewayActive &&
+        gwCfg.routingMode === "unified" &&
+        selectedServers.some((s) => hostedSlugById.has(s.id) || (gwCfg.hostedServerIds ?? []).includes(s.id));
+      if (touchesUnifiedHosted) {
+        for (const target of targets) {
+          if (!targetIdSet.has(target.id)) continue;
+          const targetScan = scanById.get(target.id);
+          if (!targetScan || !targetScan.enabled) continue;
+          if (targetScan.error) {
+            results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
+            continue;
+          }
+          const affected = [];
+          const before = new Map();
+          for (const server of selectedServers) {
+            const name = resolveTargetServerName(server.name, target);
+            const native = targetScan.nativeServers.find((entry) => entry.name === name);
+            if (mode === "add" && native && (isProtectedBuiltinForTarget(native, target.id) ||
+                (skipExisting && getManagedOwnerId(state, target.id, name) !== server.id &&
+                  transportSignature(native.transport) !== transportSignature(resolveTransportForTarget(server.transport, target, home))))) {
+              skippedCount++;
+              continue;
+            }
+            before.set(server, { targets: server.targets, enabled: server.enabled, updatedAt: server.updatedAt });
+            affected.push(server);
+            const current = new Set(server.targets ?? []);
+            if (mode === "add") current.add(target.id);
+            else current.delete(target.id);
+            server.targets = [...current];
+            server.enabled = mode === "add" || (server.enabled && server.targets.length > 0);
+            server.updatedAt = now;
+          }
+          if (!affected.length) continue;
+          try {
+            const diff = scopedGatewayDiff(state, targetScan, affected, gatewayEnabled);
+            if (diff.error) throw new Error(diff.error);
+            const upserts = Object.create(null);
+            for (const name of [...diff.adds, ...diff.updates]) upserts[name] = diff.desired[name];
+            if (diff.hasChanges) {
+              await checkGatewayWrites(upserts);
+              if (diff.adds.length || diff.updates.length || diff.removes.length) {
+                if (targetScan.exists) await backupTargetIfNeeded(target, autoBackup);
+                await writeTargetSafe(target, upserts, diff.removes);
+              }
+              for (const name of diff.removes) clearManagedOwner(state, target.id, name);
+              updatedCount++;
+              results.push({ targetId: target.id, targetName: target.name, status: "updated", added: diff.adds.length, removed: diff.removes.length });
+            } else {
+              results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
+            }
+            for (const [name, srv] of Object.entries(diff.desired)) {
+              await confirmTargetOwner(state, targetScan, name, srv, Object.hasOwn(upserts, name));
+            }
+          } catch (err) {
+            for (const [server, snapshot] of before) Object.assign(server, snapshot);
+            results.push({ targetId: target.id, targetName: target.name, status: "error", error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        if (updatedCount > 0) state.lastSyncedAt = now;
+        await saveState(state);
+        await syncGatewayRuntime(state, gatewayEnabled);
+        return {
+          updatedCount,
+          skippedCount,
+          errorCount: results.filter((r) => r.status === "error").length,
+          results,
+          overview: await buildOverview({ locked: true }),
+        };
+      }
 
       for (const target of targets) {
         if (!targetIdSet.has(target.id)) continue;
@@ -1214,7 +1659,13 @@ export function createHubController({
 
         for (const server of selectedServers) {
           const nativeName = resolveTargetServerName(server.name, target);
-          const effectiveTransport = resolveTransportForTarget(server.transport, target, home);
+          const slug = (mode === "add" && gwCfg.hostedServerIds.includes(server.id))
+            ? gatewaySlugsById(state.servers).get(server.id)
+            : hostedSlugById.get(server.id);
+          const effectiveTransport =
+            isGatewayActive && slug && gwCfg.routingMode === "per-server"
+              ? buildGatewayTransportForTarget(gwCfg, target, slug)
+              : resolveTransportForTarget(server.transport, target, home);
           const effectiveServer = { ...server, transport: effectiveTransport };
           const native = nativeByName.get(nativeName);
           const legacyNative = nativeName !== server.name ? nativeByName.get(server.name) : null;
@@ -1290,9 +1741,8 @@ export function createHubController({
             results.push({ targetId: target.id, targetName: target.name, status: "unchanged" });
             continue;
           }
-          if (targetScan.exists) {
-            await backupTargetIfNeeded(target, autoBackup);
-          }
+          await checkGatewayWrites(upserts);
+          if (targetScan.exists) await backupTargetIfNeeded(target, autoBackup);
           await writeTargetSafe(target, upserts, removals);
           for (const commit of plannedMutations) commit();
           for (const name of removals) clearManagedOwner(state, target.id, name);
@@ -1485,6 +1935,7 @@ export function createHubController({
 
       for (const src of sources) {
         for (const native of src.nativeServers) {
+          if (native.isHubGateway) continue;
           const builtin = detectBuiltinMcp(native.name, native.transport);
           if (excludeBuiltin && builtin.isBuiltin) {
             if (!seenBuiltin.has(`${src.id}:${native.name}`)) {
@@ -1600,13 +2051,14 @@ export function createHubController({
   }
 
   async function previewSync({ targetIds } = {}) {
+    const { gatewayEnabled } = await readFeatureFlags();
     const state = await store.load();
     const scanned = await scanTargets(state);
     const idFilter = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
     const diffs = scanned
       .filter((t) => t.enabled && (!idFilter || idFilter.has(t.id)))
       .map((t) => {
-        const { desired: _omit, ...publicDiff } = computeTargetDiff(state, t, Boolean(idFilter));
+        const { desired: _omit, ...publicDiff } = computeTargetDiff(state, t, Boolean(idFilter), gatewayEnabled);
         return publicDiff;
       });
     return { diffs };
@@ -1614,8 +2066,9 @@ export function createHubController({
 
   async function applySync({ targetIds } = {}) {
     return serialize(async () => {
+      const { gatewayEnabled, settings } = await readFeatureFlags();
       const state = await store.load();
-      const settings = await readSettings();
+      await syncGatewayRuntime(state, gatewayEnabled);
       const autoBackup = settings.autoBackup !== false;
       const targets = await resolveTargets(state);
       const scanned = await scanTargets(state);
@@ -1624,19 +2077,21 @@ export function createHubController({
 
       const results = [];
       let updatedCount = 0;
+      const { cfg: gwCfg } = resolveEffectiveGateway(state, gatewayEnabled);
+      const checkGatewayWrites = createGatewayWriteGuard(gwCfg);
 
       for (const target of targets) {
         const targetScan = scanById.get(target.id);
         if (!targetScan) continue;
         if (!targetScan.enabled || (idFilter && !idFilter.has(target.id))) continue;
 
-        const diff = computeTargetDiff(state, targetScan, Boolean(idFilter));
-        if (targetScan.error) {
+        const diff = computeTargetDiff(state, targetScan, Boolean(idFilter), gatewayEnabled);
+        if (targetScan.error || diff.error) {
           results.push({
             targetId: target.id,
             targetName: target.name,
             status: "error",
-            error: targetScan.error,
+            error: targetScan.error || diff.error,
           });
           continue;
         }
@@ -1647,7 +2102,8 @@ export function createHubController({
         }
 
         try {
-          if (diff.hasChanges) {
+          await checkGatewayWrites(upserts);
+          if (diff.adds.length || diff.updates.length || diff.removes.length) {
             if (targetScan.exists) {
               await backupTargetIfNeeded(target, autoBackup);
             }
@@ -1848,8 +2304,10 @@ export function createHubController({
       const state = await store.load();
       const settings = await readSettings();
       const autoBackup = settings.autoBackup !== false;
+      // Project files are portable: write the source transport, never loopback gateway credentials.
       const enabledServers = state.servers.filter(
-        (s) => s.enabled && !s.isLoopback && !detectBuiltinMcp(s.name, s.transport).isBuiltin,
+        (s) => s.enabled && !s.isLoopback && !isHubGatewayServer(s.name, s.transport, state.gateway) &&
+          !detectBuiltinMcp(s.name, s.transport).isBuiltin,
       );
       const upserts = Object.create(null);
       const duplicateNames = [];
@@ -1902,14 +2360,50 @@ export function createHubController({
   }
 
   async function probeServer({ id, server }) {
-    const { oauthEnabled, settings } = await readFeatureFlags();
+    const { oauthEnabled, gatewayEnabled, settings } = await readFeatureFlags();
+    const state = await store.load();
     let target = server;
     if (!target && id) {
-      const state = await store.load();
       target = state.servers.find((s) => s.id === id);
     }
     if (!target) throw new Error("Server not found");
     const timeoutMs = settings.httpProbeTimeoutMs ?? 4000;
+
+    // When this stdio server is hosted by the active local gateway, probe it through its
+    // loopback HTTP gateway endpoint so the user sees live gateway connectivity & tools.
+    const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+      state,
+      gatewayEnabled,
+    );
+    if (isGatewayActive && target.id && hostedSlugById.has(target.id)) {
+      const slug = hostedSlugById.get(target.id);
+      const gwUrl = gatewayClient.getGatewayUrl(gwCfg, slug);
+      const gwHeaders = gwCfg.token ? { Authorization: `Bearer ${gwCfg.token}` } : null;
+      const gwProbe = await probeMcpServer(
+        {
+          ...target,
+          transport: {
+            type: "http",
+            url: gwUrl,
+            ...(gwHeaders ? { headers: gwHeaders } : {}),
+          },
+        },
+        Math.max(timeoutMs, 6000),
+      );
+      if (!gwProbe.ok) {
+        return {
+          ...gwProbe,
+          viaGateway: true,
+          error: `Local gateway (127.0.0.1:${gwCfg.port}) unreachable: ${gwProbe.error || "daemon offline"}`,
+        };
+      }
+      return {
+        ...gwProbe,
+        viaGateway: true,
+        gatewaySlug: slug,
+      };
+    }
+
     const isUrl = target.transport?.type === "http" || target.transport?.type === "sse";
     let extraHeaders = null;
     let usedOAuth = false;
@@ -2084,9 +2578,10 @@ export function createHubController({
   async function handleWatchedTargetChange(sourceTargetId) {
     return serialize(async () => {
       await ensureAutoSyncLogsLoaded();
-      const { autoSyncEnabled } = await readFeatureFlags();
+      const { autoSyncEnabled, gatewayEnabled } = await readFeatureFlags();
       if (!autoSyncEnabled) return { propagated: 0 };
       const state = await store.load();
+      const { hostedSlugById } = resolveEffectiveGateway(state, gatewayEnabled);
       const scanned = await scanTargets(state);
       const cfg = resolveAutoSyncView(state, scanned, autoSyncEnabled);
       if (!cfg.enabled) return { propagated: 0 };
@@ -2127,17 +2622,18 @@ export function createHubController({
       const removed = [];
       const skippedProtected = [];
       const blockedInvalid = [];
+      const isHostedOwner = (name) => hostedSlugById.has(getManagedOwnerId(state, sourceTargetId, name));
 
       for (const [name, cur] of nextSnap.entries()) {
         const prev = prevSnap.get(name);
         if (!prev) {
-          if (cur.isBuiltin || cur.isLoopback) {
+          if (cur.isBuiltin || cur.isLoopback || isHostedOwner(name)) {
             skippedProtected.push({ name, reason: cur.isBuiltin ? "builtin" : "loopback" });
           } else {
             added.push({ name, entry: cur });
           }
         } else if (cur.sig !== prev.sig || cur.enabled !== prev.enabled) {
-          if (cur.isBuiltin || cur.isLoopback) {
+          if (cur.isBuiltin || cur.isLoopback || prev.isLoopback || isHostedOwner(name)) {
             skippedProtected.push({ name, reason: cur.isBuiltin ? "builtin" : "loopback" });
           } else {
             updated.push({ name, entry: cur, prev });
@@ -2146,7 +2642,7 @@ export function createHubController({
       }
 
       for (const [name, prev] of prevSnap.entries()) {
-        if (!nextSnap.has(name) && !prev.isBuiltin && !prev.isLoopback) {
+        if (!nextSnap.has(name) && !prev.isBuiltin && !prev.isLoopback && !isHostedOwner(name)) {
           if (invalidSet.has(name)) {
             blockedInvalid.push(name);
             // Keep previous valid entry in baseline so repairing it later triggers update instead of delete
@@ -2376,7 +2872,7 @@ export function createHubController({
             const destTransport = resolveTransportForTarget(hubSrv.transport, plan.target, home);
             const destSig = transportSignature(destTransport);
             const destNative = plan.nativeByName.get(destName);
-            if (destNative && isProtectedBuiltinForTarget(destNative, destId)) continue;
+            if (destNative?.isHubGateway || (destNative && isProtectedBuiltinForTarget(destNative, destId))) continue;
             if (hubSrv.enabled === false && !supportsNativeDisable(plan.target.format)) continue;
             const destOwnerId = getManagedOwnerId(state, destId, destName);
             // Respect intentional same-name variant isolation
@@ -2422,7 +2918,7 @@ export function createHubController({
           for (const [destId, plan] of plansByDestId) {
             const destName = resolveTargetServerName(hubSrv?.name || name, plan.target);
             const destNative = plan.nativeByName.get(destName);
-            if (!destNative) continue;
+            if (!destNative || destNative.isHubGateway) continue;
             if (
               destNative.isBuiltin &&
               (!destNative.builtinOwnerTargetId || destNative.builtinOwnerTargetId === destId)
@@ -2518,6 +3014,9 @@ export function createHubController({
       }
       const changes = diffConfigServers(original.servers, draft.servers);
       for (const change of changes) {
+        if ([change.before, change.after].some((entry) => isHubGatewayServer(change.nativeName, entry?.transport, state.gateway))) {
+          throw configEditError("CONFIG_PROTECTED", `Manage generated MCP endpoint "${change.nativeName}" in the Local Gateway tab`);
+        }
         if (change.after) {
           normalizeServerName(change.nativeName);
           if (resolveTargetServerName(change.nativeName, target) !== change.nativeName) {
@@ -2813,7 +3312,7 @@ export function createHubController({
       if (disposed || backgroundInitialized) return;
       await ensureAutoSyncLogsLoaded();
       if (disposed) return;
-      const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
+      const { autoSyncEnabled, oauthEnabled, gatewayEnabled } = await readFeatureFlags();
       if (disposed) return;
       const state = await store.load();
       if (disposed) return;
@@ -2821,6 +3320,8 @@ export function createHubController({
         await oauth.migrateLegacyTokens(state.servers);
         if (disposed) return;
       }
+      await syncGatewayRuntime(state, gatewayEnabled);
+      if (disposed) return;
       const scanned = await scanTargets(state);
       if (disposed) return;
       let changed = false;
@@ -2829,7 +3330,7 @@ export function createHubController({
         changed = true;
         if (disposed) return;
       }
-      lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
+      lastKnownFeatures = { autoSyncEnabled, oauthEnabled, gatewayEnabled };
       await syncWatchers(state, scanned, autoSyncEnabled);
       if (disposed) {
         watcher.stopAll();
@@ -3026,14 +3527,16 @@ export function createHubController({
     if (backgroundInitRequested && !backgroundInitialized && !disposed && !backgroundInitPromise) {
       void startBackgroundInit();
     }
-    const { autoSyncEnabled, oauthEnabled } = await readFeatureFlags();
+    const { autoSyncEnabled, oauthEnabled, gatewayEnabled } = await readFeatureFlags();
     if (
       lastKnownFeatures.autoSyncEnabled !== null &&
       (lastKnownFeatures.autoSyncEnabled !== autoSyncEnabled ||
-        lastKnownFeatures.oauthEnabled !== oauthEnabled)
+        lastKnownFeatures.oauthEnabled !== oauthEnabled ||
+        lastKnownFeatures.gatewayEnabled !== gatewayEnabled)
     ) {
       await serialize(async () => {
         const state = await store.load();
+        if (lastKnownFeatures.gatewayEnabled !== gatewayEnabled) await syncGatewayRuntime(state, gatewayEnabled);
         const scanned = await scanTargets(state);
         if (backgroundInitialized) {
           if (reconcileAutoSyncWithSetting(state, autoSyncEnabled)) {
@@ -3042,11 +3545,250 @@ export function createHubController({
           await syncWatchers(state, scanned, autoSyncEnabled);
           syncOAuthAutoRefresh(oauthEnabled);
         }
-        lastKnownFeatures = { autoSyncEnabled, oauthEnabled };
+        lastKnownFeatures = { autoSyncEnabled, oauthEnabled, gatewayEnabled };
         revision++;
       });
     }
+    // After a CLI handoff or temporary bind conflict the port can become free
+    // without any state mutation to trigger another overview.
+    if (gatewayEnabled && lastKnownGatewayCfg.enabled && lastKnownGatewayCfg.runtimeMode === "builtin" &&
+        /EADDRINUSE/i.test(builtinGateway.listenError || "") && !disposed) {
+      await serialize(async () => {
+        if (!builtinGateway.listening && !disposed) await syncGatewayRuntime(await store.load(), gatewayEnabled);
+      });
+    }
     return { revision, revisionEpoch };
+  }
+
+  async function setGatewayConfig(patch) {
+    return serialize(async () => {
+      const { gatewayEnabled, settings } = await readFeatureFlags();
+      const state = await store.load();
+      const previousState = structuredClone(state);
+      if (patch && Object.hasOwn(patch, "port")) {
+        const port = Number(patch.port);
+        if (!isValidGatewayPort(port)) {
+          throw new Error("Choose a non-reserved gateway port between 1024 and 65535");
+        }
+      }
+      const prev = normalizeGatewayConfig(state.gateway);
+      const merged = normalizeGatewayConfig({
+        ...prev,
+        ...(patch ?? {}),
+        featureEnabled: gatewayEnabled,
+      });
+      if (merged.enabled && !merged.token) {
+        merged.token = generateGatewayToken();
+      }
+      if (Array.isArray(patch?.hostedServerIds)) {
+        merged.initializedHosting = true;
+      } else if (merged.enabled && !prev.initializedHosting && merged.hostedServerIds.length === 0) {
+        merged.hostedServerIds = state.servers
+          .filter((s) => s.enabled && s.transport?.type === "stdio" && !detectBuiltinMcp(s.name, s.transport).isBuiltin)
+          .map((s) => s.id);
+        merged.initializedHosting = true;
+      }
+      state.gateway = merged;
+      await saveState(state);
+      await syncGatewayRuntime(state, gatewayEnabled);
+      let gatewayApply;
+      if (patch?.applyImmediately === true) {
+        gatewayApply = await applyGatewayConnections(state, previousState, gatewayEnabled, settings);
+        await saveState(state);
+        await syncGatewayRuntime(state, gatewayEnabled);
+      }
+      revision++;
+      const overview = await buildOverview({ locked: true });
+      return gatewayApply ? { ...overview, gatewayApply } : overview;
+    });
+  }
+
+  // Only migrate gateway connections. Never flush unrelated MCP drafts.
+  async function applyGatewayConnections(state, previousState, featureEnabled, settings) {
+    const scans = await scanTargets(state);
+    const descriptors = new Map((await resolveTargets(state)).map((target) => [target.id, target]));
+    const cfg = normalizeGatewayConfig(state.gateway);
+    const prevCfg = normalizeGatewayConfig(previousState.gateway);
+    const ready = createGatewayWriteGuard(cfg);
+    const results = [];
+    let updatedCount = 0;
+    for (const scan of scans) {
+      if (!scan.enabled) continue;
+      const target = descriptors.get(scan.id);
+      const diff = computeTargetDiff(state, scan, false, featureEnabled);
+      const before = computeTargetDiff(previousState, scan, false, featureEnabled);
+      const native = new Map(scan.nativeServers.map((entry) => [entry.name, entry]));
+      const names = new Set();
+      const applied = new Set(state.gatewayMembersByTarget[scan.id] || []);
+      for (const srv of state.servers) {
+        if ((srv.targets || []).includes(scan.id) &&
+            ((previousState.gateway.enabled && prevCfg.hostedServerIds.includes(srv.id)) ||
+             applied.has(srv.id))) names.add(resolveTargetServerName(srv.name, target));
+      }
+      for (const [name, srv] of Object.entries(diff.desired)) {
+        if (isHubGatewayServer(name, srv.transport, cfg)) names.add(name);
+      }
+      for (const [name, srv] of Object.entries(before.desired)) {
+        if (isHubGatewayServer(name, srv.transport, prevCfg)) names.add(name);
+      }
+      for (const entry of scan.nativeServers) {
+        if (isHubGatewayServer(entry.name, entry.transport, cfg) ||
+            isHubGatewayServer(entry.name, entry.transport, prevCfg)) names.add(entry.name);
+      }
+      for (const name of diff.removes) {
+        const owner = getManagedOwnerId(state, scan.id, name);
+        if (cfg.hostedServerIds.includes(owner) || prevCfg.hostedServerIds.includes(owner)) names.add(name);
+      }
+      if (!names.size && !diff.gatewayConflict) continue;
+      try {
+        if (scan.error || diff.error) throw new Error(scan.error || diff.error);
+        const upserts = Object.create(null);
+        const removes = [];
+        const claims = [];
+        for (const name of names) {
+          const desired = diff.desired[name];
+          const existing = native.get(name);
+          const owner = getManagedOwnerId(state, scan.id, name);
+          const isGateway = existing && (isHubGatewayServer(name, existing.transport, cfg) ||
+            isHubGatewayServer(name, existing.transport, prevCfg));
+          if (desired) {
+            if (existing && isProtectedBuiltinForTarget(existing, scan.id)) throw new Error(`Protected MCP: ${name}`);
+            // A pending card must not overwrite a different native account.
+            if (existing && !isGateway && owner !== desired.id &&
+                transportSignature(existing.transport) !== transportSignature(resolveTransportForTarget(desired.transport.type === "stdio"
+                  ? desired.transport : state.servers.find((s) => s.id === desired.id)?.transport, target, home))) {
+              throw new Error(`MCP configuration conflict: ${name}`);
+            }
+            if (!existing || existing.enabled === false ||
+                transportSignature(existing.transport) !== transportSignature(desired.transport)) upserts[name] = desired;
+            claims.push([name, desired]);
+          } else if (existing && (isGateway || diff.removes.includes(name))) {
+            removes.push(name);
+          }
+        }
+        await ready(upserts);
+        const changed = Object.keys(upserts).length > 0 || removes.length > 0;
+        if (changed) {
+          if (scan.exists) await backupTargetIfNeeded(target, settings.autoBackup !== false);
+          await writeTargetSafe(target, upserts, removes);
+          for (const name of removes) clearManagedOwner(state, scan.id, name);
+        }
+        for (const [name, srv] of claims) await confirmTargetOwner(state, scan, name, srv, Object.hasOwn(upserts, name));
+        if (changed || diff.membershipChanged) updatedCount++;
+        results.push({ targetId: scan.id, targetName: scan.name, status: "updated" });
+      } catch (error) {
+        results.push({ targetId: scan.id, targetName: scan.name, status: "error", error: error.message });
+      }
+    }
+    if (updatedCount) state.lastSyncedAt = new Date().toISOString();
+    const errors = results.filter((entry) => entry.status === "error");
+    state.gateway.connectionErrors = errors;
+    return { updatedCount, errorCount: errors.length, results };
+  }
+
+  async function gatewaySleep({ id } = {}) {
+    if (!id) throw new Error("Missing server ID");
+    const { gatewayEnabled } = await readFeatureFlags();
+    const state = await store.load();
+    const { cfg, hostedSlugById } = resolveEffectiveGateway(state, gatewayEnabled);
+    if (!gatewayEnabled || !cfg.enabled) throw new Error("Local gateway is disabled");
+    if (cfg.runtimeMode === "builtin" && builtinGateway.listening) {
+      if (!(await builtinGateway.sleepUpstream(id))) throw new Error("Upstream not hosted");
+      return {
+        ok: true,
+        runtime: { ...(await builtinGateway.getRuntimeSnapshot({ includeMemory: true })), activeRuntime: "builtin" },
+        overview: await buildOverview(),
+      };
+    }
+    if (cfg.runtimeMode !== "daemon") throw new Error("Local gateway is not listening");
+    const res = await gatewayClient.sleepUpstream(cfg, id);
+    return {
+      ok: true,
+      runtime: res?.runtime ? { ...res.runtime, activeRuntime: "daemon" } : await resolveGatewayRuntimeSnapshot({ state, gwCfg: cfg, hostedSlugById, gatewayEnabled, includeMemory: true }),
+      overview: await buildOverview(),
+    };
+  }
+
+  async function gatewaySleepAll() {
+    const { gatewayEnabled } = await readFeatureFlags();
+    const state = await store.load();
+    const { cfg, hostedSlugById } = resolveEffectiveGateway(state, gatewayEnabled);
+    if (!gatewayEnabled || !cfg.enabled) throw new Error("Local gateway is disabled");
+    if (cfg.runtimeMode === "builtin" && builtinGateway.listening) {
+      await builtinGateway.sleepAll();
+      return {
+        ok: true,
+        runtime: { ...(await builtinGateway.getRuntimeSnapshot({ includeMemory: true })), activeRuntime: "builtin" },
+        overview: await buildOverview(),
+      };
+    }
+    if (cfg.runtimeMode !== "daemon") throw new Error("Local gateway is not listening");
+    const res = await gatewayClient.sleepAll(cfg);
+    return {
+      ok: true,
+      runtime: res?.runtime ? { ...res.runtime, activeRuntime: "daemon" } : await resolveGatewayRuntimeSnapshot({ state, gwCfg: cfg, hostedSlugById, gatewayEnabled, includeMemory: true }),
+      overview: await buildOverview(),
+    };
+  }
+
+  async function gatewayProbeUpstream({ id, force = true, sleepAfterProbe = true } = {}) {
+    if (!id) throw new Error("Missing server ID");
+    const { gatewayEnabled } = await readFeatureFlags();
+    const state = await store.load();
+    const { cfg } = resolveEffectiveGateway(state, gatewayEnabled);
+    if (!gatewayEnabled || !cfg.enabled) throw new Error("Local gateway is disabled");
+    if (cfg.runtimeMode === "builtin" && builtinGateway.listening) {
+      const entry = await builtinGateway.probeUpstreamTools(id, { force, sleepAfterProbe });
+      return {
+        ok: true,
+        toolCount: entry.tools.length,
+        probedAt: entry.probedAt,
+        runtime: { ...(await builtinGateway.getRuntimeSnapshot({ includeMemory: true })), activeRuntime: "builtin" },
+        overview: await buildOverview(),
+      };
+    }
+    if (cfg.runtimeMode !== "daemon") throw new Error("Local gateway is not listening");
+    const res = await gatewayClient.probeUpstream(cfg, id, { force, sleepAfterProbe });
+    return {
+      ok: true,
+      toolCount: res?.toolCount ?? 0,
+      probedAt: res?.probedAt ?? null,
+      runtime: res?.runtime ? { ...res.runtime, activeRuntime: "daemon" } : null,
+      overview: await buildOverview(),
+    };
+  }
+
+  async function gatewayRotateToken({ applyImmediately = false } = {}) {
+    return serialize(async () => {
+      const { gatewayEnabled, settings } = await readFeatureFlags();
+      const state = await store.load();
+      const previousState = structuredClone(state);
+      const prev = normalizeGatewayConfig(state.gateway);
+      state.gateway = { ...prev, token: generateGatewayToken() };
+      await saveState(state);
+      await syncGatewayRuntime(state, gatewayEnabled);
+      let gatewayApply;
+      if (applyImmediately) {
+        gatewayApply = await applyGatewayConnections(state, previousState, gatewayEnabled, settings);
+        await saveState(state);
+      }
+      revision++;
+      const overview = await buildOverview({ locked: true });
+      return gatewayApply ? { ...overview, gatewayApply } : overview;
+    });
+  }
+
+  async function gatewayRuntime({ includeMemory = true } = {}) {
+    const { gatewayEnabled } = await readFeatureFlags();
+    const state = await store.load();
+    const { cfg, hostedSlugById } = resolveEffectiveGateway(state, gatewayEnabled);
+    return resolveGatewayRuntimeSnapshot({
+      state,
+      gwCfg: cfg,
+      hostedSlugById,
+      gatewayEnabled,
+      includeMemory,
+    });
   }
 
   function dispose() {
@@ -3054,6 +3796,7 @@ export function createHubController({
     pendingConfigEdits.clear();
     watcher.dispose();
     oauth.dispose();
+    void builtinGateway.dispose();
   }
 
   return {
@@ -3062,6 +3805,12 @@ export function createHubController({
     startBackgroundInit,
     setAutoSyncConfig,
     clearAutoSyncLogs,
+    setGatewayConfig,
+    gatewaySleep,
+    gatewaySleepAll,
+    gatewayProbeUpstream,
+    gatewayRotateToken,
+    gatewayRuntime,
     getRevision,
     handleWatchedTargetChange,
     dispose,
@@ -3112,6 +3861,12 @@ export async function activate(ctx) {
   ctx.handle("overview/revision", () => controller.getRevision());
   ctx.handle("autosync/set-config", (params) => controller.setAutoSyncConfig(params ?? {}));
   ctx.handle("autosync/clear-logs", () => controller.clearAutoSyncLogs());
+  ctx.handle("gateway/set-config", (params) => controller.setGatewayConfig(params ?? {}));
+  ctx.handle("gateway/sleep", (params) => controller.gatewaySleep(params ?? {}));
+  ctx.handle("gateway/sleep-all", () => controller.gatewaySleepAll());
+  ctx.handle("gateway/probe-upstream", (params) => controller.gatewayProbeUpstream(params ?? {}));
+  ctx.handle("gateway/rotate-token", (params) => controller.gatewayRotateToken(params ?? {}));
+  ctx.handle("gateway/runtime", (params) => controller.gatewayRuntime(params ?? {}));
   ctx.handle("servers/save", (params) => controller.saveServer(params));
   ctx.handle("servers/delete", (params) => controller.deleteServer(params ?? {}));
   ctx.handle("servers/toggle", (params) => controller.toggleServer(params ?? {}));

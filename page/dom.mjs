@@ -11,6 +11,7 @@ export function acceptOverview(state, overview) {
   if (!overview || (overview.revisionEpoch === state.overview?.revisionEpoch &&
       overview.revision < state.overview?.revision)) return false;
   state.overview = overview;
+  state.gatewayRuntime = overview.gateway?.runtime || null;
   return true;
 }
 
@@ -134,6 +135,10 @@ export function icon(name, size = 14) {
     restore: ["M3 4v7h7", "M3 11a9 9 0 1 1 2.6 6.4", "M12 7v5l3 2"],
     close: ["M18 6 6 18", "m6 6 12 12"],
     info: ["M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0", "M12 11v6", "M12 7h.01"],
+    server: ["M2 5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5Z", "M2 15a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4Z", "M6 7h.01", "M6 17h.01"],
+    moon: ["M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"],
+    eye: ["M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"],
+    eyeOff: ["M10.7 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-3.2 4.3", "M6.6 6.6A17.7 17.7 0 0 0 2 12s3.5 7 10 7a10.4 10.4 0 0 0 5.4-1.6", "M14.1 14.1a3 3 0 0 1-4.2-4.2", "M2 2l20 20"],
   };
   return svgEl("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none",
     stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round",

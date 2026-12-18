@@ -51,6 +51,19 @@
         "zh-CN": "开启后，对需要认证的 HTTP/SSE 远程 MCP 显示「登录」按钮，支持浏览器 PKCE 统一授权、后台自动续期、工具探测与多账户隔离。"
       },
       "default": true
+    },
+    {
+      "key": "enableLocalGateway",
+      "type": "boolean",
+      "label": {
+        "en": "Enable Built-in Local MCP Gateway",
+        "zh-CN": "启用内置本地 MCP 网关"
+      },
+      "description": {
+        "en": "Allow hosting local stdio MCP servers behind a single loopback Streamable HTTP gateway with on-demand cold start and idle process sleep.",
+        "zh-CN": "开启后允许通过本机单实例 Streamable HTTP 网关托管本地 stdio MCP，支持首次调用按需拉起与闲置自动休眠回收进程。"
+      },
+      "default": true
     }
   ],
   "page": {
