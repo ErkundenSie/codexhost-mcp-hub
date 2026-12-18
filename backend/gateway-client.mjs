@@ -10,6 +10,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildDaemonLaunchCommand as formatDaemonLaunchCommand } from "../shared/gateway-command.mjs";
 import { detectBuiltinMcp, expandVscodeUserHome, gatewaySlugForServer, transportSignature } from "../shared/models.mjs";
 
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -147,15 +148,7 @@ export async function resolveDaemonScriptPath({
 }
 
 export function buildDaemonLaunchCommand(scriptPath, dataDir) {
-  // Quote for PowerShell on Windows and POSIX shells elsewhere; copied paths
-  // are literals, even when they contain dollar signs or shell metacharacters.
-  const quote = (value) => {
-    const raw = String(value);
-    if (/^[\p{L}\p{N} ._:\/\\-]+$/u.test(raw)) return `"${raw}"`;
-    return process.platform === "win32" ? `'${raw.replaceAll("'", "''")}'` : `'${raw.replaceAll("'", "'\\''")}'`;
-  };
-  const scriptPart = quote(scriptPath || "scripts/gateway-daemon.mjs");
-  return dataDir ? `node ${scriptPart} --data-dir ${quote(dataDir)}` : `node ${scriptPart}`;
+  return formatDaemonLaunchCommand(scriptPath, dataDir, process.platform);
 }
 
 async function fetchJson(url, { method = "GET", token = "", body = undefined, timeoutMs = 1500 } = {}) {
@@ -239,6 +232,12 @@ export class GatewayDaemonClient {
           idleRemainingSec: null,
           memoryBytes: 0,
           cachedToolCount: hasValidCache ? cached.tools.length : null,
+          cachedTools: hasValidCache
+            ? cached.tools.map((tool) => ({
+                name: String(tool?.name || ""),
+                description: String(tool?.description || ""),
+              }))
+            : [],
           probedAt: hasValidCache ? cached.probedAt : null,
           lastError: null,
         };

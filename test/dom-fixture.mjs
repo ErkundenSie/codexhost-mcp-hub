@@ -7,6 +7,8 @@ export class FixtureElement {
   setAttribute(name,value){this.attrs.set(name,String(value));}
   getAttribute(name){return this.attrs.get(name)??null;}
   addEventListener(name,fn){this.listeners.set(name,fn);}
+  contains(node){return node===this||[...this.descendants()].includes(node);}
+  getClientRects(){return [ {} ];}
   focus(){document.activeElement=this;}
   setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}
   *descendants(){for(const c of this.children){yield c;yield* c.descendants();}}
@@ -14,7 +16,7 @@ export class FixtureElement {
   set textContent(value){this.ownText=String(value);this.children=[];}
   get classList(){return {contains:name=>(this.className||'').split(/\s+/).includes(name)};}
   closest(selector){return this.matches(selector)?this:this.parentElement?.closest(selector)||null;}
-  matches(selector){if(selector.startsWith('.'))return this.classList.contains(selector.slice(1));if(selector.startsWith('[')){const m=/^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(selector);return !!m&&(m[2]===undefined?this.attrs.has(m[1]):this.getAttribute(m[1])===m[2]);}return this.tag===selector;}
+  matches(selector){if(selector.includes(','))return selector.split(',').some(s=>this.matches(s.trim()));if(selector.endsWith(':not(:disabled)'))return !this.disabled&&this.matches(selector.slice(0,-15));if(selector==='a[href]')return this.tag==='a'&&this.attrs.has('href');if(selector.startsWith('.'))return this.classList.contains(selector.slice(1));if(selector.startsWith('[')){const m=/^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(selector);return !!m&&(m[2]===undefined?this.attrs.has(m[1]):this.getAttribute(m[1])===m[2]);}return this.tag===selector;}
   querySelectorAll(selector){return [...this.descendants()].filter(c=>c.matches(selector));}
   querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   async fire(name,props={}){return this.listeners.get(name)?.({target:this,currentTarget:this,stopPropagation(){},preventDefault(){},...props});}

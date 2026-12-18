@@ -344,6 +344,13 @@ test("LocalMcpGateway serves initialize & cached tools/list with 0 spawns, share
     assert.equal(perPayload.args.msg, "per-server");
     assert.equal(perPayload.pid, payloadA.pid);
 
+    const liveSnap = await gw.getRuntimeSnapshot({ includeMemory: false });
+    assert.deepEqual(
+      liveSnap.upstreams[0].cachedTools.map((tool) => tool.name),
+      ["echo"],
+      "Runtime snapshot must expose cached tool names and descriptions for inspection",
+    );
+
     // 8. Idle sleep automatically reclaims the child process after idleSleepSeconds (1s)
     await new Promise((r) => setTimeout(r, 1450));
     const snapIdle = await gw.getRuntimeSnapshot();
@@ -540,7 +547,7 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
       enabled: true,
       featureEnabled: true,
       port: 18766,
-      idleSleepSeconds: 300,
+      idleSleepSeconds: 900,
       routingMode: "per-server",
       endpointName: "mcp-sync-hub",
       token: "msh_1234567890abcdef",
@@ -560,6 +567,10 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
             status: "sleeping",
             memoryBytes: 0,
             cachedToolCount: 12,
+            cachedTools: [
+              { name: "figma_execute", description: "Run Figma plugin JS code" },
+              { name: "figma_capture_screenshot", description: "Capture live node screenshot" },
+            ],
             callCount: 3,
           },
         ],
@@ -587,44 +598,127 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   assert.ok(text.includes("127.0.0.1:18766"));
   assert.ok(text.includes("figma-console"));
   assert.ok(text.includes("12 个工具"));
-  assert.ok(text.includes("分服务独立端点"));
-  assert.ok(text.includes("推荐"));
-  assert.ok(text.includes("内置自动启动"));
   assert.equal(/zevan|风格/i.test(text), false, "Gateway UI must not contain third-party style labels");
-  assert.ok(node.querySelector(".mh-gw-token-box").querySelector('[aria-label="复制完整 Bearer 令牌"]'));
+  assert.equal(node.querySelector(".mh-gw-drawer"), null, "Config drawer must stay closed initially");
+  assert.equal(node.querySelector(".mh-gw-token-box"), null, "Token controls live inside the config drawer");
+  assert.equal(node.querySelector(".mh-gw-hero-title-row").textContent.includes("内置自动运行"), false,
+    "Hero title row must not show redundant runtime mode badge");
   assert.ok(node.querySelector(".mh-gw-row-route").querySelector('[aria-label="复制服务地址 · figma-console"]'));
-  assert.equal(node.querySelector(".mh-gw-row-actions").textContent, "探测");
-  assert.ok(text.includes("仅托管本地 stdio MCP，HTTP/SSE 服务保持直连"));
-  assert.ok(text.includes("本地服务托管（stdio）"));
-  for (const button of node.querySelectorAll("button")) {
-    if (button.getAttribute("role") === "switch" || button.classList.contains("mh-gw-choice")) continue;
-    assert.ok(button.classList.contains("mh-gw-action") || button.classList.contains("mh-gw-icon-btn"),
-      "Gateway actions must use one of the two shared button variants");
-    if (button.classList.contains("mh-gw-action")) assert.equal(button.querySelector("svg"), null);
-  }
-  const rotate = node.querySelector('[aria-expanded="false"]');
+  const rowActionBtns = node.querySelector(".mh-gw-row-actions").querySelectorAll("button");
+  assert.equal(rowActionBtns.length, 2, "Every row renders aligned [休眠, 探测] action buttons");
+  assert.equal(rowActionBtns[0].textContent, "休眠");
+  assert.equal(rowActionBtns[0].disabled, true, "Sleeping row keeps 休眠 disabled");
+  assert.equal(rowActionBtns[1].textContent, "探测");
+  assert.equal(rowActionBtns[1].disabled, false);
+  assert.equal(node.querySelector(".mh-gw-tfoot"), null, "Redundant card table footer is removed");
+  assert.ok(text.includes("内置自动 · 15 分钟休眠"));
+  assert.ok(text.includes("托管本地 stdio MCP，多个 AI 共用同一服务进程，减少重复启动与内存占用"));
+  assert.equal(text.includes("减少重复启动与内存占用。"), false, "Hero description must not end with trailing period");
+  assert.ok(text.includes("本地服务托管"));
+  assert.ok(text.includes("全部休眠"));
+  assert.ok(text.includes("运行配置"));
+
+  // Status filter tabs narrow the table cleanly
+  const filterTabs = node.querySelectorAll(".mh-gw-fp");
+  assert.equal(filterTabs.length, 4);
+  await filterTabs[1].fire("click"); // "运行中" (0)
+  assert.ok(renderTab().querySelector(".mh-gw-empty-filter"));
+  await filterTabs[0].fire("click"); // back to "全部"
+  assert.equal(renderTab().querySelectorAll(".mh-gw-tr").length, 1);
+
+  // Clicking "12 个工具" opens the cached tools inspection drawer with search & scrim close
+  const toolsBtn = node.querySelector(".mh-gw-tools-btn");
+  assert.ok(toolsBtn, "Hosted server with cached tools renders a clickable tool-count button");
+  await toolsBtn.fire("click");
+  const withToolsDrawer = renderTab();
+  const toolsDrawer = withToolsDrawer.querySelector(".mh-gw-tools-drawer");
+  assert.ok(toolsDrawer, "Clicking tool count opens cached tools drawer");
+  assert.equal(toolsDrawer.querySelectorAll(".mh-gw-tool-card").length, 2);
+  assert.ok(toolsDrawer.textContent.includes("figma_execute"));
+  assert.ok(toolsDrawer.textContent.includes("figma_capture_screenshot"));
+  const toolsSearch = toolsDrawer.querySelector(".mh-gw-tools-search-input");
+  toolsSearch.value = "screenshot";
+  await toolsSearch.fire("input");
+  assert.equal(renderTab().querySelectorAll(".mh-gw-tool-card").length, 1);
+  await withToolsDrawer.querySelector(".mh-gw-scrim").fire("click");
+  assert.equal(renderTab().querySelector(".mh-gw-tools-drawer"), null);
+
+  // Open right-side config drawer via "运行配置" button
+  const openConfigBtn = node.querySelector(".mh-gw-open-config-btn");
+  assert.ok(openConfigBtn);
+  await openConfigBtn.fire("click");
+  const withDrawer = renderTab();
+  const drawer = withDrawer.querySelector(".mh-gw-drawer");
+  assert.ok(drawer, "Clicking 运行配置 must open the right-side config drawer");
+  const drawerText = drawer.textContent;
+  assert.ok(drawerText.includes("内置自动启动"));
+  assert.ok(drawerText.includes("独立命令行进程"));
+  assert.ok(drawerText.includes("分服务独立端点"));
+  assert.ok(drawerText.includes("统一单入口"));
+  assert.ok(drawerText.includes("推荐"));
+  assert.ok(drawerText.includes("取消"));
+  assert.ok(drawerText.includes("保存"));
+  assert.ok(drawer.querySelector(".mh-gw-token-box").querySelector('[aria-label="复制完整 Bearer 令牌"]'));
+
+  // Changing runtime mode inside drawer only updates draft until 保存 is clicked
+  const segButtons = drawer.querySelectorAll(".mh-gw-seg-item");
+  await segButtons[1].fire("click"); // select 独立命令行进程
+  assert.equal(calls.length, 0, "Selecting a mode in drawer must stay in draft until 保存");
+  assert.ok(renderTab().querySelector(".mh-gw-daemon-box"), "Daemon CLI preview updates live in draft");
+
+  // Rotate button inside drawer opens inline confirmation with 确认 without invoking backend yet
+  const rotate = drawer.querySelector('[aria-expanded="false"]');
   assert.ok(rotate);
   await rotate.fire("click");
-  assert.ok(renderTab().querySelector(".mh-gw-token-confirm"));
+  const confirmBar = renderTab().querySelector(".mh-gw-token-confirm");
+  assert.ok(confirmBar);
+  assert.ok(confirmBar.textContent.includes("确认"));
   assert.equal(calls.length, 0, "opening confirmation must not rotate the token");
+
+  // Clicking outside scrim discards draft and closes drawer
+  const scrim = withDrawer.querySelector(".mh-gw-scrim");
+  assert.ok(scrim);
+  await scrim.fire("click");
+  assert.equal(renderTab().querySelector(".mh-gw-drawer"), null, "Clicking scrim must close the config drawer");
+  assert.equal(state.gatewayConfirmRotate, false);
+  assert.equal(calls.length, 0, "Closing drawer without saving must not invoke backend");
+
+  // Re-open, edit routing mode to unified, and click 保存 -> commits single batch patch & closes drawer
+  await openConfigBtn.fire("click");
+  const drawer2 = renderTab().querySelector(".mh-gw-drawer");
+  const segButtons2 = drawer2.querySelectorAll(".mh-gw-seg-item");
+  await segButtons2[3].fire("click"); // select 统一单入口
+  const saveBtn = renderTab().querySelector(".mh-gw-save-config-btn");
+  assert.ok(saveBtn);
+  await saveBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[0]?.method, "gateway/set-config");
+  assert.equal(calls[0]?.params?.routingMode, "unified");
+  assert.equal(calls[0]?.params?.applyImmediately, true);
+  assert.equal(state.gatewayConfigOpen, false, "Saving drawer closes it cleanly");
 
   // Click master switch -> invokes gateway/set-config with enabled: false
   const toggleBtn = node.querySelector('[role="switch"]');
   assert.ok(toggleBtn);
   await toggleBtn.fire("click");
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(calls[0]?.method, "gateway/set-config");
-  assert.equal(calls[0]?.params?.enabled, false);
-  assert.equal(calls[0]?.params?.applyImmediately, true);
+  assert.equal(calls[1]?.method, "gateway/set-config");
+  assert.equal(calls[1]?.params?.enabled, false);
+  assert.equal(calls[1]?.params?.applyImmediately, true);
   assert.equal(node.querySelector(".mh-gw-hero-title").textContent, "本地网关");
   assert.equal(node.querySelector(".mh-gw-list").querySelectorAll('input[type="checkbox"]').length, 0);
   overview.gateway.enabled = false;
   overview.gateway.hostedServerIds = ["s1", "another-previously-hosted-service"];
-  await renderTab().querySelector(".mh-gw-service-toggle").fire("click");
+  const disabledNode = renderTab();
+  assert.ok(disabledNode.textContent.includes("未托管"));
+  assert.equal(disabledNode.querySelector(".mh-gw-tr").querySelector(".mh-gw-col-tools").textContent, "—",
+    "Unhosted row must show — instead of 首次调用探测");
+  assert.equal(disabledNode.textContent.includes("首次调用探测"), false);
+  await disabledNode.querySelector(".mh-gw-service-toggle").fire("click");
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(calls[1]?.params?.hostedServerIds, ["s1"]);
-  assert.equal(calls[1]?.params?.enabled, true);
-  assert.equal(calls[1]?.params?.applyImmediately, true);
+  assert.deepEqual(calls[2]?.params?.hostedServerIds, ["s1"]);
+  assert.equal(calls[2]?.params?.enabled, true);
+  assert.equal(calls[2]?.params?.applyImmediately, true);
 });
 
 test("Gateway immediate hosting applies and restores only related AI connections without a second Sync", async () => {

@@ -1,16 +1,21 @@
 /**
- * "Local Gateway" tab renderer:
- *  - Semantic status Hero with live metrics, Copy URL, Sleep All, and master toggle
- *  - Pending sync callout to switch AI configs cleanly with automatic backup
- *  - Balanced 2-column mode grid: Runtime Mode (Built-in auto-start [Recommended] / Standalone CLI)
- *    & Routing Mode (Per-server endpoints [Recommended] / Unified endpoint)
- *  - Compact 3-column horizontal Runtime Settings grid (Port, Idle Sleep, Access Token)
- *    with progressive disclosure of CLI daemon script path & launch command
- *  - Managed local stdio MCP table with live status pills, tool counts, probe, and sleep actions
+ * "Local Gateway" tab renderer (V2: Minimalist Main View + Right-Side Slide-Over Config & Tools Drawers):
+ *  - Zone 1: Compact Hero + 4-column Live Telemetry Strip (Active Processes, Upstream Memory,
+ *            Loopback Address with copy, Runtime & Sleep policy with quick drawer trigger)
+ *  - Conflict & partial-apply banners (only when present)
+ *  - Zone 2: Focused Hosted stdio Services Table with status filter pills, deterministic avatars,
+ *            clickable monospace endpoint chips with inline copied feedback, semantic status pills,
+ *            memory & idle countdown, clickable cached tool count, per-service toggle, and aligned
+ *            [Sleep] [Probe] actions
+ *  - Zone 3: Right-Side Slide-Over Config Drawer (click scrim or Escape to close) with draft Save/Cancel
+ *  - Zone 4: Right-Side Cached Tools Drawer (search, one-click copy tool name, Re-probe)
  */
 
+import { buildDaemonLaunchCommand } from "../../shared/gateway-command.mjs";
 import { acceptOverview, el, icon } from "../dom.mjs";
 import { isValidGatewayPort } from "../../shared/models.mjs";
+
+const AVATAR_TONES = ["av-indigo", "av-teal", "av-amber", "av-violet"];
 
 function formatMb(bytes) {
   const n = Number(bytes) || 0;
@@ -20,12 +25,38 @@ function formatMb(bytes) {
   return `${Math.round(mb)} MB`;
 }
 
-function formatIdleCountdown(sec, t) {
+function formatIdleCountdownFull(sec, t) {
   if (sec === null || sec === undefined) return "";
   if (sec <= 0) return t("gatewaySleepSoon");
   const mins = Math.ceil(sec / 60);
-  if (mins >= 2) return t("gatewaySleepInMin", { n: mins });
-  return t("gatewaySleepInSec", { n: sec });
+  if (mins >= 2) return t("gatewaySleepInMinFull", { n: mins });
+  return t("gatewaySleepInSecFull", { n: sec });
+}
+
+function formatPolicySleepShort(seconds, t) {
+  const s = Number(seconds);
+  if (!s || s <= 0) return t("gatewayPolicyNeverShort");
+  if (s >= 3600 && s % 3600 === 0) {
+    return t("gatewayPolicySleepHoursShort", { n: Math.round(s / 3600) });
+  }
+  return t("gatewayPolicySleepShort", { n: Math.max(1, Math.round(s / 60)) });
+}
+
+function getAvatarTone(name, hosted, gwEnabled) {
+  if (!hosted || !gwEnabled) return "av-slate";
+  let hash = 2166136261;
+  const str = String(name || "");
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return AVATAR_TONES[hash % AVATAR_TONES.length];
+}
+
+function getAvatarLetter(name) {
+  const trimmed = String(name || "").trim();
+  const match = trimmed.match(/[A-Za-z0-9\u4e00-\u9fff]/);
+  return (match ? match[0] : "?").toUpperCase();
 }
 
 export function renderGatewayTab(ctx) {
@@ -35,7 +66,7 @@ export function renderGatewayTab(ctx) {
     featureEnabled: true,
     runtimeMode: "builtin",
     port: 18766,
-    idleSleepSeconds: 300,
+    idleSleepSeconds: 900,
     routingMode: "per-server",
     endpointName: "mcp-sync-hub",
     token: "",
@@ -63,7 +94,9 @@ export function renderGatewayTab(ctx) {
   const runtimeMode = gw.runtimeMode === "daemon" ? "daemon" : "builtin";
   const routingMode = gw.routingMode === "unified" ? "unified" : "per-server";
   const daemonOffline = Boolean(!featureDisabled && gw.enabled && runtimeMode === "daemon" && !isLive && !hasListenError);
-  const activeRuntimeKind = runtime.activeRuntime || (isLive ? runtimeMode : null);
+  const activeRuntimeKind = runtime.activeRuntime || (isLive ? runtimeMode : runtimeMode);
+  const port = runtime.port || gw.port || 18766;
+  const unifiedUrl = runtime.url || `http://127.0.0.1:${port}/mcp`;
 
   const dataDir = state.overview?.dataDir || "";
   const daemonScript = gw.daemonScript ?? {
@@ -73,33 +106,87 @@ export function renderGatewayTab(ctx) {
   };
   const launchCmd =
     gw.launchCommand ||
-    (dataDir
-      ? `node "${daemonScript.path}" --data-dir "${dataDir}"`
-      : `node "${daemonScript.path}"`);
+    buildDaemonLaunchCommand(daemonScript.path, dataDir, state.overview?.platform);
 
   const stdioServers = (state.overview?.servers ?? []).filter(
     (s) => s.transport?.type === "stdio" && !s.isBuiltin,
   );
   const hostedSet = new Set(gw.hostedServerIds ?? []);
   const hostedStdioCount = stdioServers.filter((s) => hostedSet.has(s.id)).length;
+  const effectiveHostedCount = gw.enabled ? hostedStdioCount : 0;
   const applyErrors = gw.connectionErrors || state.gatewayApply?.results?.filter((entry) => entry.status === "error") || [];
   const gatewayConflicts = (state.overview?.diffs || []).filter((diff) => diff.gatewayConflict);
+  const probingIds = state.gatewayProbingIds || new Set();
+  const activeFilter = state.gatewayFilter || "all";
 
-  function patchGateway(patch) {
-    if (featureDisabled) return Promise.resolve();
+  function openDrawer() {
+    state.gatewayToolsServerId = null;
+    state.gatewayToolsQuery = "";
+    state.gatewayToolsComposing = false;
+    state.gatewayConfigOpen = true;
+    state.gatewayConfirmRotate = false;
+    state.gatewayShowScriptInput = false;
+    state.gatewayDrawerDraft = {
+      runtimeMode,
+      routingMode,
+      port: String(gw.port ?? 18766),
+      idleSleepSeconds: Number(gw.idleSleepSeconds ?? 900),
+      daemonScriptPath: String(gw.daemonScriptPath || ""),
+    };
+    render();
+  }
+
+  function closeDrawer() {
+    if (state.gatewayConfigBusy || state.gatewayBusy) return;
+    state.gatewayConfigOpen = false;
+    state.gatewayConfirmRotate = false;
+    state.gatewayShowScriptInput = false;
+    state.gatewayDrawerDraft = null;
+    render();
+  }
+
+  function openToolsDrawer(serverId) {
+    state.gatewayConfigOpen = false;
+    state.gatewayConfirmRotate = false;
+    state.gatewayDrawerDraft = null;
+    state.gatewayToolsServerId = serverId;
+    state.gatewayToolsQuery = "";
+    state.gatewayToolsComposing = false;
+    render();
+  }
+
+  function closeToolsDrawer() {
+    state.gatewayToolsServerId = null;
+    state.gatewayToolsQuery = "";
+    state.gatewayToolsComposing = false;
+    render();
+  }
+
+  function patchGateway(patch, { closeDrawerOnSuccess = false } = {}) {
+    if (featureDisabled) return Promise.resolve(false);
     const seq = (state._gwSeq = (state._gwSeq || 0) + 1);
     state.gatewayConfigBusy = true;
     const prevQueue = state._gwQueue || Promise.resolve();
     const run = prevQueue
       .catch(() => {})
       .then(async () => {
+        let succeeded = false;
         try {
           const nextOverview = await api.backend.invoke("gateway/set-config", { ...patch, applyImmediately: true });
           if (state._gwSeq === seq) {
             acceptOverview(state, nextOverview);
             state.gatewayApply = nextOverview.gatewayApply || null;
-            showToast(t(nextOverview.gatewayApply?.errorCount ? "gatewayAutoApplyPartial" : "gatewayAutoApplied"),
-              Boolean(nextOverview.gatewayApply?.errorCount));
+            succeeded = true;
+            if (closeDrawerOnSuccess) {
+              state.gatewayConfigOpen = false;
+              state.gatewayConfirmRotate = false;
+              state.gatewayShowScriptInput = false;
+              state.gatewayDrawerDraft = null;
+            }
+            showToast(
+              t(nextOverview.gatewayApply?.errorCount ? "gatewayAutoApplyPartial" : "gatewayAutoApplied"),
+              Boolean(nextOverview.gatewayApply?.errorCount),
+            );
           }
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), true);
@@ -112,6 +199,7 @@ export function renderGatewayTab(ctx) {
             render();
           }
         }
+        return succeeded;
       });
     state._gwQueue = run;
     render();
@@ -119,12 +207,13 @@ export function renderGatewayTab(ctx) {
   }
 
   async function refreshRuntime() {
+    if (state.gatewayBusy || state.gatewayConfigBusy) return;
     state.gatewayBusy = true;
     const overview = state.overview;
     render();
     try {
-      const runtime = await api.backend.invoke("gateway/runtime", { includeMemory: true });
-      if (overview === state.overview && !state.gatewayConfigBusy) state.gatewayRuntime = runtime;
+      const nextRuntime = await api.backend.invoke("gateway/runtime", { includeMemory: true });
+      if (overview === state.overview && !state.gatewayConfigBusy && !state.gatewayBusyIds?.size) state.gatewayRuntime = nextRuntime;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -134,6 +223,7 @@ export function renderGatewayTab(ctx) {
   }
 
   async function sleepAll() {
+    if (state.gatewayConfigBusy || state.gatewayBusy || state.gatewayBusyIds?.size) return;
     state.gatewayBusy = true;
     render();
     try {
@@ -149,6 +239,7 @@ export function renderGatewayTab(ctx) {
   }
 
   async function sleepOne(server) {
+    if (state.gatewayConfigBusy || state.gatewayBusyIds?.has(server.id)) return;
     state.gatewayBusyIds ??= new Set();
     state.gatewayBusyIds.add(server.id);
     render();
@@ -165,8 +256,11 @@ export function renderGatewayTab(ctx) {
   }
 
   async function probeOne(server) {
+    if (state.gatewayConfigBusy || state.gatewayBusy || state.gatewayBusyIds?.has(server.id)) return;
     state.gatewayBusyIds ??= new Set();
+    state.gatewayProbingIds ??= new Set();
     state.gatewayBusyIds.add(server.id);
+    state.gatewayProbingIds.add(server.id);
     render();
     try {
       const res = await api.backend.invoke("gateway/probe-upstream", {
@@ -180,11 +274,13 @@ export function renderGatewayTab(ctx) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       state.gatewayBusyIds.delete(server.id);
+      state.gatewayProbingIds.delete(server.id);
       render();
     }
   }
 
   async function rotateToken() {
+    if (state.gatewayConfigBusy || state.gatewayBusy) return;
     state.gatewayConfirmRotate = false;
     state.gatewayBusy = true;
     render();
@@ -193,8 +289,10 @@ export function renderGatewayTab(ctx) {
       acceptOverview(state, nextOverview);
       state.gatewayApply = nextOverview.gatewayApply || null;
       state.gatewayTokenVisible = false;
-      showToast(t(nextOverview.gatewayApply?.errorCount ? "gatewayAutoApplyPartial" : "gatewayToastTokenRotated"),
-        Boolean(nextOverview.gatewayApply?.errorCount));
+      showToast(
+        t(nextOverview.gatewayApply?.errorCount ? "gatewayAutoApplyPartial" : "gatewayToastTokenRotated"),
+        Boolean(nextOverview.gatewayApply?.errorCount),
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -203,23 +301,115 @@ export function renderGatewayTab(ctx) {
     }
   }
 
-  async function copyText(value) {
+  async function copyText(value, copiedId = null) {
     try {
       await navigator.clipboard.writeText(value);
+      if (api.signal?.aborted || state._gwDisposed) return;
       showToast(t("btnCopied"));
+      if (copiedId) {
+        if (state._gwCopiedTimer) clearTimeout(state._gwCopiedTimer);
+        state.gatewayCopiedId = copiedId;
+        render();
+        state._gwCopiedTimer = setTimeout(() => {
+          state._gwCopiedTimer = null;
+          if (state.gatewayCopiedId === copiedId) {
+            state.gatewayCopiedId = null;
+            render();
+          }
+        }, 1800);
+      }
     } catch {
       showToast(t("gatewayCopyFailed"), true);
     }
   }
 
+  // Classify each stdio service once so telemetry, filter counts, and table rows stay 100% consistent
+  const classifiedRows = stdioServers.map((s) => {
+    const hosted = hostedSet.has(s.id);
+    const rt = runtimeById.get(s.id);
+    const busy = Boolean(state.gatewayBusyIds?.has(s.id));
+    const probing = Boolean(probingIds.has(s.id));
+    const rawStatus = rt?.status || "sleeping";
+    const activeHosted = Boolean(hosted && gw.enabled && isLive && s.enabled);
+
+    let bucket = "direct";
+    let statusClass = "st-direct";
+    let statusLabel = t("gatewayStateDirectShort");
+    if (!s.enabled) {
+      bucket = "direct";
+      statusClass = "st-direct";
+      statusLabel = t("gatewayServiceDisabled");
+    } else if (!hosted || !gw.enabled) {
+      bucket = "direct";
+      statusClass = "st-direct";
+      statusLabel = t("gatewayStateDirectShort");
+    } else if (!isLive) {
+      bucket = "direct";
+      statusClass = hasListenError ? "st-danger" : "st-warn";
+      statusLabel = t(hasListenError ? "gatewayStateError" : "gatewayWaiting");
+    } else if (probing) {
+      bucket = "running";
+      statusClass = "st-probing";
+      statusLabel = t("gatewayProbing");
+    } else if (rawStatus === "running") {
+      bucket = "running";
+      statusClass = "st-running";
+      statusLabel = t("gatewayStateRunning");
+    } else if (rawStatus === "starting") {
+      bucket = "running";
+      statusClass = "st-warn";
+      statusLabel = t("gatewayStateStarting");
+    } else if (rawStatus === "error") {
+      bucket = "error";
+      statusClass = "st-danger";
+      statusLabel = t("gatewayStateError");
+    } else {
+      bucket = "sleeping";
+      statusClass = "st-sleeping";
+      statusLabel = t("gatewayStateSleepingShort");
+    }
+
+    return {
+      server: s,
+      hosted,
+      activeHosted,
+      rt,
+      busy,
+      probing,
+      rawStatus,
+      bucket,
+      statusClass,
+      statusLabel,
+    };
+  });
+
+  const liveFilterCount = classifiedRows.filter((r) => r.bucket === "running").length;
+  const sleepFilterCount = classifiedRows.filter((r) => r.bucket === "sleeping").length;
+  const probingCount = classifiedRows.filter((r) => r.probing).length;
+  const runningOnlyCount = classifiedRows.filter((r) => r.activeHosted && !r.probing && r.rawStatus === "running").length;
+
+  // Unhosted means no effective hosting, not merely an offline/error runtime.
+  const unhostedRows = classifiedRows.filter((r) => !r.hosted || !gw.enabled || !r.server.enabled);
+  const filteredRows =
+    activeFilter === "running"
+      ? classifiedRows.filter((r) => r.bucket === "running")
+      : activeFilter === "sleeping"
+        ? classifiedRows.filter((r) => r.bucket === "sleeping")
+        : activeFilter === "unhosted"
+          ? unhostedRows
+          : classifiedRows;
+
+  // =========================================================================
+  // ZONE 1: Compact Hero + 4-Column Telemetry Strip
+  // =========================================================================
   const heroTitle = featureDisabled
     ? t("gatewayStatusDisabledBySetting")
     : hasListenError
       ? t("gatewayStatusError", { error: runtime.listenError })
       : daemonOffline
-        ? t("gatewayStatusDaemonOffline", { port: runtime.port || gw.port })
+        ? t("gatewayStatusDaemonOffline", { port })
         : isLive
-          ? t("gatewayStatusOn", { port: runtime.port || gw.port })
+          ? t("gatewayStatusOn", { port })
           : t("gatewayStatusOff");
 
   const heroIconTone = isLive
@@ -230,365 +420,237 @@ export function renderGatewayTab(ctx) {
         ? "is-warn"
         : "is-off";
 
-  // 1. Hero Status Card
-  const heroCard = el("div", { className: "mh-as-card mh-gw-hero" }, [
-    el("div", { className: "mh-gw-hero-lead", "aria-live": "polite" }, [
-      el("span", { className: `mh-gw-hero-icon ${heroIconTone}`, "aria-hidden": "true" }, [
-        icon("server", 18),
-      ]),
-      el("div", { className: "mh-gw-hero-copy" }, [
-        el("div", { className: "mh-gw-row-title" }, [
-          el("h3", { className: "mh-gw-hero-title", text: t("gatewayTitle") }),
-          el("span", { className: `mh-gw-pill ${isLive ? "is-ok" : hasListenError ? "is-danger" : "is-muted"}`,
-            text: t(configBusy ? "gatewayApplying" : isLive ? "gatewayReady" : gw.enabled ? "gatewayWaiting" : "gatewayInactive"),
-            title: heroTitle }),
+  const heroStatusClass = configBusy
+    ? "st-probing"
+    : isLive
+      ? "st-running"
+      : hasListenError
+        ? "st-danger"
+        : daemonOffline
+          ? "st-warn"
+          : "st-sleeping";
+
+  const heroStatusText = t(
+    configBusy
+      ? "gatewayApplying"
+      : isLive
+        ? "gatewayReady"
+        : hasListenError
+          ? "gatewayStateError"
+          : gw.enabled
+            ? "gatewayWaiting"
+            : "gatewayInactive",
+  );
+
+  const heroAlertText = featureDisabled
+    ? t("gatewayDisabledBySettingDesc")
+    : daemonOffline
+      ? t("gatewayDaemonOfflineDesc")
+      : hasListenError
+        ? heroTitle
+        : "";
+
+  const activeProcessCount = isLive ? Math.max(runtime.activeProcesses ?? 0, liveFilterCount) : 0;
+  const telemetryHostedCount = isLive ? (runtime.hostedCount ?? effectiveHostedCount) : effectiveHostedCount;
+  let activeSubText = t("gatewayInactive");
+  if (!featureDisabled && gw.enabled) {
+    if (!isLive) {
+      activeSubText = t(hasListenError ? "gatewayStateError" : "gatewayWaiting");
+    } else if (probingCount > 0) {
+      activeSubText = t("gatewayMetricActiveSplit", { running: runningOnlyCount, probing: probingCount });
+    } else if (telemetryHostedCount === 0) {
+      activeSubText = t("gatewayMetricActiveNone");
+    } else if (sleepFilterCount > 0) {
+      activeSubText = t("gatewayMetricActiveRest", { n: sleepFilterCount });
+    } else if (activeProcessCount > 0) {
+      activeSubText = t("gatewayMetricActiveAllLive");
+    } else {
+      activeSubText = t("gatewayMetricActiveNone");
+    }
+  }
+
+  const addrCopyValue = routingMode === "unified" ? unifiedUrl : `127.0.0.1:${port}`;
+  const addrCopied = state.gatewayCopiedId === "__addr__";
+  const policyText = `${t(activeRuntimeKind === "daemon" ? "gatewayPolicyDaemonShort" : "gatewayPolicyBuiltinShort")} · ${formatPolicySleepShort(gw.idleSleepSeconds ?? 900, t)}`;
+
+  const heroCard = el("section", { className: "mh-as-card mh-gw-hero-card" }, [
+    el("div", { className: "mh-gw-hero-top" }, [
+      el("div", { className: "mh-gw-hero-left", "aria-live": "polite" }, [
+        el("span", { className: `mh-gw-hero-icon ${heroIconTone}`, "aria-hidden": "true" }, [
+          icon("server", 20),
         ]),
-        el("p", { className: "mh-gw-hero-desc", text: t("gatewayHeroDesc") }),
-        isLive
-          ? el("div", { className: "mh-gw-kpi-strip" }, [
-              el("span", {
-                className: "mh-gw-kpi-chip is-ok",
-                text: t(activeRuntimeKind === "daemon" ? "gatewayMetricRuntimeDaemon" : "gatewayMetricRuntimeBuiltin"),
-              }),
-              el("span", {
-                className: "mh-gw-kpi-chip",
-                text: t("gatewayMetricActive", {
-                  active: runtime.activeProcesses ?? 0,
-                  hosted: runtime.hostedCount ?? hostedStdioCount,
-                }),
-              }),
-              el("span", {
-                className: "mh-gw-kpi-chip",
-                text: t("gatewayMetricMemory", { mem: formatMb(runtime.upstreamsMemoryBytes ?? 0) }),
-              }),
-              el("code", { className: "mh-gw-meta-chip", text: `127.0.0.1:${runtime.port || gw.port}` }),
-            ])
-          : (featureDisabled || daemonOffline || hasListenError) ? el("p", {
-              className: "mh-gw-hero-desc",
-              text: featureDisabled
-                ? t("gatewayDisabledBySettingDesc")
-                : daemonOffline
-                  ? t("gatewayDaemonOfflineDesc")
-                  : heroTitle,
-            }) : null,
+        el("div", { className: "mh-gw-hero-copy" }, [
+          el("div", { className: "mh-gw-hero-title-row" }, [
+            el("h3", { className: "mh-gw-hero-title", text: t("gatewayTitle") }),
+            el("span", { className: `mh-gw-status-pill ${heroStatusClass}`, title: heroTitle }, [
+              el("span", { className: "mh-gw-dot", "aria-hidden": "true" }),
+              el("span", { text: heroStatusText }),
+            ]),
+          ]),
+          el("p", { className: "mh-gw-hero-desc", text: t("gatewayHeroDesc") }),
+          heroAlertText
+            ? el("p", {
+                className: `mh-gw-hero-alert ${hasListenError ? "is-danger" : "is-warn"}`,
+                text: heroAlertText,
+              })
+            : null,
+        ]),
       ]),
-    ]),
-    el("div", { className: "mh-gw-hero-actions" }, [
-      isLive && routingMode === "unified"
-        ? el("button", {
-            type: "button",
-            className: "mh-gw-action",
-            title: runtime.url || `http://127.0.0.1:${gw.port}/mcp`,
-            onClick: () => void copyText(runtime.url || `http://127.0.0.1:${gw.port}/mcp`),
-          }, [el("span", { text: t("gatewayCopyUrl") })])
-        : null,
-      isLive
-        ? el("button", {
-            type: "button",
-            className: "mh-gw-action",
-            title: t("gatewaySleepAllTip"),
-            disabled: configBusy || state.gatewayBusy || (runtime.activeProcesses ?? 0) === 0,
-            onClick: () => void sleepAll(),
-          }, [el("span", { text: t("gatewaySleepAll") })])
-        : null,
-      isLive ? el("span", { className: "mh-gw-divider", "aria-hidden": "true" }) : null,
-      el("div", { className: "mh-as-enable" }, [
-        el("span", { text: t("gatewayEnable") }),
+      el("div", { className: "mh-gw-hero-controls" }, [
         el(
           "button",
           {
-            className: `mh-toggle-btn ${gw.enabled && !featureDisabled ? "is-on" : ""}`,
-            role: "switch",
-            disabled: featureDisabled || configBusy,
-            "aria-checked": String(Boolean(gw.enabled && !featureDisabled)),
-            "aria-label": t("gatewayEnable"),
-            onClick: () => void patchGateway({ enabled: !gw.enabled }),
+            type: "button",
+            className: "mh-gw-btn mh-gw-btn-secondary mh-gw-btn-md",
+            title: t("gatewaySleepAllTip"),
+            disabled: !isLive || configBusy || state.gatewayBusy || Boolean(state.gatewayBusyIds?.size) || (runtime.activeProcesses ?? 0) === 0,
+            onClick: () => void sleepAll(),
           },
-          [el("span", { className: "mh-toggle-thumb" })],
+          [icon("moon", 13), el("span", { text: t("gatewaySleepAll") })],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mh-gw-btn mh-gw-btn-subtle-blue mh-gw-btn-md mh-gw-open-config-btn",
+            "aria-expanded": String(Boolean(state.gatewayConfigOpen)),
+            "aria-controls": "mh-gw-config-drawer",
+            onClick: openDrawer,
+          },
+          [icon("sliders", 14), el("span", { text: t("gatewayConfigBtn") })],
+        ),
+        el("span", { className: "mh-gw-v-sep", "aria-hidden": "true" }),
+        el("div", { className: "mh-gw-master-toggle" }, [
+          el("span", { className: "mh-gw-master-label", text: t("gatewayEnable") }),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mh-toggle-btn ${gw.enabled && !featureDisabled ? "is-on" : ""}`,
+              role: "switch",
+              disabled: featureDisabled || configBusy,
+              "aria-checked": String(Boolean(gw.enabled && !featureDisabled)),
+              "aria-label": t("gatewayEnable"),
+              onClick: () => void patchGateway({ enabled: !gw.enabled }),
+            },
+            [el("span", { className: "mh-toggle-thumb" })],
+          ),
+        ]),
+      ]),
+    ]),
+    el("div", { className: "mh-gw-telemetry" }, [
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("cpu", 14),
+            el("span", { text: t("gatewayMetricActiveLabel") }),
+          ]),
+          el("div", { className: "mh-gw-metric-val-row" }, [
+            el("span", { className: "mh-gw-metric-val", text: `${activeProcessCount} / ${telemetryHostedCount}` }),
+            el("span", { className: "mh-gw-metric-sub", text: activeSubText }),
+          ]),
+        ]),
+      ]),
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("gauge", 14),
+            el("span", { text: t("gatewayMetricMemLabel") }),
+          ]),
+          el("div", { className: "mh-gw-metric-val-row" }, [
+            el("span", { className: "mh-gw-metric-val", text: formatMb(isLive ? (runtime.upstreamsMemoryBytes ?? 0) : 0) }),
+            el("span", { className: "mh-gw-metric-sub", text: t("gatewayMetricMemSub") }),
+          ]),
+        ]),
+      ]),
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("radio", 14),
+            el("span", { text: t("gatewayMetricAddrLabel") }),
+          ]),
+          el("div", { className: "mh-gw-metric-val-row" }, [
+            el("span", { className: "mh-gw-metric-val is-mono", title: addrCopyValue, text: `127.0.0.1:${port}` }),
+          ]),
+        ]),
+        el(
+          "button",
+          {
+            type: "button",
+            className: `mh-gw-icon-btn ${addrCopied ? "is-copied" : ""}`,
+            title: addrCopied ? t("gatewayCopiedShort") : t("gatewayCopyAddrTip"),
+            "aria-label": t("gatewayCopyAddrTip"),
+            onClick: () => void copyText(addrCopyValue, "__addr__"),
+          },
+          [icon(addrCopied ? "check" : "copy", 12)],
+        ),
+      ]),
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("sliders", 14),
+            el("span", { text: t("gatewayMetricPolicyLabel") }),
+          ]),
+          el("div", { className: "mh-gw-metric-val-row" }, [
+            el("span", { className: "mh-gw-metric-val", text: policyText }),
+          ]),
+        ]),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mh-gw-link-btn",
+            onClick: openDrawer,
+          },
+          [el("span", { text: t("gatewayConfigLink") }), icon("chevron", 13)],
         ),
       ]),
     ]),
   ]);
 
-  // 2. Sync Callout Banner (only when AI configs differ from desired gateway/direct state)
-  const applyBanner =
-    applyErrors.length > 0
-      ? el("div", { className: "mh-gw-callout is-info" }, [
-          el("div", { className: "mh-gw-callout-copy" }, [
-            icon("info", 15),
-            el("span", {
-              text: t("gatewayAutoApplyPartial") + " " + applyErrors.map((entry) => `${entry.targetName}: ${entry.error}`).join("; "),
+  // =========================================================================
+  // Conflict & Partial-Apply Callouts (only when present)
+  // =========================================================================
+  const conflictBanner = gatewayConflicts.length
+    ? el("div", { className: "mh-gw-callout", role: "status" }, [
+        el("div", { className: "mh-gw-callout-copy" }, [
+          icon("alertTriangle", 15),
+          el("span", {
+            text: t("gatewayEndpointConflict", {
+              targets: gatewayConflicts.map((diff) => diff.targetName).join(", "),
             }),
-          ]),
-          el(
-            "button",
-            {
-              type: "button",
-              className: "mh-gw-action",
-              disabled: state.syncing || configBusy,
-              onClick: () => void patchGateway({}),
-            },
-            [el("span", { text: t("gatewayRetry") })],
-          ),
-        ])
-      : null;
-
-  // Helper for crisp option cards with optional Recommended pill
-  function optionCard({ active, title, recommended = false, desc, onClick }) {
-    return el(
-      "button",
-      {
-        type: "button",
-        className: `mh-gw-choice ${active ? "is-active" : ""}`,
-        disabled: featureDisabled || configBusy,
-        "aria-pressed": String(active),
-        onClick,
-      },
-      [
-        el("div", { className: "mh-gw-choice-top" }, [
-          el("div", { className: "mh-gw-choice-head" }, [
-            el("span", { className: "mh-gw-choice-title", text: title }),
-            recommended ? el("span", { className: "mh-gw-rec-pill", text: t("gatewayRecommended") }) : null,
-          ]),
-          el("span", { className: "mh-as-radio-dot", "aria-hidden": "true" }),
-        ]),
-        el("p", { className: "mh-gw-choice-desc", text: desc }),
-      ],
-    );
-  }
-
-  // 3A. Runtime Mode Card (Built-in auto-start [Recommended] vs Standalone CLI daemon)
-  const scriptBadge = daemonScript.exists
-    ? el("span", {
-        className: "mh-gw-pill is-ok",
-        text: daemonScript.source === "custom" ? t("gatewayScriptCustomOk") : t("gatewayScriptAutoOk"),
-      })
-    : el("span", { className: "mh-gw-pill is-warn", text: t("gatewayScriptMissing") });
-
-  const daemonCliPanel =
-    runtimeMode === "daemon"
-      ? el("div", { className: "mh-gw-cli-panel" }, [
-          el("div", { className: "mh-gw-cli-head" }, [
-            el("div", { className: "mh-gw-row-title" }, [
-              el("span", { className: "mh-gw-cli-label", text: t("gatewayDaemonStartTitle") }),
-              scriptBadge,
-            ]),
-            el("div", { className: "mh-gw-row-actions" }, [
-              el("button", {
-                type: "button",
-                className: "mh-gw-action",
-                onClick: () => void copyText(launchCmd),
-              }, [el("span", { text: t("gatewayCopyCmd") })]),
-              el("button", {
-                type: "button",
-                className: "mh-gw-action",
-                disabled: state.gatewayBusy,
-                onClick: () => void refreshRuntime(),
-              }, [el("span", { text: t("gatewayRecheckDaemon") })]),
-            ]),
-          ]),
-          el("code", { className: "mh-gw-cmd-code", text: launchCmd }),
-          el("div", { className: "mh-gw-script-row" }, [
-            el("label", {
-              className: "mh-gw-field-label",
-              for: "mh-gw-script-input",
-              text: t("gatewayScriptPathLabel"),
-            }),
-            el("div", { className: "mh-gw-script-input-wrap" }, [
-              el("input", {
-                id: "mh-gw-script-input",
-                type: "text",
-                className: "mh-input mh-gw-script-input",
-                "data-keep-focus": "gateway-script-path",
-                disabled: featureDisabled,
-                placeholder: daemonScript.exists ? daemonScript.path : t("gatewayScriptPathPlaceholder"),
-                value: gw.daemonScriptPath || "",
-                onChange: (e) => void patchGateway({ daemonScriptPath: e.target.value.trim() }),
-              }),
-              gw.daemonScriptPath
-                ? el("button", {
-                    type: "button",
-                    className: "mh-gw-action",
-                    disabled: featureDisabled,
-                    text: t("gatewayScriptResetAuto"),
-                    onClick: () => void patchGateway({ daemonScriptPath: "" }),
-                  })
-                : null,
-            ]),
-          ]),
-        ])
-      : null;
-
-  const runtimeModeCard = el("div", { className: "mh-as-card mh-gw-card" }, [
-    el("div", { className: "mh-gw-card-head" }, [
-      el("span", { className: "mh-as-card-title", text: t("gatewayRuntimeModeTitle") }),
-      el("span", { className: "mh-as-card-sub", text: t("gatewayRuntimeModeSub") }),
-    ]),
-    el("div", { className: "mh-gw-card-body" }, [
-      el("div", { className: "mh-gw-choice-grid" }, [
-        optionCard({
-          active: runtimeMode === "builtin",
-          title: t("gatewayModeBuiltinTitle"),
-          recommended: true,
-          desc: t("gatewayModeBuiltinDesc"),
-          onClick: () => void patchGateway({ runtimeMode: "builtin" }),
-        }),
-        optionCard({
-          active: runtimeMode === "daemon",
-          title: t("gatewayModeDaemonTitle"),
-          desc: t("gatewayModeDaemonDesc"),
-          onClick: () => void patchGateway({ runtimeMode: "daemon" }),
-        }),
-      ]),
-    ]),
-  ]);
-
-  // 3B. Routing Mode Card (Per-server recommended, Unified second)
-  const routingModeCard = el("div", { className: "mh-as-card mh-gw-card" }, [
-    el("div", { className: "mh-gw-card-head" }, [
-      el("span", { className: "mh-as-card-title", text: t("gatewayRoutingTitle") }),
-      el("span", { className: "mh-as-card-sub", text: t("gatewayRoutingSub") }),
-    ]),
-    el("div", { className: "mh-gw-card-body" }, [
-      el("div", { className: "mh-gw-choice-grid" }, [
-        optionCard({
-          active: routingMode === "per-server",
-          title: t("gatewayModePerServerTitle"),
-          recommended: true,
-          desc: t("gatewayModePerServerDesc"),
-          onClick: () => void patchGateway({ routingMode: "per-server" }),
-        }),
-        optionCard({
-          active: routingMode === "unified",
-          title: t("gatewayModeUnifiedTitle"),
-          desc: t("gatewayModeUnifiedDesc"),
-          onClick: () => void patchGateway({ routingMode: "unified" }),
-        }),
-      ]),
-    ]),
-  ]);
-
-  // 4. Compact Horizontal 3-Column Runtime Parameters Card
-  const sleepOptions = [
-    [60, t("gatewayIdle1m")],
-    [300, t("gatewayIdle5m")],
-    [900, t("gatewayIdle15m")],
-    [1800, t("gatewayIdle30m")],
-    [0, t("gatewayIdleNever")],
-  ];
-  const tokenRevealed = Boolean(state.gatewayTokenVisible && gw.token);
-  const tokenDisplay = !gw.token
-    ? t("gatewayTokenNotGenerated")
-    : tokenRevealed
-      ? gw.token
-      : `${gw.token.slice(0, 6)}••••••${gw.token.slice(-4)}`;
-
-  const paramsCard = el("div", { className: "mh-as-card mh-gw-card" }, [
-    el("div", { className: "mh-gw-card-head" }, [
-      el("span", { className: "mh-as-card-title", text: t("gatewayRuntimeTitle") }),
-      el("span", { className: "mh-as-card-sub", text: t("gatewayRuntimeSub") }),
-    ]),
-    el("div", { className: "mh-gw-card-body" }, [
-      el("div", { className: "mh-gw-params-grid" }, [
-        el("div", { className: "mh-gw-field" }, [
-          el("label", { className: "mh-gw-field-label", for: "mh-gw-port-input", text: t("gatewayPortLabel") }),
-          el("input", {
-            id: "mh-gw-port-input",
-            type: "number",
-            min: 1024,
-            max: 65535,
-            className: "mh-input mh-gw-port-input",
-            "data-keep-focus": "gateway-port",
-            disabled: featureDisabled,
-            value: String(gw.port ?? 18766),
-            onChange: (e) => {
-              const p = Number(e.target.value);
-              if (isValidGatewayPort(p)) {
-                void patchGateway({ port: p });
-              } else {
-                showToast(t("gatewayPortInvalid"), true);
-                render();
-              }
-            },
           }),
         ]),
-        el("div", { className: "mh-gw-field" }, [
-          el("label", { className: "mh-gw-field-label", for: "mh-gw-idle-select", text: t("gatewayIdleLabel") }),
-          el(
-            "select",
-            {
-              id: "mh-gw-idle-select",
-              className: "mh-select mh-gw-select",
-              disabled: featureDisabled,
-              value: String(gw.idleSleepSeconds ?? 300),
-              onChange: (e) => void patchGateway({ idleSleepSeconds: Number(e.target.value) }),
-            },
-            sleepOptions.map(([val, label]) => el("option", { value: String(val), text: label })),
-          ),
-        ]),
-        el("div", { className: "mh-gw-field" }, [
-          el("span", { className: "mh-gw-field-label", text: t("gatewayTokenLabel") }),
-          el("div", { className: "mh-gw-token-wrap" }, [
-            el("div", { className: "mh-gw-token-box" }, [
-              el("code", {
-                className: "mh-gw-token-code",
-                title: tokenRevealed ? gw.token : t("gatewayTokenTip"),
-                text: tokenDisplay,
-              }),
-              gw.token
-                ? el("button", {
-                    type: "button",
-                    className: "mh-gw-icon-btn",
-                    title: tokenRevealed ? t("gatewayHideToken") : t("gatewayShowToken"),
-                    "aria-label": tokenRevealed ? t("gatewayHideToken") : t("gatewayShowToken"),
-                    "aria-pressed": String(tokenRevealed),
-                    onClick: () => {
-                      state.gatewayTokenVisible = !state.gatewayTokenVisible;
-                      render();
-                    },
-                  }, [icon(tokenRevealed ? "eyeOff" : "eye", 14)])
-                : null,
-              gw.token ? el("button", {
-                type: "button",
-                className: "mh-gw-icon-btn",
-                title: t("gatewayCopyTokenTip"),
-                "aria-label": t("gatewayCopyTokenTip"),
-                onClick: () => void copyText(gw.token),
-              }, [icon("copy", 14)]) : null,
-            ]),
-            el(
-              "button",
-              {
-                type: "button",
-                className: "mh-gw-action",
-                disabled: featureDisabled || state.gatewayBusy || !gw.token,
-                title: t("gatewayRotateTokenTip"),
-                "aria-expanded": String(Boolean(state.gatewayConfirmRotate)),
-                onClick: () => {
-                  state.gatewayConfirmRotate = !state.gatewayConfirmRotate;
-                  render();
-                },
-              },
-              [el("span", { text: t("gatewayRotateToken") })],
-            ),
-          ]),
-          state.gatewayConfirmRotate && gw.token ? el("div", { className: "mh-gw-token-confirm" }, [
-            el("span", { role: "status", text: t("gatewayRotateConfirm") }),
-            el("div", { className: "mh-gw-confirm-actions" }, [
-              el("button", { type: "button", className: "mh-gw-action", text: t("btnCancel"), onClick: () => {
-                state.gatewayConfirmRotate = false;
-                render();
-              } }),
-              el("button", { type: "button", className: "mh-gw-action", text: t("gatewayRotateConfirmAction"),
-                disabled: configBusy || featureDisabled || state.gatewayBusy, onClick: () => void rotateToken() }),
-            ]),
-          ]) : null,
-        ]),
-      ]),
-    ]),
-  ]);
+      ])
+    : null;
 
-  // 5. Hosted Upstreams List Card
+  const applyBanner = applyErrors.length > 0
+    ? el("div", { className: "mh-gw-callout is-info" }, [
+        el("div", { className: "mh-gw-callout-copy" }, [
+          icon("info", 15),
+          el("span", {
+            text:
+              t("gatewayAutoApplyPartial") +
+              " " +
+              applyErrors.map((entry) => `${entry.targetName}: ${entry.error}`).join("; "),
+          }),
+        ]),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+            disabled: state.syncing || configBusy,
+            onClick: () => void patchGateway({}),
+          },
+          [el("span", { text: t("gatewayRetry") })],
+        ),
+      ])
+    : null;
+
+  // =========================================================================
+  // ZONE 2: Focused Hosted stdio Services Table
+  // =========================================================================
   const toggleHosted = (serverId) => {
     const next = new Set(gw.enabled ? hostedSet : []);
     if (gw.enabled && next.has(serverId)) next.delete(serverId);
@@ -599,154 +661,1057 @@ export function renderGatewayTab(ctx) {
   const selectAllStdio = () => void patchGateway({ enabled: true, hostedServerIds: stdioServers.map((s) => s.id) });
   const clearAllStdio = () => void patchGateway({ hostedServerIds: [] });
 
-  const upstreamsCard = el("div", { className: "mh-as-card mh-gw-card" }, [
-    el("div", { className: "mh-gw-card-head mh-gw-list-head" }, [
-      el("div", { className: "mh-gw-list-title-wrap" }, [
-        el("span", { className: "mh-as-card-title", text: t("gatewayUpstreamsTitle") }),
-        el("span", { className: "mh-gw-count-pill", text: `${gw.enabled ? hostedStdioCount : 0}/${stdioServers.length}` }),
-      ]),
-      el("div", { className: "mh-gw-list-actions" }, [
-        stdioServers.length > 0
-          ? el("div", { className: "mh-gw-text-group" }, [
-              el("button", { type: "button", className: "mh-gw-action", disabled: featureDisabled || configBusy || (gw.enabled && hostedStdioCount === stdioServers.length), onClick: selectAllStdio, text: t("gatewayHostAll") }),
-              el("button", { type: "button", className: "mh-gw-action", disabled: featureDisabled || configBusy || !gw.enabled || hostedStdioCount === 0, onClick: clearAllStdio, text: t("gatewayDirectAll") }),
-            ])
-          : null,
-        isLive
-          ? el("button", {
-              type: "button",
-              className: "mh-gw-action",
-              title: t("gatewayRefreshMemTip"),
-              disabled: state.gatewayBusy,
-              onClick: () => void refreshRuntime(),
-            }, [el("span", { text: t("gatewayRefreshMem") })])
-          : null,
-      ]),
-    ]),
-    el("p", { className: "mh-gw-hosting-help", text: t("gatewayHostingHelp") }),
+  const filterDefs = [
+    ["all", t("gatewayFilterAll"), stdioServers.length],
+    ["running", t("gatewayFilterRunning"), liveFilterCount],
+    ["sleeping", t("gatewayFilterSleeping"), sleepFilterCount],
+    ["unhosted", t("gatewayFilterUnhosted"), unhostedRows.length],
+  ];
+
+  const tableRowsEl =
     stdioServers.length === 0
       ? el("div", { className: "mh-gw-empty", text: t("gatewayNoStdioServers") })
-      : el(
-          "div",
-          { className: "mh-gw-list" },
-          stdioServers.map((s) => {
-            const hosted = hostedSet.has(s.id);
-            const rt = runtimeById.get(s.id);
-            const busy = Boolean(state.gatewayBusyIds?.has(s.id));
-            const status = rt?.status || "sleeping";
-            const isRunning = status === "running";
-            const isStarting = status === "starting";
-            const isError = status === "error";
+      : filteredRows.length === 0
+        ? el("div", { className: "mh-gw-empty mh-gw-empty-filter" }, [
+            el("span", { text: t("gatewayFilterEmpty") }),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mh-gw-link-btn",
+                onClick: () => {
+                  state.gatewayFilter = "all";
+                  render();
+                },
+              },
+              [el("span", { text: t("gatewayFilterReset") })],
+            ),
+          ])
+        : el(
+            "div",
+            { className: "mh-gw-list" },
+            filteredRows.map((row) => {
+              const { server: s, hosted, activeHosted, rt, busy, probing, rawStatus, statusClass, statusLabel } = row;
+              const isRunning = rawStatus === "running";
+              const isError = rawStatus === "error";
+              const slug = rt?.slug || s.gatewaySlug || s.name;
+              const isCopied = state.gatewayCopiedId === s.id;
+              const endpointLabel =
+                routingMode === "per-server"
+                  ? `/mcp/${slug}`
+                  : `/mcp (${slug}__*)`;
+              const endpointCopyUrl =
+                routingMode === "per-server"
+                  ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}`
+                  : unifiedUrl;
 
-            let statusLabel = t("gatewayStateSleeping");
-            let statusClass = "is-muted";
-            if (!s.enabled || !hosted || !gw.enabled || !isLive) {
-              statusLabel = t(!s.enabled ? "gatewayServiceDisabled" : !hosted || !gw.enabled ? "gatewayStateDirect" : "gatewayWaiting");
-              statusClass = "is-muted";
-            } else if (isRunning) {
-              const memPart = (rt?.memoryBytes ?? 0) > 0 ? ` · ${formatMb(rt.memoryBytes)}` : "";
-              const idleTxt = formatIdleCountdown(rt?.idleRemainingSec, t);
-              statusLabel = `${t("gatewayStateRunning")}${memPart}${idleTxt ? ` · ${idleTxt}` : ""}`;
-              statusClass = "is-ok";
-            } else if (isStarting) {
-              statusLabel = t("gatewayStateStarting");
-              statusClass = "is-warn";
-            } else if (isError) {
-              statusLabel = t("gatewayStateError");
-              statusClass = "is-danger";
-            }
+              // Memory & idle subtext
+              let memVal = "—";
+              let memLive = false;
+              let memSub = t("gatewayMemDirectSub");
+              if (!s.enabled) {
+                memVal = "—";
+                memSub = t("gatewayMemDisabledSub");
+              } else if (!hosted || !gw.enabled) {
+                memVal = "—";
+                memSub = t("gatewayMemDirectSub");
+              } else if (!isLive) {
+                memVal = "—";
+                memSub = t(daemonOffline ? "gatewayDaemonWaitNote" : "gatewayWaiting");
+              } else if (probing) {
+                memVal = (rt?.memoryBytes ?? 0) > 0 ? formatMb(rt.memoryBytes) : "—";
+                memLive = (rt?.memoryBytes ?? 0) > 0;
+                memSub = t("gatewayMemProbingSub");
+              } else if (isRunning) {
+                memVal = formatMb(rt?.memoryBytes ?? 0);
+                memLive = true;
+                memSub = formatIdleCountdownFull(rt?.idleRemainingSec, t) || t("gatewayMemRunningSub");
+              } else if (rawStatus === "starting") {
+                memVal = formatMb(rt?.memoryBytes ?? 0);
+                memLive = true;
+                memSub = t("gatewayStateStarting");
+              } else if (isError) {
+                memVal = "0 MB";
+                memSub = t("gatewayStateError");
+              } else {
+                memVal = "0 MB";
+                memSub = t("gatewayMemWakeOnDemand");
+              }
 
-            const toolSummary =
-              typeof rt?.cachedToolCount === "number"
-                ? t("toolCount", { count: rt.cachedToolCount })
-                : t("gatewayToolsUncached");
+              const isManagedByGateway = Boolean(hosted && gw.enabled && s.enabled);
+              const cachedCount = typeof rt?.cachedToolCount === "number" ? rt.cachedToolCount : null;
+              const toolSummary = !isManagedByGateway
+                ? "—"
+                : cachedCount !== null
+                  ? t("toolCount", { count: cachedCount })
+                  : t("gatewayToolsUncachedShort");
+              const toolsTitle = !isManagedByGateway
+                ? t("gatewayDirectNote")
+                : (rt?.callCount ?? 0) > 0
+                  ? `${toolSummary} · ${t("gatewayCallsCount", { count: rt.callCount })}`
+                  : toolSummary;
+              const canInspectTools = Boolean(isManagedByGateway && cachedCount !== null && cachedCount > 0);
 
-            const routeHint = hosted && isLive
-              ? routingMode === "per-server"
-                ? `/mcp/${rt?.slug || s.gatewaySlug || s.name}`
-                : `/mcp (${rt?.slug || s.gatewaySlug || s.name}__*)`
-              : `${s.transport.command}${s.transport.args?.length ? ` ${s.transport.args[0]}` : ""}`;
+              // Route / endpoint subline
+              let routeNode;
+              if (activeHosted && isError && rt?.lastError) {
+                routeNode = el("span", {
+                  className: "mh-gw-direct-note is-error",
+                  title: rt.lastError,
+                  text: rt.lastError,
+                });
+              } else if (activeHosted) {
+                routeNode = el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-endpoint-chip ${isCopied ? "is-copied" : ""}`,
+                    title: `${t("gatewayCopyEndpoint")}: ${endpointCopyUrl}`,
+                    "aria-label": `${t("gatewayCopyEndpoint")} · ${s.name}`,
+                    onClick: () => void copyText(endpointCopyUrl, s.id),
+                  },
+                  [
+                    el("span", { className: "mh-gw-mono", text: endpointLabel }),
+                    el("span", { className: "mh-gw-ep-icon", "aria-hidden": "true" }, [
+                      icon(isCopied ? "check" : "copy", 12),
+                    ]),
+                    isCopied ? el("span", { className: "mh-gw-copied-tag", text: t("gatewayCopiedShort") }) : null,
+                  ],
+                );
+              } else if (!s.enabled) {
+                routeNode = el("span", { className: "mh-gw-direct-note", text: t("gatewayDisabledNote") });
+              } else if (!gw.enabled && hosted) {
+                routeNode = el("span", { className: "mh-gw-direct-note", text: t("gatewayOfflineNote") });
+              } else if (daemonOffline && hosted) {
+                routeNode = el("span", { className: "mh-gw-direct-note", text: t("gatewayDaemonWaitNote") });
+              } else {
+                routeNode = el("span", { className: "mh-gw-direct-note", text: t("gatewayDirectNote") });
+              }
 
-            return el("div", { className: `mh-gw-row ${hosted ? "is-hosted" : ""}` }, [
-              el("div", { className: "mh-gw-row-main" }, [
-                el("button", {
-                  type: "button",
-                  role: "switch",
-                  className: `mh-toggle-btn mh-gw-service-toggle ${hosted && gw.enabled ? "is-on" : ""}`,
-                  "aria-checked": String(Boolean(hosted && gw.enabled)),
-                  disabled: featureDisabled || configBusy,
-                  "aria-label": `${t("gatewayHostServer")} ${s.name}`,
-                  onClick: () => toggleHosted(s.id),
-                }, [el("span", { className: "mh-toggle-thumb" })]),
-                el("div", { className: "mh-gw-row-info" }, [
-                  el("div", { className: "mh-gw-row-title" }, [
-                    el("strong", { className: "mh-gw-srv-name", text: s.alias ? `${s.name} · ${s.alias}` : s.name }),
-                    el("span", { className: `mh-gw-pill ${statusClass}`, text: statusLabel }),
-                    hosted && isLive
-                      ? el("span", { className: "mh-gw-meta-chip", text: toolSummary })
-                      : null,
-                    hosted && isLive && (rt?.callCount ?? 0) > 0
-                      ? el("span", { className: "mh-gw-meta-chip", text: t("gatewayCallsCount", { count: rt.callCount }) })
-                      : null,
+              const canSleepOne = Boolean(activeHosted && isRunning && !probing && !busy && !configBusy);
+              const canProbeOne = Boolean(activeHosted && !busy && !configBusy && !state.gatewayBusy);
+
+              return el(
+                "div",
+                {
+                  className: `mh-gw-tr ${!hosted || !gw.enabled ? "is-direct" : ""} ${probing ? "is-probing-row" : ""}`,
+                },
+                [
+                  el("div", { className: "mh-gw-td mh-gw-col-service" }, [
+                    el("div", {
+                      className: `mh-gw-avatar ${getAvatarTone(s.name, hosted, gw.enabled)}`,
+                      "aria-hidden": "true",
+                      text: getAvatarLetter(s.name),
+                    }),
+                    el("div", { className: "mh-gw-srv-meta" }, [
+                      el("div", {
+                        className: "mh-gw-srv-name",
+                        title: s.alias ? `${s.name} · ${s.alias}` : s.name,
+                        text: s.alias ? `${s.name} · ${s.alias}` : s.name,
+                      }),
+                      el("div", { className: "mh-gw-row-route" }, [routeNode]),
+                    ]),
                   ]),
-                  el("div", { className: "mh-gw-row-route" }, [el("span", {
-                    className: "mh-gw-row-sub",
-                    title: rt?.lastError || routeHint,
-                    text: isError && rt?.lastError ? rt.lastError : routeHint,
-                  }), routingMode === "per-server" && hosted && isLive && s.enabled && rt?.slug && !(isError && rt.lastError)
-                    ? el("button", {
-                        type: "button",
-                        className: "mh-gw-icon-btn mh-gw-route-copy",
-                        title: t("gatewayCopyEndpoint"),
-                        "aria-label": `${t("gatewayCopyEndpoint")} · ${s.name}`,
-                        onClick: () => void copyText(`http://127.0.0.1:${runtime.port || gw.port}/mcp/${encodeURIComponent(rt.slug)}`),
-                      }, [icon("copy", 14)])
-                    : null]),
-                ]),
-              ]),
-              hosted && isLive && s.enabled
-                ? el("div", { className: "mh-gw-row-actions" }, [
-                    isRunning
+                  el("div", { className: "mh-gw-td mh-gw-col-status" }, [
+                    el("span", { className: `mh-gw-status-pill ${statusClass}` }, [
+                      el("span", { className: "mh-gw-dot", "aria-hidden": "true" }),
+                      el("span", { text: statusLabel }),
+                    ]),
+                  ]),
+                  el("div", { className: "mh-gw-td mh-gw-col-mem" }, [
+                    el("div", { className: `mh-gw-mem-val ${memLive ? "is-live" : ""}`, text: memVal }),
+                    el("div", { className: "mh-gw-mem-sub", text: memSub }),
+                  ]),
+                  el("div", { className: "mh-gw-td mh-gw-col-tools" }, [
+                    canInspectTools
                       ? el(
                           "button",
                           {
                             type: "button",
-                            className: "mh-gw-action",
-                            disabled: busy,
-                            onClick: () => void sleepOne(s),
+                            className: "mh-gw-tools-btn",
+                            title: `${toolsTitle} · ${t("gatewayViewToolsTip")}`,
+                            "aria-label": `${s.name} · ${toolSummary} · ${t("gatewayViewToolsTip")}`,
+                            onClick: () => openToolsDrawer(s.id),
                           },
-                          [el("span", { text: t("gatewaySleepOne") })],
+                          [el("span", { text: toolSummary })],
                         )
-                      : null,
+                      : el("span", {
+                          className: `mh-gw-tools-text ${!isManagedByGateway ? "is-muted" : ""}`,
+                          title: toolsTitle,
+                          text: toolSummary,
+                        }),
+                  ]),
+                  el("div", { className: "mh-gw-td mh-gw-col-toggle" }, [
                     el(
                       "button",
                       {
                         type: "button",
-                        className: "mh-gw-action",
-                        disabled: busy,
-                        "aria-busy": String(busy),
-                        onClick: () => void probeOne(s),
+                        role: "switch",
+                        className: `mh-toggle-btn mh-gw-service-toggle ${hosted && gw.enabled ? "is-on" : ""}`,
+                        "aria-checked": String(Boolean(hosted && gw.enabled)),
+                        disabled: featureDisabled || configBusy,
+                        "aria-label": `${t("gatewayHostServer")} ${s.name}`,
+                        onClick: () => toggleHosted(s.id),
                       },
-                      [el("span", { text: busy ? t("gatewayProbing") : t("gatewayProbeTools") })],
+                      [el("span", { className: "mh-toggle-thumb" })],
+                    ),
+                  ]),
+                  el("div", { className: "mh-gw-td mh-gw-col-actions mh-gw-row-actions" }, [
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: `mh-gw-btn mh-gw-btn-sm ${canSleepOne ? "mh-gw-btn-warm" : "mh-gw-btn-outline is-disabled"}`,
+                        disabled: !canSleepOne,
+                        title: canSleepOne ? t("gatewaySleepOne") : statusLabel,
+                        onClick: () => {
+                          if (canSleepOne) void sleepOne(s);
+                        },
+                      },
+                      [icon("moon", 13), el("span", { text: t("gatewaySleepOne") })],
+                    ),
+                    probing
+                      ? el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-btn mh-gw-btn-loading mh-gw-btn-sm",
+                            disabled: true,
+                            "aria-busy": "true",
+                          },
+                          [
+                            el("span", { className: "mh-gw-spin", "aria-hidden": "true" }, [icon("loader", 13)]),
+                            el("span", { text: t("gatewayProbeTools") }),
+                          ],
+                        )
+                      : el(
+                          "button",
+                          {
+                            type: "button",
+                            className: `mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm ${!canProbeOne ? "is-disabled" : ""}`,
+                            disabled: !canProbeOne,
+                            title: canProbeOne ? t("gatewayProbeTools") : t("gatewayProbeDisabledTip"),
+                            "aria-busy": String(busy),
+                            onClick: () => void probeOne(s),
+                          },
+                          [icon("test", 13), el("span", { text: t("gatewayProbeTools") })],
+                        ),
+                  ]),
+                ],
+              );
+            }),
+          );
+
+  const servicesCard = el("section", { className: "mh-as-card mh-gw-services" }, [
+    el("div", { className: "mh-gw-sec-bar" }, [
+      el("div", { className: "mh-gw-sec-left" }, [
+        el("span", { className: "mh-gw-sec-title", text: t("gatewayServicesTitle") }),
+        el("span", {
+          className: "mh-gw-hosted-summary",
+          text: t("gatewayHostedCountPill", { hosted: effectiveHostedCount, total: stdioServers.length }),
+        }),
+      ]),
+      el("div", { className: "mh-gw-sec-toolbar" }, [
+        stdioServers.length > 0
+          ? el(
+              "div",
+              { className: "mh-gw-filter-pills", role: "group", "aria-label": t("gatewayColStatus") },
+              filterDefs.map(([key, label, count]) =>
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    "aria-pressed": String(activeFilter === key),
+                    "data-keep-focus": `gateway-filter-${key}`,
+                    className: `mh-gw-fp ${activeFilter === key ? "is-active" : ""}`,
+                    onClick: () => {
+                      state.gatewayFilter = key;
+                      render();
+                    },
+                  },
+                  [el("span", { text: label }), el("span", { className: "mh-gw-fp-num", text: String(count) })],
+                ),
+              ),
+            )
+          : null,
+        el("div", { className: "mh-gw-sec-actions" }, [
+          stdioServers.length > 0
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+                  disabled: featureDisabled || configBusy || (gw.enabled && hostedStdioCount === stdioServers.length),
+                  onClick: selectAllStdio,
+                },
+                [icon("checkCircle", 13), el("span", { text: t("gatewayHostAll") })],
+              )
+            : null,
+          stdioServers.length > 0
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+                  disabled: featureDisabled || configBusy || !gw.enabled || hostedStdioCount === 0,
+                  onClick: clearAllStdio,
+                },
+                [icon("power", 13), el("span", { text: t("gatewayDirectAll") })],
+              )
+            : null,
+          stdioServers.length > 0 ? el("span", { className: "mh-gw-v-sep", "aria-hidden": "true" }) : null,
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+              title: t("gatewayRefreshMemTip"),
+              disabled: !isLive || state.gatewayBusy || configBusy,
+              onClick: () => void refreshRuntime(),
+            },
+            [icon("refresh", 13), el("span", { text: t("gatewayRefreshMem") })],
+          ),
+        ]),
+      ]),
+    ]),
+    stdioServers.length > 0
+      ? el("div", { className: "mh-gw-thead", "aria-hidden": "true" }, [
+          el("div", { className: "mh-gw-col-service", text: t("gatewayColService") }),
+          el("div", { className: "mh-gw-col-status", text: t("gatewayColStatus") }),
+          el("div", { className: "mh-gw-col-mem", text: t("gatewayColMem") }),
+          el("div", { className: "mh-gw-col-tools", text: t("gatewayColTools") }),
+          el("div", { className: "mh-gw-col-toggle", text: t("gatewayColHost") }),
+          el("div", { className: "mh-gw-col-actions", text: t("gatewayColActions") }),
+        ])
+      : null,
+    tableRowsEl,
+  ]);
+
+  const pageFoot = el("div", { className: "mh-gw-page-foot" }, [
+    el("div", { className: "mh-gw-page-foot-left" }, [
+      icon("shield", 13),
+      el("span", { text: t("gatewayPageFootLeft") }),
+    ]),
+  ]);
+
+  // =========================================================================
+  // ZONE 3: Right-Side Slide-Over Config Drawer (V2-02)
+  // =========================================================================
+  let drawerLayer = null;
+  if (state.gatewayConfigOpen) {
+    const draft = (state.gatewayDrawerDraft ??= {
+      runtimeMode,
+      routingMode,
+      port: String(gw.port ?? 18766),
+      idleSleepSeconds: Number(gw.idleSleepSeconds ?? 900),
+      daemonScriptPath: String(gw.daemonScriptPath || ""),
+    });
+    const draftRuntimeMode = draft.runtimeMode === "daemon" ? "daemon" : "builtin";
+    const draftRoutingMode = draft.routingMode === "unified" ? "unified" : "per-server";
+    const draftPortStr = String(draft.port ?? gw.port ?? 18766);
+    const draftIdleSec = Number(draft.idleSleepSeconds ?? gw.idleSleepSeconds ?? 900);
+    const draftScriptPath = String(draft.daemonScriptPath ?? "");
+    const isDirty =
+      draftRuntimeMode !== runtimeMode ||
+      draftRoutingMode !== routingMode ||
+      Number(draftPortStr) !== Number(gw.port ?? 18766) ||
+      draftIdleSec !== Number(gw.idleSleepSeconds ?? 900) ||
+      draftScriptPath.trim() !== String(gw.daemonScriptPath || "").trim();
+
+    function saveDrawer() {
+      if (state.gatewayConfigBusy || state.gatewayBusy) return;
+      const parsedPort = Number(draftPortStr);
+      if (!isValidGatewayPort(parsedPort)) {
+        showToast(t("gatewayPortInvalid"), true);
+        return;
+      }
+      if (!isDirty) {
+        closeDrawer();
+        return;
+      }
+      void patchGateway(
+        {
+          runtimeMode: draftRuntimeMode,
+          routingMode: draftRoutingMode,
+          port: parsedPort,
+          idleSleepSeconds: draftIdleSec,
+          daemonScriptPath: draftScriptPath.trim(),
+        },
+        { closeDrawerOnSuccess: true },
+      );
+    }
+
+    const sleepOptions = [
+      ...(![0, 60, 300, 900, 1800, 3600].includes(draftIdleSec)
+        ? [[draftIdleSec, formatPolicySleepShort(draftIdleSec, t)]] : []),
+      ...(draftIdleSec === 60 ? [[60, t("gatewayIdle1m")]] : []),
+      [300, t("gatewayIdle5m")],
+      [900, t("gatewayIdle15m")],
+      [1800, t("gatewayIdle30m")],
+      [3600, t("gatewayIdle60m")],
+      [0, t("gatewayIdleNever")],
+    ];
+    const tokenRevealed = Boolean(state.gatewayTokenVisible && gw.token);
+    const tokenDisplay = !gw.token
+      ? t("gatewayTokenNotGenerated")
+      : tokenRevealed
+        ? gw.token
+        : `${gw.token.slice(0, 6)}••••••${gw.token.slice(-4)}`;
+
+    const previewScriptPath = draftScriptPath.trim() || daemonScript.path;
+    const previewLaunchCmd = !draftScriptPath.trim()
+      ? launchCmd
+      : buildDaemonLaunchCommand(previewScriptPath, dataDir, state.overview?.platform);
+    const previewUnifiedUrl = `http://127.0.0.1:${isValidGatewayPort(Number(draftPortStr)) ? Number(draftPortStr) : port}/mcp`;
+
+    const showScriptEditor = Boolean(state.gatewayShowScriptInput || draftScriptPath.trim() || !daemonScript.exists);
+    const scriptSummaryName = draftScriptPath.trim() ? draftScriptPath.trim() : t("gatewayScriptDefault");
+
+    drawerLayer = el("div", { className: "mh-gw-drawer-backdrop" }, [
+      el("div", {
+        className: "mh-gw-scrim",
+        "aria-hidden": "true",
+        onClick: closeDrawer,
+      }),
+      el(
+        "aside",
+        {
+          id: "mh-gw-config-drawer",
+          className: "mh-gw-drawer",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": t("gatewayConfigBtn"),
+          tabindex: "-1",
+        },
+        [
+          // Security Strip (clean top bar matching Figma V2-02)
+          el("div", { className: "mh-gw-dr-security" }, [
+            icon("shield", 13),
+            el("span", { text: t("gatewaySecurityBanner") }),
+          ]),
+          // Scrollable Drawer Body
+          el("div", { className: "mh-gw-dr-body", "data-scroll-region": "gateway-drawer" }, [
+            // 1. Runtime Mode
+            el("div", { className: "mh-gw-field" }, [
+              el("div", { className: "mh-gw-field-head" }, [
+                el("span", { className: "mh-gw-label", text: t("gatewayRuntimeModeTitle") }),
+                el("span", { className: "mh-gw-label-hint", text: t("gatewayRuntimeModeHint") }),
+              ]),
+              el("div", { className: "mh-gw-seg", role: "group", "aria-label": t("gatewayRuntimeModeTitle") }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-seg-item ${draftRuntimeMode === "builtin" ? "is-active" : ""}`,
+                    disabled: featureDisabled || configBusy,
+                    "aria-pressed": String(draftRuntimeMode === "builtin"),
+                    "data-keep-focus": "gateway-runtime-builtin",
+                    onClick: () => {
+                      draft.runtimeMode = "builtin";
+                      render();
+                    },
+                  },
+                  [
+                    el("span", { text: t("gatewayModeBuiltinTitle") }),
+                    el("span", { className: "mh-gw-rec-pill", text: t("gatewayRecommended") }),
+                  ],
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-seg-item ${draftRuntimeMode === "daemon" ? "is-active" : ""}`,
+                    disabled: featureDisabled || configBusy,
+                    "aria-pressed": String(draftRuntimeMode === "daemon"),
+                    "data-keep-focus": "gateway-runtime-daemon",
+                    onClick: () => {
+                      draft.runtimeMode = "daemon";
+                      render();
+                    },
+                  },
+                  [el("span", { text: t("gatewayModeDaemonTitle") })],
+                ),
+              ]),
+              el("p", {
+                className: "mh-gw-field-desc",
+                text: t(draftRuntimeMode === "daemon" ? "gatewayModeDaemonDesc" : "gatewayModeBuiltinDesc"),
+              }),
+              // Progressive Disclosure: Dark CLI Terminal Block when daemon mode is selected
+              draftRuntimeMode === "daemon"
+                ? el("div", { className: "mh-gw-daemon-box" }, [
+                    el("div", { className: "mh-gw-daemon-top" }, [
+                      el("span", { className: "mh-gw-daemon-title" }, [
+                        icon("terminal", 13),
+                        el("span", { text: t("gatewayDaemonCmdTitle") }),
+                        !daemonScript.exists && !draftScriptPath.trim()
+                          ? el("span", { className: "mh-gw-daemon-pill is-warn", text: t("gatewayScriptMissing") })
+                          : null,
+                      ]),
+                      el("div", { className: "mh-gw-daemon-btns" }, [
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-dark-btn",
+                            onClick: () => void copyText(previewLaunchCmd, "__cmd__"),
+                          },
+                          [
+                            icon(state.gatewayCopiedId === "__cmd__" ? "check" : "copy", 12),
+                            el("span", {
+                              text: state.gatewayCopiedId === "__cmd__" ? t("gatewayCopiedShort") : t("gatewayCopyCmd"),
+                            }),
+                          ],
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-dark-btn",
+                            disabled: state.gatewayBusy || configBusy,
+                            onClick: () => void refreshRuntime(),
+                          },
+                          [icon("refresh", 12), el("span", { text: t("gatewayRecheckDaemonFull") })],
+                        ),
+                      ]),
+                    ]),
+                    el("code", { className: "mh-gw-daemon-cmd", text: previewLaunchCmd }),
+                  ])
+                : null,
+              draftRuntimeMode === "daemon"
+                ? el("div", { className: "mh-gw-script-row" }, [
+                    el("span", { className: "mh-gw-script-left", title: previewScriptPath }, [
+                      icon("folder", 13),
+                      el("span", {
+                        className: "mh-gw-script-summary",
+                        text: `${t("gatewayScriptSummaryLabel")}${scriptSummaryName}`,
+                      }),
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "mh-gw-link-btn",
+                        onClick: () => {
+                          state.gatewayShowScriptInput = !showScriptEditor;
+                          render();
+                        },
+                      },
+                      [
+                        el("span", {
+                          text: t(showScriptEditor ? "gatewayHideScriptBtn" : "gatewayCustomScriptBtn"),
+                        }),
+                      ],
                     ),
                   ])
                 : null,
-            ]);
-          }),
+              draftRuntimeMode === "daemon" && showScriptEditor
+                ? el("div", { className: "mh-gw-script-edit" }, [
+                    el("input", {
+                      id: "mh-gw-script-input",
+                      type: "text",
+                      className: "mh-input mh-gw-script-input",
+                      "data-keep-focus": "gateway-script-path",
+                      disabled: featureDisabled || configBusy,
+                      placeholder: daemonScript.exists ? daemonScript.path : t("gatewayScriptPathPlaceholder"),
+                      value: draftScriptPath,
+                      onCompositionstart: () => {
+                        state.gatewayScriptComposing = true;
+                      },
+                      onCompositionend: (e) => {
+                        state.gatewayScriptComposing = false;
+                        draft.daemonScriptPath = e.target.value;
+                        render();
+                      },
+                      onInput: (e) => {
+                        draft.daemonScriptPath = e.target.value;
+                        if (e.isComposing || state.gatewayScriptComposing) return;
+                        render();
+                      },
+                    }),
+                    draftScriptPath.trim()
+                      ? el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-md",
+                            disabled: featureDisabled || configBusy,
+                            onClick: () => {
+                              draft.daemonScriptPath = "";
+                              render();
+                            },
+                          },
+                          [el("span", { text: t("gatewayScriptResetAuto") })],
+                        )
+                      : null,
+                  ])
+                : null,
+            ]),
+
+            el("div", { className: "mh-gw-dr-divider", "aria-hidden": "true" }),
+
+            // 2. Routing Mode
+            el("div", { className: "mh-gw-field" }, [
+              el("div", { className: "mh-gw-field-head" }, [
+                el("span", { className: "mh-gw-label", text: t("gatewayRoutingTitle") }),
+                el("span", { className: "mh-gw-label-hint", text: t("gatewayRoutingHint") }),
+              ]),
+              el("div", { className: "mh-gw-seg", role: "group", "aria-label": t("gatewayRoutingTitle") }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-seg-item ${draftRoutingMode === "per-server" ? "is-active" : ""}`,
+                    disabled: featureDisabled || configBusy,
+                    "aria-pressed": String(draftRoutingMode === "per-server"),
+                    "data-keep-focus": "gateway-routing-per-server",
+                    onClick: () => {
+                      draft.routingMode = "per-server";
+                      render();
+                    },
+                  },
+                  [
+                    el("span", { text: t("gatewayModePerServerTitle") }),
+                    el("span", { className: "mh-gw-rec-pill", text: t("gatewayRecommended") }),
+                  ],
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-seg-item ${draftRoutingMode === "unified" ? "is-active" : ""}`,
+                    disabled: featureDisabled || configBusy,
+                    "aria-pressed": String(draftRoutingMode === "unified"),
+                    "data-keep-focus": "gateway-routing-unified",
+                    onClick: () => {
+                      draft.routingMode = "unified";
+                      render();
+                    },
+                  },
+                  [el("span", { text: t("gatewayModeUnifiedTitle") })],
+                ),
+              ]),
+              el("p", {
+                className: "mh-gw-field-desc",
+                text: t(draftRoutingMode === "unified" ? "gatewayModeUnifiedDesc" : "gatewayModePerServerDesc"),
+              }),
+              draftRoutingMode === "unified"
+                ? el("div", { className: "mh-gw-script-row" }, [
+                    el("span", { className: "mh-gw-script-left", title: previewUnifiedUrl }, [
+                      icon("radio", 13),
+                      el("span", {
+                        className: "mh-gw-script-summary mh-gw-mono",
+                        text: previewUnifiedUrl,
+                      }),
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "mh-gw-link-btn",
+                        onClick: () => void copyText(previewUnifiedUrl, "__unified__"),
+                      },
+                      [
+                        el("span", {
+                          text: state.gatewayCopiedId === "__unified__" ? t("gatewayCopiedShort") : t("gatewayCopyUrl"),
+                        }),
+                      ],
+                    ),
+                  ])
+                : null,
+            ]),
+
+            el("div", { className: "mh-gw-dr-divider", "aria-hidden": "true" }),
+
+            // 3. Port + Idle Auto-Sleep (2-column)
+            el("div", { className: "mh-gw-form-row-2" }, [
+              el("div", { className: "mh-gw-field" }, [
+                el("label", { className: "mh-gw-label", for: "mh-gw-port-input", text: t("gatewayPortLabel") }),
+                el("div", { className: "mh-gw-input-group" }, [
+                  el("span", { className: "mh-gw-input-prefix", text: "127.0.0.1:" }),
+                  el("input", {
+                    id: "mh-gw-port-input",
+                    type: "number",
+                    min: 1024,
+                    max: 65535,
+                    className: "mh-gw-input-bare",
+                    "data-keep-focus": "gateway-port",
+                    disabled: featureDisabled || configBusy,
+                    value: draftPortStr,
+                    onInput: (e) => {
+                      draft.port = e.target.value;
+                      render();
+                    },
+                  }),
+                ]),
+              ]),
+              el("div", { className: "mh-gw-field" }, [
+                el("label", { className: "mh-gw-label", for: "mh-gw-idle-select", text: t("gatewayIdleLabel") }),
+                el(
+                  "select",
+                  {
+                    id: "mh-gw-idle-select",
+                    "data-keep-focus": "gateway-idle-policy",
+                    className: "mh-select mh-gw-select",
+                    disabled: featureDisabled || configBusy,
+                    value: String(draftIdleSec),
+                    onChange: (e) => {
+                      draft.idleSleepSeconds = Number(e.target.value);
+                      render();
+                    },
+                  },
+                  sleepOptions.map(([val, label]) => el("option", { value: String(val), text: label })),
+                ),
+              ]),
+            ]),
+
+            // 4. Bearer Access Token + Inline Danger Confirm
+            el("div", { className: "mh-gw-field" }, [
+              el("div", { className: "mh-gw-field-head" }, [
+                el("span", { className: "mh-gw-label", text: t("gatewayBearerTokenLabel") }),
+                el("span", { className: "mh-gw-label-hint", text: t("gatewayTokenAutoHint") }),
+              ]),
+              el("div", { className: "mh-gw-token-row" }, [
+                el("div", { className: "mh-gw-token-box" }, [
+                  el("code", {
+                    className: "mh-gw-token-code",
+                    title: tokenRevealed ? gw.token : t("gatewayTokenTip"),
+                    text: tokenDisplay,
+                  }),
+                  gw.token
+                    ? el("div", { className: "mh-gw-token-icons" }, [
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-mini-icon-btn",
+                            title: tokenRevealed ? t("gatewayHideToken") : t("gatewayShowToken"),
+                            "aria-label": tokenRevealed ? t("gatewayHideToken") : t("gatewayShowToken"),
+                            "aria-pressed": String(tokenRevealed),
+                            onClick: () => {
+                              state.gatewayTokenVisible = !state.gatewayTokenVisible;
+                              render();
+                            },
+                          },
+                          [icon(tokenRevealed ? "eyeOff" : "eye", 14)],
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: `mh-gw-mini-icon-btn ${state.gatewayCopiedId === "__token__" ? "is-copied" : ""}`,
+                            title: t("gatewayCopyTokenTip"),
+                            "aria-label": t("gatewayCopyTokenTip"),
+                            onClick: () => void copyText(gw.token, "__token__"),
+                          },
+                          [icon(state.gatewayCopiedId === "__token__" ? "check" : "copy", 13)],
+                        ),
+                      ])
+                    : null,
+                ]),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-btn mh-gw-btn-lg ${state.gatewayConfirmRotate ? "mh-gw-btn-danger-outline" : "mh-gw-btn-outline"}`,
+                    disabled: featureDisabled || configBusy || state.gatewayBusy || !gw.token,
+                    title: t("gatewayRotateTokenTip"),
+                    "aria-expanded": String(Boolean(state.gatewayConfirmRotate)),
+                    onClick: () => {
+                      state.gatewayConfirmRotate = !state.gatewayConfirmRotate;
+                      render();
+                    },
+                  },
+                  [icon("refresh", 13), el("span", { text: t("gatewayRotateToken") })],
+                ),
+              ]),
+              state.gatewayConfirmRotate && gw.token
+                ? el("div", { className: "mh-gw-token-confirm", role: "alert" }, [
+                    el("div", { className: "mh-gw-confirm-text" }, [
+                      icon("alertTriangle", 14),
+                      el("span", { text: t("gatewayRotateConfirm") }),
+                    ]),
+                    el("div", { className: "mh-gw-confirm-actions" }, [
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+                          onClick: () => {
+                            state.gatewayConfirmRotate = false;
+                            render();
+                          },
+                        },
+                        [el("span", { text: t("btnCancel") })],
+                      ),
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "mh-gw-btn mh-gw-btn-danger-solid mh-gw-btn-sm",
+                          disabled: configBusy || featureDisabled || state.gatewayBusy,
+                          onClick: () => void rotateToken(),
+                        },
+                        [icon("key", 13), el("span", { text: t("gatewayRotateConfirmAction") })],
+                      ),
+                    ]),
+                  ])
+                : null,
+            ]),
+          ]),
+          // Sticky Drawer Footer: status left, 取消 + 保存 right
+          el("div", { className: "mh-gw-dr-foot" }, [
+            el("div", { className: "mh-gw-dr-saved" }, [
+              el("span", {
+                className: `mh-gw-saved-dot ${configBusy ? "is-busy" : isDirty ? "is-dirty" : ""}`,
+                "aria-hidden": "true",
+              }),
+              el("span", {
+                text: t(configBusy ? "gatewayDrawerApplying" : isDirty ? "gatewayDrawerUnsaved" : "gatewayDrawerSaved"),
+              }),
+            ]),
+            el("div", { className: "mh-gw-dr-foot-actions" }, [
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-btn mh-gw-btn-secondary mh-gw-btn-md",
+                  disabled: configBusy || state.gatewayBusy,
+                  onClick: closeDrawer,
+                },
+                [el("span", { text: t("btnCancel") })],
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-btn mh-gw-btn-primary mh-gw-btn-md mh-gw-save-config-btn",
+                  disabled: featureDisabled || configBusy || state.gatewayBusy,
+                  onClick: saveDrawer,
+                },
+                [el("span", { text: t("btnSave") })],
+              ),
+            ]),
+          ]),
+        ],
+      ),
+    ]);
+  }
+
+  // =========================================================================
+  // ZONE 4: Right-Side Cached Tools Drawer (click "N 个工具" to inspect)
+  // =========================================================================
+  let toolsDrawerLayer = null;
+  if (!state.gatewayConfigOpen && state.gatewayToolsServerId) {
+    const toolServer = stdioServers.find((s) => s.id === state.gatewayToolsServerId);
+    if (!toolServer) {
+      state.gatewayToolsServerId = null;
+      state.gatewayToolsQuery = "";
+      state.gatewayToolsComposing = false;
+    }
+    if (toolServer) {
+      const rt = runtimeById.get(toolServer.id);
+      const hosted = hostedSet.has(toolServer.id);
+      const slug = rt?.slug || toolServer.gatewaySlug || toolServer.name;
+      const toolsList = Array.isArray(rt?.cachedTools) ? rt.cachedTools : [];
+      const query = String(state.gatewayToolsQuery || "");
+      const needle = query.trim().toLowerCase();
+      const displayToolName = (tool) => {
+        const name = String(tool?.name || "").trim();
+        return routingMode === "unified" ? `${slug}__${name}` : name;
+      };
+      const visibleTools = needle
+        ? toolsList.filter(
+            (item) =>
+              displayToolName(item).toLowerCase().includes(needle) ||
+              String(item?.description || "").toLowerCase().includes(needle),
+          )
+        : toolsList;
+      const isProbingServer = Boolean(probingIds.has(toolServer.id));
+      const canReprobe = Boolean(hosted && gw.enabled && isLive && toolServer.enabled &&
+        !state.gatewayBusyIds?.has(toolServer.id) && !state.gatewayBusy && !configBusy);
+      const totalToolCount = typeof rt?.cachedToolCount === "number" ? rt.cachedToolCount : toolsList.length;
+
+      toolsDrawerLayer = el("div", { className: "mh-gw-drawer-backdrop" }, [
+        el("div", {
+          className: "mh-gw-scrim",
+          "aria-hidden": "true",
+          onClick: closeToolsDrawer,
+        }),
+        el(
+          "aside",
+          {
+            id: "mh-gw-tools-drawer",
+            className: "mh-gw-drawer mh-gw-tools-drawer",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-labelledby": "mh-gw-tools-drawer-title",
+            tabindex: "-1",
+          },
+          [
+            el("div", { className: "mh-gw-dr-head" }, [
+              el("div", { className: "mh-gw-dr-hleft" }, [
+                el("div", {
+                  className: `mh-gw-avatar ${getAvatarTone(toolServer.name, hosted, gw.enabled)}`,
+                  "aria-hidden": "true",
+                  text: getAvatarLetter(toolServer.name),
+                }),
+                el("div", { className: "mh-gw-tools-head-copy" }, [
+                  el("div", { className: "mh-gw-tools-title-row" }, [
+                    el("h3", {
+                      id: "mh-gw-tools-drawer-title",
+                      className: "mh-gw-dr-title",
+                      text: toolServer.alias ? `${toolServer.name} · ${toolServer.alias}` : toolServer.name,
+                    }),
+                    el("span", {
+                      className: "mh-gw-count-badge",
+                      text: t("toolCount", { count: totalToolCount }),
+                    }),
+                  ]),
+                  el("p", {
+                    className: "mh-gw-dr-sub mh-gw-mono",
+                    text: `${t("gatewayToolsDrawerTitle")} · ${routingMode === "unified" ? `/mcp (${slug}__*)` : `/mcp/${slug}`}`,
+                  }),
+                ]),
+              ]),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-dr-close",
+                  title: t("btnClose"),
+                  "aria-label": t("btnClose"),
+                  onClick: closeToolsDrawer,
+                },
+                [icon("close", 16)],
+              ),
+            ]),
+            el("div", { className: "mh-gw-tools-search-bar" }, [
+              el("span", { className: "mh-gw-tools-search-icon", "aria-hidden": "true" }, [icon("search", 14)]),
+              el("input", {
+                type: "text",
+                className: "mh-gw-tools-search-input",
+                "data-keep-focus": "gateway-tools-search",
+                placeholder: t("gatewayToolsSearchPlaceholder"),
+                "aria-label": t("gatewayToolsSearchPlaceholder"),
+                value: query,
+                onCompositionstart: () => {
+                  state.gatewayToolsComposing = true;
+                },
+                onCompositionend: (e) => {
+                  state.gatewayToolsComposing = false;
+                  state.gatewayToolsQuery = e.target.value;
+                  render();
+                },
+                onInput: (e) => {
+                  state.gatewayToolsQuery = e.target.value;
+                  if (e.isComposing || state.gatewayToolsComposing) return;
+                  render();
+                },
+              }),
+              query
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "mh-gw-mini-icon-btn",
+                      title: t("clearSearch"),
+                      "aria-label": t("clearSearch"),
+                      onClick: () => {
+                        state.gatewayToolsQuery = "";
+                        state.gatewayToolsComposing = false;
+                        state.pendingFocusKey = "gateway-tools-search";
+                        render();
+                      },
+                    },
+                    [icon("close", 13)],
+                  )
+                : null,
+            ]),
+            el("div", { className: "mh-gw-dr-body mh-gw-tools-list", "data-scroll-region": "gateway-tools-drawer" }, [
+              toolsList.length === 0
+                ? el("div", { className: "mh-gw-empty", text: t("gatewayToolsEmptyList") })
+                : visibleTools.length === 0
+                  ? el("div", { className: "mh-gw-empty", text: t("gatewayToolsEmptySearch") })
+                  : el(
+                      "div",
+                      { className: "mh-gw-tools-cards" },
+                      visibleTools.map((tool) => {
+                        const displayName = displayToolName(tool);
+                        const toolKey = `__tool_${toolServer.id}_${displayName}`;
+                        const copied = state.gatewayCopiedId === toolKey;
+                        return el("div", { className: "mh-gw-tool-card" }, [
+                          el("div", { className: "mh-gw-tool-card-head" }, [
+                            el("code", { className: "mh-gw-tool-name", text: displayName }),
+                            el(
+                              "button",
+                              {
+                                type: "button",
+                                className: `mh-gw-mini-icon-btn ${copied ? "is-copied" : ""}`,
+                                title: copied ? t("gatewayCopiedShort") : t("gatewayCopyCmd"),
+                                "aria-label": `${t("gatewayCopyCmd")} ${displayName}`,
+                                onClick: () => void copyText(displayName, toolKey),
+                              },
+                              [icon(copied ? "check" : "copy", 12)],
+                            ),
+                          ]),
+                          el("p", {
+                            className: `mh-gw-tool-desc ${tool.description ? "" : "is-empty"}`,
+                            text: tool.description || t("gatewayToolsNoDesc"),
+                          }),
+                        ]);
+                      }),
+                    ),
+            ]),
+            el("div", { className: "mh-gw-dr-foot" }, [
+              el("span", {
+                className: "mh-gw-dr-saved",
+                text: needle
+                  ? t("gatewayToolsSummaryFiltered", { shown: visibleTools.length, total: toolsList.length })
+                  : t("gatewayToolsSummaryCount", { count: totalToolCount }),
+              }),
+              el("div", { className: "mh-gw-dr-foot-actions" }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-btn mh-gw-btn-md ${isProbingServer ? "mh-gw-btn-loading" : "mh-gw-btn-outline"}`,
+                    disabled: !canReprobe,
+                    "aria-busy": String(isProbingServer),
+                    onClick: () => void probeOne(toolServer),
+                  },
+                  [
+                    isProbingServer
+                      ? el("span", { className: "mh-gw-spin", "aria-hidden": "true" }, [icon("loader", 13)])
+                      : icon("test", 13),
+                    el("span", { text: t("gatewayReprobeTools") }),
+                  ],
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mh-gw-btn mh-gw-btn-secondary mh-gw-btn-md",
+                    onClick: closeToolsDrawer,
+                  },
+                  [el("span", { text: t("btnClose") })],
+                ),
+              ]),
+            ]),
+          ],
         ),
-  ]);
+      ]);
+    }
+  }
 
   return el("div", { className: "mh-gw-layout", "aria-busy": String(configBusy) }, [
-    heroCard,
-    gatewayConflicts.length
-      ? el("div", { className: "mh-gw-callout", role: "status" }, [
-          el("span", { text: t("gatewayEndpointConflict", { targets: gatewayConflicts.map((diff) => diff.targetName).join(", ") }) }),
-        ])
-      : null,
-    applyBanner,
-    el("div", { className: "mh-gw-mode-grid" }, [runtimeModeCard, routingModeCard]),
-    daemonCliPanel,
-    paramsCard,
-    upstreamsCard,
+    el("div", { className: "mh-gw-main", inert: drawerLayer || toolsDrawerLayer ? "" : null }, [
+      heroCard,
+      conflictBanner,
+      applyBanner,
+      servicesCard,
+      pageFoot,
+    ]),
+    drawerLayer,
+    toolsDrawerLayer,
   ]);
 }

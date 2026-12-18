@@ -19,6 +19,7 @@ export async function mount(root, api) {
   if (api.signal?.aborted) {
     return () => {};
   }
+  let disposed = false;
   const state = {
     locale: api.locale || "zh-CN",
     colorScheme: api.colorScheme || "light",
@@ -92,8 +93,8 @@ export async function mount(root, api) {
   window.addEventListener(
     "keydown",
     (e) => {
-      if (rootEl.isConnected === false) return;
-      if (e.key === "Tab" && state.modal) {
+      if (disposed || rootEl.isConnected === false) return;
+      if (e.key === "Tab" && (state.modal || state.gatewayConfigOpen || state.gatewayToolsServerId)) {
         const dialog = rootEl.querySelector('[role="dialog"]');
         const controls = dialog ? [...dialog.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary")].filter(node => node.getClientRects().length) : [];
         const active = root.activeElement || document.activeElement;
@@ -107,6 +108,17 @@ export async function mount(root, api) {
       if (e.isComposing || e.key !== "Escape") return;
       if (state.modal && !state.syncing && !state.modal.busy) {
         state.modal = null;
+        render();
+      } else if (state.gatewayConfigOpen && !state.gatewayConfigBusy && !state.gatewayBusy) {
+        state.gatewayConfigOpen = false;
+        state.gatewayConfirmRotate = false;
+        state.gatewayShowScriptInput = false;
+        state.gatewayDrawerDraft = null;
+        render();
+      } else if (state.gatewayToolsServerId) {
+        state.gatewayToolsServerId = null;
+        state.gatewayToolsQuery = "";
+        state.gatewayToolsComposing = false;
         render();
       } else if (state.openMoreId) {
         state.openMoreId = null;
@@ -142,13 +154,13 @@ export async function mount(root, api) {
   api.signal.addEventListener("abort", clearToastTimers, { once: true });
 
   function showToast(msg, isError = false) {
-    if (api.signal.aborted) return;
+    if (disposed || api.signal.aborted) return;
     const id = `${Date.now()}-${Math.random()}`;
     state.toasts.push({ id, msg, isError });
     renderToasts();
     const timer = setTimeout(() => {
       toastTimers.delete(timer);
-      if (api.signal.aborted) return;
+      if (disposed || api.signal.aborted) return;
       state.toasts = state.toasts.filter((x) => x.id !== id);
       renderToasts();
     }, 3800);
@@ -183,10 +195,10 @@ export async function mount(root, api) {
   const isEditingModalOpen = () => Boolean(state.modal && EDITING_MODAL_TYPES.has(state.modal.type));
 
   function ensureOAuthPolling(serverId, serverName) {
-    if (api.signal.aborted || oauthPollTimers.has(serverId)) return;
+    if (disposed || api.signal.aborted || oauthPollTimers.has(serverId)) return;
     let inFlight = false;
     const timer = setInterval(async () => {
-      if (api.signal.aborted || inFlight || state.oauthBusyIds.has(serverId)) return;
+      if (disposed || api.signal.aborted || inFlight || state.oauthBusyIds.has(serverId)) return;
       if (!state.oauthPendingById[serverId]) {
         stopOAuthPolling(serverId);
         return;
@@ -194,14 +206,14 @@ export async function mount(root, api) {
       inFlight = true;
       try {
         const res = await api.backend.invoke("oauth/status", { id: serverId });
-        if (api.signal.aborted || !state.oauthPendingById[serverId] || state.oauthBusyIds.has(serverId)) return;
+        if (disposed || api.signal.aborted || !state.oauthPendingById[serverId] || state.oauthBusyIds.has(serverId)) return;
         const status = res?.pending?.status;
         if (status === "completed") {
           stopOAuthPolling(serverId);
           delete state.oauthPendingById[serverId];
           showToast(t("oauthToastSuccess", { name: serverName }));
           await refreshOverview(true);
-          if (api.signal.aborted) return;
+          if (disposed || api.signal.aborted) return;
           const fresh = (state.overview?.servers ?? []).find((s) => s.id === serverId);
           if (fresh) {
             if (!isEditingModalOpen()) {
@@ -242,6 +254,7 @@ export async function mount(root, api) {
   }
 
   function hydratePendingOAuth(overview) {
+    if (disposed || api.signal.aborted) return;
     const oauthOn = Boolean(overview?.features?.oauthEnabled);
     if (!oauthOn) {
       stopAllOAuthPolling();
@@ -267,14 +280,14 @@ export async function mount(root, api) {
   let authHintProbeInFlight = false;
 
   async function maybeProbeUncheckedAuthHints(overview) {
-    if (api.signal.aborted || authHintProbeInFlight) return;
+    if (disposed || api.signal.aborted || authHintProbeInFlight) return;
     if (!overview?.features?.oauthEnabled) return;
     const hasUnchecked = (overview.servers ?? []).some((s) => s.needsAuthCheck);
     if (!hasUnchecked) return;
     authHintProbeInFlight = true;
     try {
       const res = await api.backend.invoke("oauth/probe-auth-hints");
-      if (api.signal.aborted) return;
+      if (disposed || api.signal.aborted) return;
       if (res?.overview) {
         acceptOverview(state, res.overview);
         hydratePendingOAuth(state.overview);
@@ -288,12 +301,15 @@ export async function mount(root, api) {
   }
 
   async function refreshOverview(silent = false) {
+    if (disposed || api.signal.aborted) return;
     if (!silent) {
       state.loading = true;
       render();
     }
     try {
-      acceptOverview(state, await api.backend.invoke("overview"));
+      const overview = await api.backend.invoke("overview");
+      if (disposed || api.signal.aborted) return;
+      acceptOverview(state, overview);
       hydratePendingOAuth(state.overview);
       void maybeProbeUncheckedAuthHints(state.overview);
     } catch (err) {
@@ -304,7 +320,6 @@ export async function mount(root, api) {
     }
   }
 
-  let disposed = false;
   let rawPreviewSeq = 0;
 
   function targetPreviewKey(target) {
@@ -588,7 +603,7 @@ export async function mount(root, api) {
       render();
     }
     const result = await pending;
-    if (showResult && !api.signal.aborted) {
+    if (showResult && !disposed && !api.signal.aborted) {
       if (result?.needsAuth) {
         showToast(t("toastProbeAuth", { name: server.name }), true);
       } else if (result?.ok) {
@@ -619,7 +634,7 @@ export async function mount(root, api) {
     render();
     let next = 0;
     const worker = async () => {
-      while (next < queue.length && !api.signal.aborted) {
+      while (next < queue.length && !disposed && !api.signal.aborted) {
         const result = await probeServer(queue[next++], { showResult: false });
         progress.completed++;
         if (!result?.ok || result?.needsAuth) progress.failed++;
@@ -628,7 +643,7 @@ export async function mount(root, api) {
     };
     try {
       await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
-      if (!api.signal.aborted) showToast(t("batchTestDone", {
+      if (!disposed && !api.signal.aborted) showToast(t("batchTestDone", {
         passed: progress.completed - progress.failed, failed: progress.failed,
       }), progress.failed > 0);
     } finally {
@@ -1007,13 +1022,22 @@ export async function mount(root, api) {
               role: "tab",
               "aria-selected": String(state.tab === id),
               onClick: () => {
+                if (state.tab !== id) {
+                  state.gatewayConfigOpen = false;
+                  state.gatewayConfirmRotate = false;
+                  state.gatewayShowScriptInput = false;
+                  state.gatewayDrawerDraft = null;
+                  state.gatewayToolsServerId = null;
+                  state.gatewayToolsQuery = "";
+                  state.gatewayToolsComposing = false;
+                }
                 state.tab = id;
                 if (id === "project-backups") void refreshBackups();
                 if (id === "gateway") {
                   const overview = state.overview;
                   void api.backend.invoke("gateway/runtime", { includeMemory: true })
                     .then((rt) => {
-                      if (overview !== state.overview || state.gatewayConfigBusy) return;
+                      if (overview !== state.overview || state.gatewayConfigBusy || state.gatewayBusy || state.gatewayBusyIds?.size) return;
                       state.gatewayRuntime = rt;
                       render();
                     })
@@ -1142,10 +1166,20 @@ export async function mount(root, api) {
     return candidates[desc.index] || candidates[0] || null;
   }
 
+  let lastRenderedDrawer = null;
+  let drawerOpenerDesc = null;
+
   function render() {
     if (disposed || api.signal?.aborted) return;
     const focusInfo = captureFocusState();
     const prevModal = lastRenderedModal;
+    let drawer = state.tab === "gateway" && (state.gatewayConfigOpen ? "config" : state.gatewayToolsServerId || null);
+    const prevDrawer = lastRenderedDrawer;
+    const activeBeforeRender = root.activeElement || document.activeElement;
+    const previousShell = drawer || prevDrawer ? rootEl.querySelector(".mh-shell") : null;
+    if (drawer && !prevDrawer) drawerOpenerDesc = describeShellControl(previousShell, activeBeforeRender);
+    const drawerFocusDesc = drawer && prevDrawer
+      ? describeShellControl(previousShell, activeBeforeRender) : null;
     if (!prevModal && state.modal) {
       const active = root.activeElement || document.activeElement;
       modalOpenerDesc = describeShellControl(rootEl.querySelector(".mh-shell"), active);
@@ -1172,16 +1206,24 @@ export async function mount(root, api) {
     else if (state.tab === "autosync") bodyContent = renderAutoSyncTab(ctx);
     else bodyContent = renderProjectAndBackupsTab(ctx);
 
+    // A service can disappear in a probe response while its drawer is open.
+    if (drawer && !bodyContent.querySelector('[role="dialog"]')) drawer = null;
     const shell = el("div", { className: "mh-shell" }, [
       renderHeader(),
       renderTabs(),
       bodyContent,
     ]);
 
+    if (drawer) {
+      for (const child of shell.children) {
+        if (child !== bodyContent) child.setAttribute("inert", "");
+      }
+    }
     const modalEl = renderModal(ctx);
     if (modalEl) shell.setAttribute("inert", "");
     rootEl.replaceChildren(...(modalEl ? [shell, modalEl] : [shell]));
     lastRenderedModal = state.modal;
+    lastRenderedDrawer = drawer;
     for (const node of rootEl.querySelectorAll("[data-scroll-region]")) {
       const positions = node.closest(".mh-shell") ? panelScroll : modalScroll;
       const top = positions.get(node.getAttribute("data-scroll-region"));
@@ -1214,6 +1256,14 @@ export async function mount(root, api) {
         opener.focus({ preventScroll: true });
       }
     }
+    if (!state.modal && drawer) {
+      const dialog = rootEl.querySelector('[role="dialog"]');
+      const preserved = focusInfo && dialog?.contains(root.activeElement || document.activeElement);
+      if (!preserved) (findShellControl(dialog, drawerFocusDesc) || dialog)?.focus({ preventScroll: true });
+    } else if (!state.modal && prevDrawer && !drawer) {
+      (findShellControl(shell, drawerOpenerDesc) || shell.querySelector('[role="tab"]'))?.focus({ preventScroll: true });
+      drawerOpenerDesc = null;
+    }
     // On open or a step transition, place focus inside the dialog without stealing
     // a preserved editor/search caret on subsequent renders.
     if (modalEl && (!focusInfo || !(root.activeElement || document.activeElement)?.isConnected)) {
@@ -1227,7 +1277,7 @@ export async function mount(root, api) {
     if (disposed || api.signal.aborted) return;
     refreshRelativeSyncTime();
     if (pollInFlight || state.loading || state.syncing || state.gatewayBusy || state.gatewayConfigBusy ||
-        state.gatewayBusyIds?.size || state.modal || state.searchComposing || state.projectDirComposing) {
+        state.gatewayConfigOpen || state.gatewayToolsServerId || state.gatewayBusyIds?.size || state.modal || state.searchComposing || state.projectDirComposing) {
       return;
     }
     const { revision: knownRev, revisionEpoch: knownEpoch } = state.overview ?? {};
@@ -1235,6 +1285,7 @@ export async function mount(root, api) {
     pollInFlight = true;
     try {
       const res = await api.backend.invoke("overview/revision");
+      if (disposed || api.signal.aborted) return;
       if (res && typeof res.revision === "number" &&
           (res.revision !== knownRev || res.revisionEpoch !== knownEpoch)) {
         await refreshOverview(true);
@@ -1263,13 +1314,26 @@ export async function mount(root, api) {
       pollInFlight = false;
     }
   }, 2500);
-  api.signal.addEventListener("abort", () => { disposed = true; clearInterval(pollTimer); }, { once: true });
+  api.signal.addEventListener("abort", () => {
+    disposed = true;
+    state._gwDisposed = true;
+    if (state._gwCopiedTimer) {
+      clearTimeout(state._gwCopiedTimer);
+      state._gwCopiedTimer = null;
+    }
+    clearInterval(pollTimer);
+  }, { once: true });
 
   render();
   await refreshOverview(false);
 
   return () => {
     disposed = true;
+    state._gwDisposed = true;
+    if (state._gwCopiedTimer) {
+      clearTimeout(state._gwCopiedTimer);
+      state._gwCopiedTimer = null;
+    }
     clearInterval(pollTimer);
     clearToastTimers();
     stopAllOAuthPolling();

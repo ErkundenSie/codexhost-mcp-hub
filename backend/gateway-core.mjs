@@ -254,7 +254,7 @@ class StdioUpstreamWorker {
   resetIdleTimer() {
     this.#clearIdleTimer();
     if (this.inFlight > 0 || !this.child || this.status !== "running") return;
-    const sec = Number(this.getIdleSleepSeconds?.() ?? 300);
+    const sec = Number(this.getIdleSleepSeconds?.() ?? 900);
     if (!Number.isFinite(sec) || sec <= 0) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
@@ -267,7 +267,7 @@ class StdioUpstreamWorker {
 
   getIdleRemainingSec() {
     if (this.status !== "running" || !this.lastActivityAt) return null;
-    const sec = Number(this.getIdleSleepSeconds?.() ?? 300);
+    const sec = Number(this.getIdleSleepSeconds?.() ?? 900);
     if (!Number.isFinite(sec) || sec <= 0) return null;
     if (this.inFlight > 0) return sec;
     const elapsedSec = Math.floor((Date.now() - this.lastActivityAt) / 1000);
@@ -543,7 +543,7 @@ export class LocalMcpGateway {
     this.config = {
       enabled: false,
       port: 18766,
-      idleSleepSeconds: 300,
+      idleSleepSeconds: 900,
       routingMode: "per-server",
       endpointName: "mcp-sync-hub",
       token: "",
@@ -851,6 +851,12 @@ export class LocalMcpGateway {
         idleRemainingSec: worker?.getIdleRemainingSec() ?? null,
         memoryBytes,
         cachedToolCount: hasValidCache ? cached.tools.length : null,
+        cachedTools: hasValidCache
+          ? cached.tools.map((tool) => ({
+              name: String(tool?.name || ""),
+              description: String(tool?.description || ""),
+            }))
+          : [],
         probedAt: hasValidCache ? cached.probedAt : null,
         lastError: worker?.lastError || null,
       };

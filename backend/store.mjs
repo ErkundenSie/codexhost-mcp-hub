@@ -15,7 +15,7 @@ const GATEWAY_CATALOG_FILE = "gateway-catalog.json";
 const BACKUPS_DIR = "backups";
 
 export const DEFAULT_GATEWAY_PORT = 18766;
-export const DEFAULT_GATEWAY_IDLE_SLEEP_SEC = 300;
+export const DEFAULT_GATEWAY_IDLE_SLEEP_SEC = 900;
 export const DEFAULT_GATEWAY_ENDPOINT_NAME = "mcp-sync-hub";
 
 export function createDefaultGateway() {
@@ -42,7 +42,8 @@ export function normalizeGatewayConfig(raw) {
     isValidGatewayPort(parsedPort)
       ? parsedPort
       : DEFAULT_GATEWAY_PORT;
-  const parsedIdle = Number(raw.idleSleepSeconds);
+  const parsedIdle = raw.idleSleepSeconds == null || raw.idleSleepSeconds === ""
+    ? NaN : Number(raw.idleSleepSeconds);
   const idleSleepSeconds =
     Number.isFinite(parsedIdle) && parsedIdle >= 0 && parsedIdle <= 86400
       ? Math.round(parsedIdle)

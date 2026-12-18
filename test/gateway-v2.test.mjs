@@ -1,0 +1,372 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import http from "node:http";
+import { once } from "node:events";
+import { createDefaultGateway, normalizeGatewayConfig } from "../backend/store.mjs";
+import { GatewayDaemonClient } from "../backend/gateway-client.mjs";
+import { LocalMcpGateway } from "../backend/gateway-core.mjs";
+import { transportSignature } from "../shared/models.mjs";
+import { buildDaemonLaunchCommand } from "../shared/gateway-command.mjs";
+import { createTranslator } from "../shared/i18n.mjs";
+import { renderGatewayTab } from "../page/tabs/gateway.mjs";
+import { mount } from "../page/index.mjs";
+import { FixtureElement, installFixtureDom, findButton } from "./dom-fixture.mjs";
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function setup(t, invoke) {
+  installFixtureDom(t);
+  const upstream = { serverId: "s", slug: "echo", status: "running", cachedToolCount: 2,
+    cachedTools: [{ name: "Echo", description: "Find NEEDLE" }, { name: "empty", description: "" }] };
+  const overview = { revision: 1, revisionEpoch: "test", platform: "win32", dataDir: "C:/data/$home",
+    features: { gatewayEnabled: true }, targets: [], servers: [{ id: "s", name: "echo", enabled: true,
+      transport: { type: "stdio", command: "node" } }],
+    gateway: { ...createDefaultGateway(), enabled: true, token: "test-token", hostedServerIds: ["s"],
+      runtime: { listening: true, port: 18766, upstreams: [upstream] } } };
+  const state = { overview }; const calls = [], toasts = [];
+  const ctx = { state, t: createTranslator("en"), render() {}, showToast: (...args) => toasts.push(args),
+    api: { backend: { invoke: async (method, params) => {
+      calls.push({ method, params }); return invoke ? invoke(method, params, overview) : structuredClone(overview);
+    } } } };
+  const render = () => renderGatewayTab(ctx);
+  const open = async () => { await render().querySelector(".mh-gw-open-config-btn").fire("click"); return render(); };
+  return { state, overview, upstream, calls, toasts, ctx, render, open };
+}
+
+test("idle policy defaults to 900 and preserves disabled, historical and custom policies", () => {
+  assert.equal(createDefaultGateway().idleSleepSeconds, 900);
+  for (const value of [undefined, null, "", -1, NaN, Infinity, 86401])
+    assert.equal(normalizeGatewayConfig({ idleSleepSeconds: value }).idleSleepSeconds, 900);
+  for (const value of [0, 60, 300, 900, 3600, 120, 86400])
+    assert.equal(normalizeGatewayConfig({ idleSleepSeconds: value }).idleSleepSeconds, value);
+});
+for (const seconds of [60, 900, 3600, 120]) test(`drawer retains idle policy ${seconds} on save`, async t => {
+  const h = setup(t); h.overview.gateway.idleSleepSeconds = seconds;
+  await h.open(); const select = h.render().querySelector('[id="mh-gw-idle-select"]');
+  assert.equal(select.value, String(seconds));
+  assert.ok(select.children.some(n => n.value === String(seconds)));
+  const port = h.render().querySelector('[id="mh-gw-port-input"]'); port.value = "19000"; await port.fire("input");
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click"); await h.state._gwQueue;
+  assert.equal(h.calls[0].params.idleSleepSeconds, seconds);
+  assert.equal(h.calls[0].params.port, 19000);
+  assert.equal(h.state.gatewayConfigOpen, false);
+});
+test("invalid ports never write; cancel discards drafts; failed save retains draft", async t => {
+  const h = setup(t, () => { throw new Error("write failed"); }); await h.open();
+  for (const value of ["", "1023", "65536", "18766.5", "NaN"]) {
+    const input = h.render().querySelector('[id="mh-gw-port-input"]'); input.value = value; await input.fire("input");
+    await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  }
+  assert.equal(h.calls.length, 0); assert.equal(h.toasts.length, 5);
+  await findButton(h.render(), "Cancel").fire("click");
+  assert.equal(h.state.gatewayDrawerDraft, null); await h.open();
+  assert.equal(h.state.gatewayDrawerDraft.port, "18766");
+  h.state.gatewayDrawerDraft.port = "19000";
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click"); await h.state._gwQueue;
+  assert.equal(h.state.gatewayConfigOpen, true); assert.equal(h.state.gatewayDrawerDraft.port, "19000");
+});
+test("token rotation blocks save and scrim dismissal until response settles", async t => {
+  let resolve; const h = setup(t, () => new Promise(r => { resolve = r; })); await h.open();
+  await h.render().querySelector('[aria-expanded="false"]').fire("click");
+  assert.equal(h.calls.length, 0);
+  const confirm = h.render().querySelector(".mh-gw-token-confirm");
+  await confirm.querySelector(".mh-gw-btn-danger-solid").fire("click");
+  h.state.gatewayDrawerDraft.port = "19000";
+  assert.equal(h.render().querySelector(".mh-gw-save-config-btn").disabled, true);
+  await h.render().querySelector(".mh-gw-scrim").fire("click");
+  assert.equal(h.state.gatewayConfigOpen, true); assert.equal(h.calls.length, 1);
+  resolve(structuredClone(h.overview)); await tick(); assert.equal(h.state.gatewayBusy, false);
+});
+test("tools search matches descriptions case insensitively, renders empty states and serializes reprobes", async t => {
+  let resolve; const h = setup(t, () => new Promise(r => { resolve = r; }));
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  const search = h.render().querySelector(".mh-gw-tools-search-input");
+  assert.ok(search.getAttribute("aria-label")); search.value = " needle "; await search.fire("input");
+  assert.equal(h.render().querySelectorAll(".mh-gw-tool-card").length, 1);
+  search.value = "missing"; await search.fire("input"); assert.ok(h.render().querySelector(".mh-gw-empty"));
+  h.state.gatewayToolsQuery = "";
+  const button = h.render().querySelector(".mh-gw-dr-foot-actions").children[0];
+  await button.fire("click"); await button.fire("click");
+  assert.equal(h.calls.length, 1); assert.deepEqual(h.calls[0].params, { id: "s", force: true, sleepAfterProbe: true });
+  assert.equal(h.render().querySelector(".mh-gw-dr-foot-actions").children[0].disabled, true);
+  h.upstream.cachedTools = []; h.upstream.cachedToolCount = 0;
+  resolve({ overview: structuredClone(h.overview), toolCount: 0 }); await tick();
+  assert.ok(h.render().querySelector(".mh-gw-empty")); assert.equal(h.state.gatewayBusyIds.size, 0);
+});
+test("tools drawer excludes reprobing during sleep or configuration writes", async t => {
+  const h = setup(t); h.state.gatewayToolsServerId = "s";
+  for (const patch of [{ gatewayBusy: true }, { gatewayConfigBusy: true }, { gatewayBusyIds: new Set(["s"]) }]) {
+    Object.assign(h.state, { gatewayBusy: false, gatewayConfigBusy: false, gatewayBusyIds: new Set() }, patch);
+    assert.equal(h.render().querySelector(".mh-gw-dr-foot-actions").children[0].disabled, true);
+  }
+});
+test("unmanaged, disabled and offline services have safe action states and consistent filters", async t => {
+  const h = setup(t);
+  for (const change of [() => h.overview.gateway.hostedServerIds = [], () => { h.overview.gateway.hostedServerIds = ["s"]; h.overview.servers[0].enabled = false; }]) {
+    change();
+    const row = h.render().querySelector(".mh-gw-tr");
+    assert.equal(row.querySelector(".mh-gw-col-tools").textContent, "—");
+    assert.ok(row.querySelectorAll("button").filter(b => b.className.includes("mh-gw-btn")).every(b => b.disabled));
+  }
+  h.overview.servers[0].enabled = true; h.overview.gateway.runtime.listening = false;
+  h.state.gatewayFilter = "running"; assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 0);
+});
+test("draft launch commands quote shell expansions as literals for both hosts", async t => {
+  const h = setup(t); await h.open(); h.state.gatewayDrawerDraft.runtimeMode = "daemon";
+  h.state.gatewayDrawerDraft.daemonScriptPath = "C:/scripts/$(whoami)'x.mjs";
+  const expected = buildDaemonLaunchCommand(h.state.gatewayDrawerDraft.daemonScriptPath, h.overview.dataDir, "win32");
+  assert.equal(h.render().querySelector(".mh-gw-daemon-cmd").textContent, expected);
+  assert.ok(expected.includes("''"));
+  assert.ok(buildDaemonLaunchCommand("/tmp/$(whoami)'x", "/tmp/$HOME", "linux").includes("'\\''"));
+});
+
+test("daemon online/offline snapshots retain only matching cached tool metadata", async t => {
+  const server = { id: "s", name: "echo", enabled: true, transport: { type: "stdio", command: "node" } };
+  const tools = [{ name: "echo", description: "text", inputSchema: { secret: true } }];
+  let catalog = { s: { transportSig: transportSignature(server.transport), tools } };
+  const client = new GatewayDaemonClient({ loadCatalog: async () => catalog });
+  const cfg = { port: 18766, hostedServerIds: ["s"], token: "token" };
+  let snapshot = await client.getRuntimeSnapshot({ cfg, servers: [server], probeDaemon: false });
+  assert.deepEqual(snapshot.upstreams[0].cachedTools, [{ name: "echo", description: "text" }]);
+  catalog.s.transportSig = "stale";
+  snapshot = await client.getRuntimeSnapshot({ cfg, servers: [server], probeDaemon: false });
+  assert.deepEqual(snapshot.upstreams[0].cachedTools, []); assert.equal(snapshot.upstreams[0].cachedToolCount, null);
+  const gateway = new LocalMcpGateway({ loadCatalog: async () => catalog }); t.after(() => gateway.dispose());
+  await gateway.reconcile({ gatewayConfig: { enabled: false, hostedServerIds: ["s"] }, servers: [server] });
+  assert.equal(gateway.config.idleSleepSeconds, 900);
+  assert.deepEqual((await gateway.getRuntimeSnapshot()).upstreams[0].cachedTools, []);
+  const listener = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(req.url === "/health" ? { service: "mcp-sync-hub-gateway", runtimeKind: "daemon" }
+      : { listening: true, port: cfg.port, upstreams: [{ serverId: "s", cachedTools: tools.map(({ name, description }) => ({ name, description })) }] }));
+  });
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening"); cfg.port = listener.address().port;
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  snapshot = await client.getRuntimeSnapshot({ cfg, servers: [server] });
+  assert.equal(snapshot.daemonOnline, true); assert.equal(snapshot.upstreams[0].cachedTools[0].description, "text");
+});
+
+test("mounted drawers focus, trap Tab, restore opener on Escape and scrim, and clear copy timers on unmount", async t => {
+  const h = setup(t); const controller = new AbortController();
+  const root = new FixtureElement("root");
+  const timers = new Set();
+  t.mock.method(globalThis, "setInterval", () => ({})); t.mock.method(globalThis, "clearInterval", () => {});
+  t.mock.method(globalThis, "setTimeout", fn => { const timer = { fn }; timers.add(timer); return timer; });
+  t.mock.method(globalThis, "clearTimeout", timer => timers.delete(timer));
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: async () => {} } }, configurable: true });
+  t.after(() => { if (original) Object.defineProperty(globalThis, "navigator", original); else delete globalThis.navigator; });
+  const unmount = await mount(root, { signal: controller.signal, locale: "en",
+    onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async method => method === "gateway/runtime" ? h.overview.gateway.runtime : h.overview } });
+  t.after(() => { controller.abort(); unmount(); });
+  await findButton(root, "Local Gateway").fire("click"); await tick();
+  let opener = root.querySelector(".mh-gw-open-config-btn"); opener.focus(); await opener.fire("click");
+  let dialog = root.querySelector('[role="dialog"]'); assert.equal(document.activeElement, dialog);
+  assert.equal(root.querySelector(".mh-gw-main").getAttribute("inert"), "");
+  const tab = new Event("keydown", { cancelable: true }); Object.defineProperty(tab, "key", { value: "Tab" });
+  dialog.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled)").at(-1).focus();
+  window.dispatchEvent(tab); assert.equal(tab.defaultPrevented, true); assert.ok(dialog.contains(document.activeElement));
+  const mode = root.querySelector('[data-keep-focus="gateway-runtime-daemon"]');
+  mode.focus(); await mode.fire("click");
+  assert.equal(document.activeElement === root.querySelector('[data-keep-focus="gateway-runtime-daemon"]'), true);
+  const escape = () => { const event = new Event("keydown"); Object.defineProperty(event, "key", { value: "Escape" }); window.dispatchEvent(event); };
+  escape(); assert.equal(root.querySelector('[role="dialog"]'), null);
+  assert.equal(document.activeElement, root.querySelector(".mh-gw-open-config-btn"));
+  root.querySelector(".mh-gw-tools-btn").focus();
+  await root.querySelector(".mh-gw-tools-btn").fire("click"); assert.equal(document.activeElement, root.querySelector('[role="dialog"]'));
+  escape(); assert.equal(document.activeElement, root.querySelector(".mh-gw-tools-btn"));
+  root.querySelector(".mh-gw-open-config-btn").focus();
+  await root.querySelector(".mh-gw-open-config-btn").fire("click"); await root.querySelector(".mh-gw-scrim").fire("click");
+  assert.equal(document.activeElement, root.querySelector(".mh-gw-open-config-btn"));
+  await root.querySelector(".mh-gw-endpoint-chip").fire("click"); await tick();
+  assert.ok(timers.size); unmount(); assert.equal(timers.size, 0);
+});
+
+test("runtime refresh cannot overwrite an in-flight upstream sleep", async t => {
+  const pending = new Map();
+  const h = setup(t, method => new Promise(resolve => pending.set(method, resolve)));
+  await findButton(h.render(), createTranslator("en")("gatewayRefreshMem")).fire("click");
+  await h.render().querySelector(".mh-gw-row-actions").children[0].fire("click");
+  pending.get("gateway/runtime")({ listening: true, upstreams: [{ serverId: "s", status: "running" }] });
+  await tick(); assert.equal(h.state.gatewayRuntime, undefined);
+  const overview = structuredClone(h.overview); overview.revision++;
+  overview.gateway.runtime.upstreams[0].status = "sleeping";
+  pending.get("gateway/sleep")({ overview }); await tick();
+  assert.equal(h.state.gatewayRuntime.upstreams[0].status, "sleeping");
+});
+test("copy feedback never creates a timer after disposal; missing drawer service releases state", async t => {
+  const h = setup(t); let resolve;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: () => new Promise(r => { resolve = r; }) } }, configurable: true });
+  t.after(() => { if (original) Object.defineProperty(globalThis, "navigator", original); else delete globalThis.navigator; });
+  await h.render().querySelector(".mh-gw-endpoint-chip").fire("click");
+  h.state._gwDisposed = true; resolve(); await tick();
+  assert.equal(h.state._gwCopiedTimer, undefined);
+  h.state.gatewayToolsServerId = "deleted"; h.state.gatewayToolsQuery = "old";
+  assert.equal(h.render().querySelector('[role="dialog"]'), null);
+  assert.equal(h.state.gatewayToolsServerId, null); assert.equal(h.state.gatewayToolsQuery, "");
+});
+
+test("tools search respects IME composition, uses Clear search label, and prefixes names in unified mode", async t => {
+  let renders = 0;
+  const h = setup(t);
+  const origRender = h.render;
+  h.overview.gateway.routingMode = "unified";
+  const tab = () => renderGatewayTab({
+    state: h.state, t: createTranslator("en"),
+    render: () => { renders++; }, showToast: () => {},
+    refreshOverview: async () => {}, api: { backend: { invoke: async () => h.overview } },
+  });
+  await tab().querySelector(".mh-gw-tools-btn").fire("click");
+  const drawer = tab().querySelector(".mh-gw-tools-drawer");
+  assert.ok(drawer.textContent.includes("/mcp (echo__*)"));
+  assert.ok(drawer.textContent.includes("echo__Echo"));
+  const input = drawer.querySelector(".mh-gw-tools-search-input");
+  renders = 0;
+  await input.fire("compositionstart");
+  input.value = "cha";
+  await input.fire("input");
+  assert.equal(renders, 0, "IME composition must not trigger destructive re-render mid-input");
+  input.value = "查询";
+  await input.fire("compositionend");
+  assert.equal(renders, 1);
+  assert.equal(h.state.gatewayToolsQuery, "查询");
+  const clearBtn = tab().querySelector('[aria-label="Clear search"]');
+  assert.ok(clearBtn, "Clear search button must use distinct accessible label instead of Close");
+  await clearBtn.fire("click");
+  assert.equal(h.state.gatewayToolsQuery, "");
+  assert.equal(h.state.pendingFocusKey, "gateway-tools-search");
+  void origRender;
+});
+
+
+test("service header separates summary from filters and bulk actions in both locales", async t => {
+  const h = setup(t);
+  for (const locale of ["zh-CN", "en"]) {
+    h.ctx.t = createTranslator(locale);
+    const header = h.render().querySelector(".mh-gw-sec-bar");
+    assert.equal(header.children.length, 2);
+    const [heading, toolbar] = header.children;
+    assert.equal(heading.querySelector(".mh-gw-filter-pills"), null);
+    assert.equal(heading.querySelector(".mh-gw-count-badge"), null);
+    assert.equal(heading.querySelector(".mh-gw-hosted-summary").textContent,
+      locale === "zh-CN" ? "已托管 1 / 1" : "Hosted 1 / 1");
+    assert.equal(toolbar.className, "mh-gw-sec-toolbar");
+    assert.equal(toolbar.querySelectorAll(".mh-gw-fp").length, 4);
+    assert.equal(toolbar.querySelector(".mh-gw-sec-actions").querySelectorAll("button").length, 3);
+  }
+});
+test("unhosted filter selects effective unhosted services without misclassifying offline/error hosted services", async t => {
+  const h = setup(t);
+  h.overview.servers.push(
+    { id: "direct", name: "direct", enabled: true, transport: { type: "stdio", command: "node" } },
+    { id: "disabled", name: "disabled", enabled: false, transport: { type: "stdio", command: "node" } },
+    { id: "http", name: "http", enabled: true, transport: { type: "http", url: "https://example.invalid" } },
+    { id: "builtin", name: "builtin", enabled: true, isBuiltin: true, transport: { type: "stdio", command: "node" } });
+  h.overview.gateway.hostedServerIds.push("disabled");
+  const unhosted = () => h.render().querySelector('[data-keep-focus="gateway-filter-unhosted"]');
+  assert.equal(unhosted().textContent, "Unhosted2");
+  await unhosted().fire("click");
+  assert.equal(unhosted().getAttribute("aria-pressed"), "true");
+  assert.deepEqual(h.render().querySelectorAll(".mh-gw-srv-name").map(n => n.textContent), ["direct", "disabled"]);
+  h.upstream.status = "error";
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 2);
+  h.overview.gateway.runtime.listening = false;
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 2);
+  h.overview.gateway.enabled = false;
+  assert.equal(unhosted().textContent, "Unhosted3");
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 3);
+  h.overview.gateway.enabled = true; h.overview.gateway.hostedServerIds = ["s", "direct"];
+  h.overview.servers.find(s => s.id === "disabled").enabled = true;
+  h.overview.gateway.hostedServerIds.push("disabled");
+  assert.ok(h.render().querySelector(".mh-gw-empty-filter"));
+  await findButton(h.render(), "Show all").fire("click");
+  assert.equal(h.state.gatewayFilter, "all");
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 3);
+});
+test("empty service list keeps summary and refresh without redundant filter or bulk controls", t => {
+  const h = setup(t); h.overview.servers = [];
+  const header = h.render().querySelector(".mh-gw-sec-bar");
+  assert.equal(header.querySelector(".mh-gw-hosted-summary").textContent, "Hosted 0 / 0");
+  assert.equal(header.querySelector(".mh-gw-filter-pills"), null);
+  assert.equal(header.querySelector(".mh-gw-sec-actions").querySelectorAll("button").length, 1);
+});
+
+
+test("service header keeps 12px row spacing and trims only bottom padding in both stylesheet entries", async () => {
+  const css = await readFile(new URL("../page/style.css", import.meta.url));
+  const webCss = await readFile(new URL("../web/style.css", import.meta.url));
+  assert.ok(css.equals(webCss), "Page and web styles must remain byte-identical");
+  const source = css.toString("utf8");
+  const header = /^\.mh-gw-sec-bar\s*\{([^}]+)\}/m.exec(source)?.[1];
+  assert.ok(header, "Header spacing must be scoped to the service card");
+  assert.match(header, /\bpadding:\s*18px\s+20px\s+12px\s*;/);
+  assert.match(header, /\bgap:\s*12px(?:\s*;|\s*$)/);
+  const dark = /^\.mh-root\.is-dark \.mh-gw-sec-bar\s*\{([^}]+)\}/m.exec(source)?.[1] || "";
+  assert.doesNotMatch(dark, /\b(?:padding|gap)\s*:/, "Dark mode must share the same spacing");
+});
+
+
+test("unified tools search accepts the full displayed name and service prefix", async t => {
+  const h = setup(t); h.overview.gateway.routingMode = "unified";
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  for (const [query, count] of [["echo__echo", 1], ["ECHO__", 2], ["needle", 1], ["empty", 1]]) {
+    h.state.gatewayToolsQuery = query;
+    assert.equal(h.render().querySelectorAll(".mh-gw-tool-card").length, count, query);
+  }
+});
+for (const closeMode of ["scrim", "config", "removed"]) test(`IME state resets when tools drawer closes via ${closeMode}`, async t => {
+  const h = setup(t); let renders = 0; h.ctx.render = () => renders++;
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  await h.render().querySelector(".mh-gw-tools-search-input").fire("compositionstart");
+  assert.equal(h.state.gatewayToolsComposing, true);
+  if (closeMode === "scrim") await h.render().querySelector(".mh-gw-scrim").fire("click");
+  else if (closeMode === "config") await h.render().querySelector(".mh-gw-open-config-btn").fire("click");
+  else { h.state.gatewayToolsServerId = "missing"; h.render(); }
+  assert.equal(h.state.gatewayToolsComposing, false);
+  if (closeMode === "config") await h.render().querySelector(".mh-gw-scrim").fire("click");
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  const input = h.render().querySelector(".mh-gw-tools-search-input");
+  renders = 0; input.value = "empty"; await input.fire("input", { isComposing: false });
+  assert.equal(renders, 1); assert.equal(h.render().querySelectorAll(".mh-gw-tool-card").length, 1);
+});
+
+test("a late clipboard rejection after unmount cannot recreate toast timers", async t => {
+  const h = setup(t); const controller = new AbortController(); const root = new FixtureElement("root");
+  const timers = new Set(); let rejectCopy;
+  t.mock.method(globalThis, "setInterval", () => ({})); t.mock.method(globalThis, "clearInterval", () => {});
+  t.mock.method(globalThis, "setTimeout", fn => { const timer = { fn }; timers.add(timer); return timer; });
+  t.mock.method(globalThis, "clearTimeout", timer => timers.delete(timer));
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: () => new Promise((_, reject) => { rejectCopy = reject; }) } }, configurable: true });
+  t.after(() => { controller.abort(); if (original) Object.defineProperty(globalThis, "navigator", original); else delete globalThis.navigator; });
+  const unmount = await mount(root, { signal: controller.signal, locale: "en", onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async method => method === "gateway/runtime" ? h.overview.gateway.runtime : h.overview } });
+  t.after(unmount);
+  await findButton(root, "Local Gateway").fire("click"); await tick();
+  await root.querySelector(".mh-gw-endpoint-chip").fire("click");
+  unmount(); assert.equal(timers.size, 0);
+  rejectCopy(new Error("clipboard denied")); await tick(); assert.equal(timers.size, 0);
+});
+
+test("late overview response after unmount cannot restart OAuth polling or auth discovery", async t => {
+  const h = setup(t); const controller = new AbortController(); const root = new FixtureElement("root");
+  const intervals = new Set(); let resolveOverview; let overviewCalls = 0; let authProbes = 0;
+  t.mock.method(globalThis, "setInterval", (fn, delay) => { const timer = { fn, delay }; intervals.add(timer); return timer; });
+  t.mock.method(globalThis, "clearInterval", timer => intervals.delete(timer));
+  const unmount = await mount(root, { signal: controller.signal, locale: "en", onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async method => {
+      if (method === "overview/revision") return { revision: 2, revisionEpoch: "test" };
+      if (method === "oauth/probe-auth-hints") { authProbes++; return {}; }
+      if (method === "overview" && ++overviewCalls === 1) return h.overview;
+      return new Promise(resolve => { resolveOverview = resolve; });
+    } } });
+  t.after(() => { controller.abort(); unmount(); });
+  const pending = [...intervals].find(timer => timer.delay === 2500).fn(); await tick();
+  assert.equal(typeof resolveOverview, "function"); unmount(); assert.equal(intervals.size, 0);
+  const late = structuredClone(h.overview); late.revision = 2; late.features.oauthEnabled = true;
+  late.servers[0].needsAuthCheck = true; late.servers[0].oauthPending = { status: "pending" };
+  resolveOverview(late); await pending; await tick();
+  assert.equal(intervals.size, 0); assert.equal(authProbes, 0);
+});
