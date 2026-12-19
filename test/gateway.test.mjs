@@ -784,7 +784,7 @@ test("resolveDaemonScriptPath auto-detects absolute script path and supports cus
   const scriptFile = path.join(repoDir, "scripts", "gateway-daemon.mjs");
   const { mkdir } = await import("node:fs/promises");
   await mkdir(path.dirname(scriptFile), { recursive: true });
-  await writeFile(scriptFile, "// mock daemon\n", "utf8");
+  await writeFile(scriptFile, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n", "utf8");
 
   try {
     // 1. Auto-detection resolves existing checkout script to an absolute path
@@ -805,9 +805,20 @@ test("resolveDaemonScriptPath auto-detects absolute script path and supports cus
     assert.equal(missingRes.exists, false);
     assert.equal(missingRes.source, "custom");
 
-    // 4. Launch command quotes both script path and dataDir
-    const cmd = buildDaemonLaunchCommand(customDirRes.path, dir);
-    assert.equal(cmd, `node "${customDirRes.path}" --data-dir "${dir}"`);
+    // 4. Verify actual shell argv, not a double-quote style assumption. Windows CI
+    // uses RUNNER~1 short paths; quoting those as literals with single quotes is valid.
+    for (const dataDir of [dir, path.join(dir, "RUNNER~1"), path.join(dir, "with spaces"), path.join(dir, "literal $value 'quoted'")]) {
+      const cmd = buildDaemonLaunchCommand(customDirRes.path, dataDir);
+      const child = spawn(process.platform === "win32" ? "powershell.exe" : "/bin/sh",
+        process.platform === "win32" ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd] : ["-c", cmd],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", chunk => { stdout += chunk; });
+      child.stderr.on("data", chunk => { stderr += chunk; });
+      const [code] = await once(child, "close");
+      assert.equal(code, 0, stderr);
+      assert.deepEqual(JSON.parse(stdout), ["--data-dir", dataDir]);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

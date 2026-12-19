@@ -11,7 +11,7 @@ import { buildDaemonLaunchCommand } from "../shared/gateway-command.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 import { renderGatewayTab } from "../page/tabs/gateway.mjs";
 import { mount } from "../page/index.mjs";
-import { FixtureElement, installFixtureDom, findButton } from "./dom-fixture.mjs";
+import { FixtureElement, installFixtureDom, findButton, installTrackedUiTimeouts } from "./dom-fixture.mjs";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function setup(t, invoke) {
@@ -141,7 +141,10 @@ test("daemon online/offline snapshots retain only matching cached tool metadata"
       : { listening: true, port: cfg.port, upstreams: [{ serverId: "s", cachedTools: tools.map(({ name, description }) => ({ name, description })) }] }));
   });
   listener.listen(0, "127.0.0.1"); await once(listener, "listening"); cfg.port = listener.address().port;
-  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  t.after(async () => {
+    listener.closeAllConnections();
+    await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  });
   snapshot = await client.getRuntimeSnapshot({ cfg, servers: [server] });
   assert.equal(snapshot.daemonOnline, true); assert.equal(snapshot.upstreams[0].cachedTools[0].description, "text");
 });
@@ -149,10 +152,8 @@ test("daemon online/offline snapshots retain only matching cached tool metadata"
 test("mounted drawers focus, trap Tab, restore opener on Escape and scrim, and clear copy timers on unmount", async t => {
   const h = setup(t); const controller = new AbortController();
   const root = new FixtureElement("root");
-  const timers = new Set();
+  const timers = installTrackedUiTimeouts(t);
   t.mock.method(globalThis, "setInterval", () => ({})); t.mock.method(globalThis, "clearInterval", () => {});
-  t.mock.method(globalThis, "setTimeout", fn => { const timer = { fn }; timers.add(timer); return timer; });
-  t.mock.method(globalThis, "clearTimeout", timer => timers.delete(timer));
   const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: async () => {} } }, configurable: true });
   t.after(() => { if (original) Object.defineProperty(globalThis, "navigator", original); else delete globalThis.navigator; });
@@ -180,7 +181,12 @@ test("mounted drawers focus, trap Tab, restore opener on Escape and scrim, and c
   await root.querySelector(".mh-gw-open-config-btn").fire("click"); await root.querySelector(".mh-gw-scrim").fire("click");
   assert.equal(document.activeElement, root.querySelector(".mh-gw-open-config-btn"));
   await root.querySelector(".mh-gw-endpoint-chip").fire("click"); await tick();
-  assert.ok(timers.size); unmount(); assert.equal(timers.size, 0);
+  // A previous HTTP test may still schedule a native background timeout here.
+  const backgroundTimeout = setTimeout(() => {}, 30_000);
+  t.after(() => clearTimeout(backgroundTimeout));
+  backgroundTimeout.unref();
+  assert.equal(timers.size, 2, "Copy feedback and toast must both be tracked");
+  unmount(); assert.equal(timers.size, 0);
 });
 
 test("runtime refresh cannot overwrite an in-flight upstream sleep", async t => {
@@ -334,10 +340,8 @@ for (const closeMode of ["scrim", "config", "removed"]) test(`IME state resets w
 
 test("a late clipboard rejection after unmount cannot recreate toast timers", async t => {
   const h = setup(t); const controller = new AbortController(); const root = new FixtureElement("root");
-  const timers = new Set(); let rejectCopy;
+  const timers = installTrackedUiTimeouts(t); let rejectCopy;
   t.mock.method(globalThis, "setInterval", () => ({})); t.mock.method(globalThis, "clearInterval", () => {});
-  t.mock.method(globalThis, "setTimeout", fn => { const timer = { fn }; timers.add(timer); return timer; });
-  t.mock.method(globalThis, "clearTimeout", timer => timers.delete(timer));
   const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: () => new Promise((_, reject) => { rejectCopy = reject; }) } }, configurable: true });
   t.after(() => { controller.abort(); if (original) Object.defineProperty(globalThis, "navigator", original); else delete globalThis.navigator; });
@@ -369,4 +373,22 @@ test("late overview response after unmount cannot restart OAuth polling or auth 
   late.servers[0].needsAuthCheck = true; late.servers[0].oauthPending = { status: "pending" };
   resolveOverview(late); await pending; await tick();
   assert.equal(intervals.size, 0); assert.equal(authProbes, 0);
+});
+
+
+test("UI timeout tracker preserves native handles and does not count HTTP background timers as UI leaks", t => {
+  const timers = installTrackedUiTimeouts(t);
+  const background = setTimeout(() => {}, 30_000);
+  t.after(() => clearTimeout(background));
+  background.refresh().unref();
+  assert.equal(background.hasRef(), false);
+  assert.equal(timers.size, 0);
+  const copy = setTimeout(() => {}, 1800);
+  const toast = setTimeout(() => {}, 3800);
+  assert.equal(timers.size, 2);
+  clearTimeout(copy);
+  assert.equal(timers.size, 1, "An uncleared toast must still be detected");
+  assert.ok(timers.has(toast));
+  clearTimeout(toast);
+  assert.equal(timers.size, 0);
 });

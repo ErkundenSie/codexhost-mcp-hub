@@ -1,3 +1,5 @@
+import { setTimeout as nativeSetTimeout, clearTimeout as nativeClearTimeout } from "node:timers";
+
 /** Minimal DOM for native renderer regression tests; never shipped in the extension. */
 export class FixtureElement {
   children=[]; attrs=new Map(); listeners=new Map(); style={}; value=''; disabled=false;
@@ -29,3 +31,28 @@ export function installFixtureDom(t){
   }
 }
 export const findButton=(root,text)=>[...root.descendants()].find(n=>n.tag==='button'&&n.textContent===text);
+
+
+/** Track the page's 1.8s copy and 3.8s toast timeouts, not Node HTTP pool timers.
+ * Delegate to native timers so unrelated code retains Timeout.unref()/refresh().
+ */
+export function installTrackedUiTimeouts(t) {
+  const timers = new Set();
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    const timer = nativeSetTimeout(function (...values) {
+      timers.delete(timer);
+      callback.apply(this, values);
+    }, delay, ...args);
+    if (delay === 1800 || delay === 3800) timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", timer => {
+    timers.delete(timer);
+    nativeClearTimeout(timer);
+  });
+  t.after(() => {
+    for (const timer of timers) nativeClearTimeout(timer);
+    timers.clear();
+  });
+  return timers;
+}
