@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [v2.8.3] - 2026-12-19
+
+### 🎨 按钮排版与视觉居中精修
+- **修复 Windows 下按钮文字垂直偏下问题（`page/style.css`、`web/style.css`）**：为 `.mh-btn`、`.mh-gw-btn` 及其文本子元素补充 `text-box: trim-both cap alphabetic`，消除微软雅黑在 `line-height: 1` 下的文字下沉偏差，使图标与中英文文字严格垂直居中。
+- **统一中英文混排按钮字重**：将 `.mh-btn`、`.mh-header-actions .mh-btn` 与 `.mh-gw-btn` 统一为 `font-weight: 400`，避免 Windows 下 `Segoe UI`（英文如 `MCP`）与 `Microsoft YaHei`（中文）字重不一致。
+
 ## [v2.8.2] - 2026-12-19
 
 ### 🛠️ 多配置分组「更多」菜单修复
