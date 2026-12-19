@@ -15,6 +15,7 @@ import { createTranslator } from "../shared/i18n.mjs";
 import { acceptOverview, parseKvLines } from "../page/dom.mjs";
 import { mount } from "../page/index.mjs";
 import { renderTargetsTab } from "../page/tabs/targets.mjs";
+import { renderServersTab } from "../page/tabs/servers.mjs";
 import { FixtureElement, installFixtureDom } from "./dom-fixture.mjs";
 import { diffConfigServers, planConfigEditTarget } from "../backend/config-edit.mjs";
 import { OAuthManager } from "../backend/oauth.mjs";
@@ -1039,4 +1040,89 @@ test("Tab switch resets IME composing flags so revision polling keeps running, a
   await startClick;
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(windowOpened, 0);
+});
+
+test("Expanded multi-config group keeps parent and first child More menus and checked highlights isolated", async t => {
+  installFixtureDom(t);
+  const v1 = {
+    id: "gh-1",
+    name: "github",
+    alias: "Codex/Antigravity",
+    enabled: true,
+    transport: { type: "http", url: "https://api.githubcopilot.com/mcp/" },
+    targets: ["codex"],
+    targetStatuses: { codex: "pending-update" },
+  };
+  const v2 = {
+    id: "gh-2",
+    name: "github",
+    alias: "Codex",
+    enabled: true,
+    transport: { type: "http", url: "https://api.githubcopilot.com/mcp/" },
+    targets: ["codex"],
+    targetStatuses: { codex: "synced" },
+  };
+  const state = {
+    overview: { features: { oauthEnabled: true }, servers: [v1, v2] },
+    selectedServerIds: new Set(),
+    expandedGroups: new Set(["github"]),
+    statusFilter: "all",
+    transportFilter: "all",
+    search: "",
+    probes: {},
+    probingIds: new Set(),
+    applyingServerIds: new Set(),
+    oauthPendingById: {},
+    openMoreId: null,
+  };
+  let tree;
+  const ctx = {
+    state,
+    t: createTranslator("zh-CN"),
+    managedTargets: () => [{ id: "codex", name: "Codex", shortName: "Codex" }],
+    render: () => { tree = renderServersTab(ctx); },
+    probeServer: () => {},
+    openOAuthConfirmModal: () => {},
+    openServerEditor: () => {},
+    openCloneServerModal: () => {},
+    applySingleServer: () => {},
+    revertSingleServer: () => {},
+    copyServerJson: () => {},
+  };
+  ctx.render();
+
+  const rows = tree.querySelectorAll(".mh-server-row");
+  assert.equal(rows.length, 3, "parent group row + 2 child variant rows");
+  assert.ok(rows[0].classList.contains("is-group"));
+  assert.ok(rows[1].classList.contains("is-child"));
+  assert.ok(rows[2].classList.contains("is-child"));
+
+  // Clicking first child's More button must open ONLY the first child's menu, not the parent group's menu.
+  await rows[1].querySelector(".mh-more-trigger").fire("click");
+  let updatedRows = tree.querySelectorAll(".mh-server-row");
+  assert.equal(tree.querySelectorAll(".mh-more-menu").length, 1);
+  assert.equal(updatedRows[0].querySelector(".mh-more-menu"), null);
+  assert.equal(updatedRows[0].querySelector(".mh-more-trigger").getAttribute("aria-expanded"), "false");
+  assert.ok(updatedRows[1].querySelector(".mh-more-menu"));
+  assert.equal(updatedRows[1].querySelector(".mh-more-trigger").getAttribute("aria-expanded"), "true");
+
+  // Clicking parent group's More button must open ONLY the parent group's menu, not the first child's menu.
+  await updatedRows[0].querySelector(".mh-more-trigger").fire("click");
+  updatedRows = tree.querySelectorAll(".mh-server-row");
+  assert.equal(tree.querySelectorAll(".mh-more-menu").length, 1);
+  assert.ok(updatedRows[0].querySelector(".mh-more-menu"));
+  assert.equal(updatedRows[0].querySelector(".mh-more-trigger").getAttribute("aria-expanded"), "true");
+  assert.equal(updatedRows[1].querySelector(".mh-more-menu"), null);
+  assert.equal(updatedRows[1].querySelector(".mh-more-trigger").getAttribute("aria-expanded"), "false");
+
+  // Selecting only the first child must not mark the parent group row as checked until all variants are selected.
+  state.selectedServerIds.add("gh-1");
+  ctx.render();
+  updatedRows = tree.querySelectorAll(".mh-server-row");
+  assert.equal(updatedRows[0].classList.contains("is-checked"), false);
+  assert.equal(updatedRows[1].classList.contains("is-checked"), true);
+  state.selectedServerIds.add("gh-2");
+  ctx.render();
+  updatedRows = tree.querySelectorAll(".mh-server-row");
+  assert.equal(updatedRows[0].classList.contains("is-checked"), true);
 });

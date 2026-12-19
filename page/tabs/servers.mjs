@@ -151,8 +151,8 @@ export function renderServersTab(ctx) {
       el("button", { className: "mh-btn-link mh-batch-deselect", text: t("batchClearSelection"), onClick: () => { state.selectedServerIds.clear(); render(); } }),
     ])]) : null;
 
-  function moreMenu(s, showTest = false) {
-    const open = state.openMoreId === s.id;
+  function moreMenu(s, showTest = false, menuKey = s.id, triggerLabel = s.name) {
+    const open = state.openMoreId === menuKey;
     const item = (key, glyph, action, danger = false) => el("button", { className: `mh-more-item ${danger ? "is-danger" : ""}`, role: "menuitem",
       onClick: () => { state.openMoreId = null; action(); } }, [icon(glyph), el("span", { text: t(key) })]);
     const isUrl = s.transport?.type !== "stdio";
@@ -167,8 +167,8 @@ export function renderServersTab(ctx) {
       el("div", { className: "mh-more-sep", role: "separator" }),
       item("deleteConfig", "trash", () => { state.modal = { type: "confirm-delete", server: s }; render(); }, true),
     ]) : null;
-    const trigger = el("button", { className: `mh-btn mh-more-trigger ${open ? "is-active" : ""}`, text: "···", "aria-label": `${t("moreActions")} · ${s.name}`,
-      "aria-expanded": String(open), "aria-haspopup": "menu", onClick: e => { e.stopPropagation(); state.openMoreId = open ? null : s.id; render(); } });
+    const trigger = el("button", { className: `mh-btn mh-more-trigger ${open ? "is-active" : ""}`, text: "···", "aria-label": `${t("moreActions")} · ${triggerLabel}`,
+      "aria-expanded": String(open), "aria-haspopup": "menu", onClick: e => { e.stopPropagation(); state.openMoreId = open ? null : menuKey; render(); } });
     if (menu) window.requestAnimationFrame?.(() => {
       if (!menu.isConnected) return;
       const rect = trigger.getBoundingClientRect();
@@ -231,7 +231,8 @@ export function renderServersTab(ctx) {
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
     const description = grouped ? t("groupDescription") : s.description || transportPreview;
     const descriptionTip = transportPreview && transportPreview !== description ? `${description}\n${transportPreview}` : description;
-    return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${isLastChild ? "is-child-last" : ""} ${grouped ? "is-group" : ""} ${state.selectedServerIds.has(s.id) ? "is-checked" : ""}`, role: "row" }, [
+    const isChecked = grouped ? variants.every(v => state.selectedServerIds.has(v.id)) : state.selectedServerIds.has(s.id);
+    return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${isLastChild ? "is-child-last" : ""} ${grouped ? "is-group" : ""} ${isChecked ? "is-checked" : ""}`, role: "row" }, [
       el("div", { className: "mh-cell-check", role: "cell" }, [checkbox(grouped ? variants : [s], s.alias || s.name)]),
       el("div", { className: "mh-cell-name", role: "cell" }, [
         !child ? el("span", { className: "mh-avatar", text: s.name.toLowerCase().includes("ssh") ? ">" : s.name.charAt(0).toUpperCase() }) : null,
@@ -328,7 +329,7 @@ export function renderServersTab(ctx) {
           () => login ? openOAuthConfirmModal(s) : changes.hasChanges ? void applySingleServer(s) : void probeServer(s),
           { className: login ? "mh-btn-warning" : "", busy, glyph: login || pending || changes.hasChanges ? null : "test" }),
         !grouped ? button(t("btnEdit"), () => openServerEditor(s), { glyph: "edit" }) : null,
-        moreMenu(s, !grouped && (login || Boolean(pending) || changes.hasChanges)),
+        moreMenu(s, !grouped && (login || Boolean(pending) || changes.hasChanges), grouped ? `\0group:${s.name}` : s.id, name),
       ]),
       pending ? el("div", { className: "mh-oauth-wait-bar" }, [
         el("div", { className: "mh-oauth-wait-copy" }, [
