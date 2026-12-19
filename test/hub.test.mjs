@@ -370,6 +370,7 @@ test("manifest.json conforms to codexhost manifestVersion 2 contract and assets 
   assert.ok(icon.subarray(0, 8).equals(pngSig), "icon.png must have valid PNG signature");
   assert.ok(icon.length <= 128 * 1024, "icon.png must be <= 128 KiB");
 
+  assert.ok(Array.isArray(manifest.screenshots) && manifest.screenshots.length <= 4, "screenshots must have <= 4 items");
   for (const s of manifest.screenshots) {
     const buf = await readFile(path.join(rootDir, s));
     assert.ok(buf.subarray(0, 8).equals(pngSig), `${s} must have valid PNG signature`);

@@ -26,8 +26,7 @@
     "assets/preview.png",
     "assets/preview-gateway.png",
     "assets/preview-targets.png",
-    "assets/preview-autosync.png",
-    "assets/preview-project.png"
+    "assets/preview-autosync.png"
   ],
   "settingsSchema": [
     {
