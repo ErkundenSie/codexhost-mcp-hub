@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [v2.8.1] - 2026-12-19
+
+### 🛠️ 本地网关、后台任务与配置解析稳定性修复
+- **本地网关进程生命周期加固（`backend/gateway-core.mjs`）**：修复探测工具失败时未回收专为探测冷启动的上游子进程的问题；同时避免覆盖启动失败状态（`error` / `lastError`），并消除与并发启动/在途调用之间的竞态休眠。
+- **OAuth 自动刷新容错与销毁守卫（`backend/oauth.mjs`、`page/index.mjs`）**：捕获自动刷新读盘失败异常以防止未处理 Promise 拒绝，补充 `dispose()` 后的异步刷新与定时器重启守卫；`startOAuthLogin` 在页面已卸载或信号已中止时不再弹出浏览器窗口。
+- **配置编辑、JSONC 与特殊键名修复（`backend/config-edit.mjs`、`backend/adapters.mjs`、`backend/index.mjs`、`backend/target-paths.mjs`）**：
+  - `diffConfigServers` 与 `planConfigEditTarget` 仅读取自有属性，防止 `constructor` / `toString` / `__proto__` 等特殊 MCP 名称误命中原型属性；
+  - JSONC 块注释改为空白替换，防止删除块注释后将相邻 token 错误拼接；
+  - 统一原生配置编辑、Auto-Sync 与导入的同名变体自动别名逻辑，引入幂等 `normalizeServerAlias` 严格约束 64 字符上限、去首尾空白并避免截断碰撞，且为无别名旧卡回填唯一别名；
+  - 删除自定义 AI 目标时同步清理 `gatewayMembersByTarget` 残留映射；`~` 路径展开改用回调避免 `$` 替换模式误展开。
+- **HTTP 探测请求头合并修复（`backend/probe.mjs`）**：改用 `Headers` 大小写不敏感构建与复用请求头，避免不同大小写 `Authorization` / `Content-Type` 重复拼接导致鉴权或 SSE 回退失败。
+- **界面交互与元数据修复（`page/index.mjs`、`page/modals.mjs`、`page/tabs/gateway.mjs`、`page/tabs/targets.mjs`、`manifest.json`）**：
+  - 修复切换标签页及关闭/切换网关配置抽屉时中文输入法组合态（IME）残留导致轮询与筛选停滞的问题；
+  - 原生配置编辑器弹窗补判 `supportsJsonc` 显示为 `JSONC`；AI 配置页关闭 MCP 时排除已停用目标；
+  - 限制 `manifest.json` 预览图为 4 张并统一头部按钮字重。
+
+### ✅ 测试与 CI 矩阵加固
+- 修复 Windows 短路径（`RUNNER~1`）命令引号测试与 Linux 下全局定时器 mock 干扰 HTTP 连接池句柄的问题，新增 18 项回归用例，全套自动化测试扩展至 **230 项全部通过**（Windows / Ubuntu × Node 22 / 24）。
+
 ## [v2.8.0] - 2026-12-19
 
 ### ✨ 本地 MCP 网关（多 AI 共用本地 stdio 进程）

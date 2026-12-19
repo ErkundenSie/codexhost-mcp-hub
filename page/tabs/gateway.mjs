@@ -126,6 +126,7 @@ export function renderGatewayTab(ctx) {
     state.gatewayConfigOpen = true;
     state.gatewayConfirmRotate = false;
     state.gatewayShowScriptInput = false;
+    state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = {
       runtimeMode,
       routingMode,
@@ -141,6 +142,7 @@ export function renderGatewayTab(ctx) {
     state.gatewayConfigOpen = false;
     state.gatewayConfirmRotate = false;
     state.gatewayShowScriptInput = false;
+    state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = null;
     render();
   }
@@ -148,6 +150,7 @@ export function renderGatewayTab(ctx) {
   function openToolsDrawer(serverId) {
     state.gatewayConfigOpen = false;
     state.gatewayConfirmRotate = false;
+    state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = null;
     state.gatewayToolsServerId = serverId;
     state.gatewayToolsQuery = "";
@@ -181,6 +184,7 @@ export function renderGatewayTab(ctx) {
               state.gatewayConfigOpen = false;
               state.gatewayConfirmRotate = false;
               state.gatewayShowScriptInput = false;
+              state.gatewayScriptComposing = false;
               state.gatewayDrawerDraft = null;
             }
             showToast(
@@ -1108,6 +1112,7 @@ export function renderGatewayTab(ctx) {
                     "data-keep-focus": "gateway-runtime-builtin",
                     onClick: () => {
                       draft.runtimeMode = "builtin";
+                      state.gatewayScriptComposing = false;
                       render();
                     },
                   },
@@ -1193,6 +1198,7 @@ export function renderGatewayTab(ctx) {
                         className: "mh-gw-link-btn",
                         onClick: () => {
                           state.gatewayShowScriptInput = !showScriptEditor;
+                          if (!state.gatewayShowScriptInput) state.gatewayScriptComposing = false;
                           render();
                         },
                       },

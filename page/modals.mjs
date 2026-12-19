@@ -1378,7 +1378,7 @@ export function renderModal(ctx) {
     ];
   } else if (m.type === "edit-config") {
     const fmtLabel =
-      m.format === "codex-toml" ? "TOML" : m.format?.endsWith("-yaml") ? "YAML" : /vscode|zed|jsonc/.test(m.format || "") ? "JSONC" : "JSON";
+      m.format === "codex-toml" ? "TOML" : m.format?.endsWith("-yaml") ? "YAML" : m.supportsJsonc || /vscode|zed|jsonc/.test(m.format || "") ? "JSONC" : "JSON";
     title = t("nativeEditorTitle");
     const editError = (res) => res.code === "CONFIG_CONFLICT" ? t("configEditConflict")
       : res.code === "CONFIG_PROTECTED" ? t("configEditProtected") : res.error;

@@ -157,7 +157,7 @@ export function renderTargetsTab(ctx) {
   const tg = selected;
   const managementEnabled = tg.managementEnabled ?? tg.enabled;
   const editing = state.editingTargetPathId === tg.id;
-  const managedIds = new Set(detected.map(x => x.id));
+  const managedIds = new Set((ctx.managedTargets ? ctx.managedTargets() : targets.filter(x => x.enabled)).map(x => x.id));
   const hubServers = (state.overview?.servers ?? [])
     .filter(s => !s.isBuiltin)
     .sort((a, b) => a.name.localeCompare(b.name) || (a.alias || "").localeCompare(b.alias || ""));

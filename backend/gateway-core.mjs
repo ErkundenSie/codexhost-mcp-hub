@@ -772,40 +772,43 @@ export class LocalMcpGateway {
     }
 
     const promise = (async () => {
-      const wasRunning = worker.status === "running";
+      const wasActive = worker.status === "running" || worker.status === "starting" || worker.inFlight > 0;
       const callsBeforeProbe = worker.callCount;
       const allTools = [];
       const deadline = Date.now() + 25_000;
       let cursor = undefined;
-      for (let page = 0; page < 10; page++) {
-        if (Date.now() >= deadline) throw new Error("Upstream tool discovery timed out");
-        const res = await worker.request(
-          "tools/list",
-          cursor ? { cursor } : {},
-          { timeoutMs: Math.min(DEFAULT_INIT_TIMEOUT_MS, deadline - Date.now()), countCall: false },
-        );
-        const batch = Array.isArray(res?.tools) ? res.tools : [];
-        for (const tool of batch) {
-          if (tool && typeof tool.name === "string" && tool.name.trim()) {
-            allTools.push(tool);
+      try {
+        for (let page = 0; page < 10; page++) {
+          if (Date.now() >= deadline) throw new Error("Upstream tool discovery timed out");
+          const res = await worker.request(
+            "tools/list",
+            cursor ? { cursor } : {},
+            { timeoutMs: Math.min(DEFAULT_INIT_TIMEOUT_MS, deadline - Date.now()), countCall: false },
+          );
+          const batch = Array.isArray(res?.tools) ? res.tools : [];
+          for (const tool of batch) {
+            if (tool && typeof tool.name === "string" && tool.name.trim()) {
+              allTools.push(tool);
+            }
           }
+          cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined;
+          if (!cursor) break;
         }
-        cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined;
-        if (!cursor) break;
+        if (cursor) throw new Error("Upstream tool catalog exceeds the page limit");
+      } finally {
+        // A failed discovery must also release a live worker started just for probing.
+        // Never overwrite a startup error state or interrupt an active process/new transport.
+        if (sleepAfterProbe && !wasActive && worker.child && worker.inFlight === 0 &&
+            worker.callCount === callsBeforeProbe && worker.transportSig === sig) {
+          await worker.sleep();
+        }
       }
-      if (cursor) throw new Error("Upstream tool catalog exceeds the page limit");
 
       const entry = {
         transportSig: sig,
         tools: allTools,
         probedAt: new Date().toISOString(),
       };
-      if (this.disposed || this.workers.get(serverId) !== worker || worker.transportSig !== sig) {
-        throw new Error("Upstream configuration changed during probe");
-      }
-      if (sleepAfterProbe && !wasRunning && worker.inFlight === 0 && worker.callCount === callsBeforeProbe) {
-        await worker.sleep();
-      }
       if (this.disposed || !this.listening || this.workers.get(serverId) !== worker || worker.transportSig !== sig) {
         throw new Error("Upstream configuration changed during probe");
       }

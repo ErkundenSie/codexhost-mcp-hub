@@ -1057,6 +1057,7 @@ export class OAuthManager {
     }
     const refreshed = [];
     for (const item of due) {
+      if (this._disposed) break;
       try {
         const res = await this.refreshTokenWithDetails(item.serverUrl, timeoutMs, item.serverId);
         refreshed.push(res);
@@ -1073,14 +1074,15 @@ export class OAuthManager {
     timeoutMs = 6000,
     onRefreshed = null,
   } = {}) {
-    if (this._autoRefreshTimer) return;
+    if (this._disposed || this._autoRefreshTimer) return;
     const tick = async () => {
-      if (this._autoRefreshRunning) return;
+      if (this._disposed || this._autoRefreshRunning) return;
       this._autoRefreshRunning = true;
       try {
         const refreshed = await this.refreshDueTokens({ thresholdMs, timeoutMs });
-        if (onRefreshed && refreshed.length > 0) {
+        if (!this._disposed && onRefreshed && refreshed.length > 0) {
           for (const item of refreshed) {
+            if (this._disposed) break;
             try {
               await onRefreshed(item);
             } catch {
@@ -1088,6 +1090,9 @@ export class OAuthManager {
             }
           }
         }
+      } catch {
+        // Token loading can fail before per-server refresh error handling runs.
+        // Keep fire-and-forget startup/interval ticks from rejecting globally.
       } finally {
         this._autoRefreshRunning = false;
       }

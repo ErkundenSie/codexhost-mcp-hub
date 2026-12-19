@@ -338,6 +338,18 @@ for (const closeMode of ["scrim", "config", "removed"]) test(`IME state resets w
   assert.equal(renders, 1); assert.equal(h.render().querySelectorAll(".mh-gw-tool-card").length, 1);
 });
 
+for (const closeMode of ["scrim", "cancel", "builtin"]) test(`IME state resets when config drawer closes or hides script input via ${closeMode}`, async t => {
+  const h = setup(t);
+  await h.render().querySelector(".mh-gw-open-config-btn").fire("click");
+  await h.render().querySelector('[data-keep-focus="gateway-runtime-daemon"]').fire("click");
+  await h.render().querySelector('[data-keep-focus="gateway-script-path"]').fire("compositionstart");
+  assert.equal(h.state.gatewayScriptComposing, true);
+  if (closeMode === "scrim") await h.render().querySelector(".mh-gw-scrim").fire("click");
+  else if (closeMode === "cancel") await findButton(h.render(), "Cancel").fire("click");
+  else await h.render().querySelector('[data-keep-focus="gateway-runtime-builtin"]').fire("click");
+  assert.equal(h.state.gatewayScriptComposing, false);
+});
+
 test("a late clipboard rejection after unmount cannot recreate toast timers", async t => {
   const h = setup(t); const controller = new AbortController(); const root = new FixtureElement("root");
   const timers = installTrackedUiTimeouts(t); let rejectCopy;

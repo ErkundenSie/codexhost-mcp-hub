@@ -113,6 +113,7 @@ export async function mount(root, api) {
         state.gatewayConfigOpen = false;
         state.gatewayConfirmRotate = false;
         state.gatewayShowScriptInput = false;
+        state.gatewayScriptComposing = false;
         state.gatewayDrawerDraft = null;
         render();
       } else if (state.gatewayToolsServerId) {
@@ -658,6 +659,7 @@ export async function mount(root, api) {
     render();
     try {
       const res = await api.backend.invoke("oauth/start", { id: server.id });
+      if (disposed || api.signal.aborted) return;
       if (res && res.ok === false) {
         if (res.code === "OAUTH_NO_DCR") {
           let fallbackOrigin = "";
@@ -1023,9 +1025,12 @@ export async function mount(root, api) {
               "aria-selected": String(state.tab === id),
               onClick: () => {
                 if (state.tab !== id) {
+                  state.searchComposing = false;
+                  state.projectDirComposing = false;
                   state.gatewayConfigOpen = false;
                   state.gatewayConfirmRotate = false;
                   state.gatewayShowScriptInput = false;
+                  state.gatewayScriptComposing = false;
                   state.gatewayDrawerDraft = null;
                   state.gatewayToolsServerId = null;
                   state.gatewayToolsQuery = "";

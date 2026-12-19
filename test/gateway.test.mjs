@@ -204,6 +204,92 @@ async function postRpc(url, token, body, sessionId = null) {
   };
 }
 
+test("failed gateway discovery sleeps a cold worker but preserves a previously running worker", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-probe-failure-"));
+  const gw = new LocalMcpGateway();
+  try {
+    const { scriptPath } = await writeMockStdioMcpScript(dir, "failure");
+    const source = await readFile(scriptPath, "utf8");
+    await writeFile(scriptPath, source.replace('if (msg.method === "tools/list") {',
+      'if (msg.method === "tools/list") { return send({ error: { code: -32603, message: "catalog failed" } });'));
+    const server = { id: "failure", name: "failure", enabled: true,
+      transport: { type: "stdio", command: process.execPath, args: [scriptPath] } };
+    await gw.reconcile({ gatewayConfig: { enabled: true, token: generateGatewayToken(),
+      port: await getFreePort(), idleSleepSeconds: 0, hostedServerIds: [server.id] }, servers: [server] });
+    await assert.rejects(gw.probeUpstreamTools(server.id, { force: true, sleepAfterProbe: true }), /catalog failed/);
+    let runtime = await gw.getRuntimeSnapshot();
+    assert.equal(runtime.upstreams[0].status, "sleeping");
+    assert.equal(runtime.upstreams[0].pid, null);
+    assert.equal(gw.catalog[server.id], undefined);
+    const worker = gw.workers.get(server.id);
+    await worker.ensureStarted();
+    await assert.rejects(gw.probeUpstreamTools(server.id, { force: true, sleepAfterProbe: true }), /catalog failed/);
+    runtime = await gw.getRuntimeSnapshot();
+    assert.equal(runtime.upstreams[0].status, "running");
+  } finally {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("failed gateway startup preserves error status during sleepAfterProbe and never sleeps a concurrently starting call", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-probe-startup-err-"));
+  const gw = new LocalMcpGateway();
+  try {
+    const broken = {
+      id: "broken",
+      name: "broken",
+      enabled: true,
+      transport: { type: "stdio", command: path.join(dir, "does-not-exist-bin"), args: [] },
+    };
+    const { scriptPath } = await writeMockStdioMcpScript(dir, "slow");
+    const slowSrc = await readFile(scriptPath, "utf8");
+    await writeFile(
+      scriptPath,
+      slowSrc.replace(
+        'if (msg.method === "initialize") {',
+        'if (msg.method === "initialize") { return setTimeout(() => { send({ result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1.0.0" } } }); }, 150); } if (false) {',
+      ),
+    );
+    const slow = {
+      id: "slow",
+      name: "slow",
+      enabled: true,
+      transport: { type: "stdio", command: process.execPath, args: [scriptPath] },
+    };
+    await gw.reconcile({
+      gatewayConfig: {
+        enabled: true,
+        token: generateGatewayToken(),
+        port: await getFreePort(),
+        idleSleepSeconds: 0,
+        hostedServerIds: [broken.id, slow.id],
+      },
+      servers: [broken, slow],
+    });
+
+    await assert.rejects(gw.probeUpstreamTools(broken.id, { force: true, sleepAfterProbe: true }));
+    let runtime = await gw.getRuntimeSnapshot();
+    const brokenSnap = runtime.upstreams.find((u) => u.serverId === broken.id);
+    assert.equal(brokenSnap.status, "error");
+    assert.ok(brokenSnap.lastError);
+
+    // Start a real tools/call so worker enters "starting" with callCount already incremented,
+    // then immediately trigger sleepAfterProbe discovery; probe must not sleep the live worker.
+    const slowWorker = gw.workers.get(slow.id);
+    const callPromise = slowWorker.request("tools/call", { name: "echo", arguments: { text: "hi" } }, { countCall: true });
+    assert.equal(slowWorker.status, "starting");
+    const probePromise = gw.probeUpstreamTools(slow.id, { force: true, sleepAfterProbe: true });
+    await Promise.all([callPromise, probePromise]);
+    runtime = await gw.getRuntimeSnapshot();
+    const slowSnap = runtime.upstreams.find((u) => u.serverId === slow.id);
+    assert.equal(slowSnap.status, "running");
+  } finally {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("LocalMcpGateway serves initialize & cached tools/list with 0 spawns, shares 1 child across concurrent calls, and idles to 0 MB", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-unit-"));
   let savedCatalog = {};

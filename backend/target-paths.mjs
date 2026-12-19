@@ -36,7 +36,7 @@ export function createTargetPathResolver({
   const envValue = (key) => env[platform === "win32" ? key.toUpperCase() : key];
 
   function directory(value) {
-    const expanded = String(value).trim().replace(/^~(?=[/\\]|$)/, home)
+    const expanded = String(value).trim().replace(/^~(?=[/\\]|$)/, () => home)
       .replace(/%USERPROFILE%|%HOME%|\$\{HOME\}|\$HOME(?=[/\\]|$)/gi, () => home);
     if (!expanded || !path.isAbsolute(expanded) || /[\0\r\n]/.test(expanded) || /%[^%]+%|\$\{/.test(expanded)) {
       throw new Error("Configuration directory must be an absolute path; override the target path in AI Config.");

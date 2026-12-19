@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createHubController } from "../backend/index.mjs";
-import { applyTargetMutations, getBuiltinTargets, parseTargetConfigText, readTargetConfig } from "../backend/adapters.mjs";
+import { applyTargetMutations, getBuiltinTargets, parseJsonc, parseTargetConfigText, readTargetConfig } from "../backend/adapters.mjs";
 import { parseDshCordisMcpServers, updateDshCordisYaml } from "../backend/dsh-yaml.mjs";
 import { parseHermesMcpServers, updateHermesYaml } from "../backend/hermes-yaml.mjs";
 import { HubStore } from "../backend/store.mjs";
@@ -16,6 +16,55 @@ import { acceptOverview, parseKvLines } from "../page/dom.mjs";
 import { mount } from "../page/index.mjs";
 import { renderTargetsTab } from "../page/tabs/targets.mjs";
 import { FixtureElement, installFixtureDom } from "./dom-fixture.mjs";
+import { diffConfigServers, planConfigEditTarget } from "../backend/config-edit.mjs";
+import { OAuthManager } from "../backend/oauth.mjs";
+import { probeMcpServer } from "../backend/probe.mjs";
+import { renderModal } from "../page/modals.mjs";
+import http from "node:http";
+import { spawnSync } from "node:child_process";
+
+test("JSONC block comments separate tokens rather than joining invalid values", () => {
+  for (const value of ['1/* comment */2', 'tr/**/ue', '-/**/1', '1e/**/2']) {
+    assert.throws(() => parseJsonc(`{"value":${value}}`), SyntaxError, value);
+  }
+  assert.deepEqual(parseJsonc('{"value"/* key */:/* value */12,/* trailing */}'), { value: 12 });
+  assert.deepEqual(parseJsonc('{"url":"https://example.com/*literal*/"}'), { url: "https://example.com/*literal*/" });
+});
+
+test("config edit treats prototype-named MCP additions and removals as own entries", () => {
+  const target = { id: "test", name: "test", format: "mcp-json", configPath: "/fixture.json" };
+  const server = { enabled: true, transport: { type: "stdio", command: "node", args: [] } };
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    const entries = Object.fromEntries([[name, server]]);
+    const [added] = diffConfigServers({}, entries);
+    assert.equal(added.action, "add", name);
+    assert.equal(added.before, null);
+    const [removed] = diffConfigServers(entries, {});
+    assert.equal(removed.action, "remove", name);
+    assert.equal(removed.after, null);
+    const plan = planConfigEditTarget([{ ...added, name }], target,
+      { exists: true, rawText: "{}", servers: {} }, () => null, os.homedir());
+    assert.equal(Object.hasOwn(plan.upserts, name), true, name);
+    assert.equal(plan.skippedCount, 0);
+  }
+});
+
+test("OAuth auto refresh survives token load errors and retries without unhandled rejections", () => {
+  const moduleUrl = new URL("../backend/oauth.mjs", import.meta.url).href;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import { OAuthManager } from ${JSON.stringify(moduleUrl)};
+    const manager = new OAuthManager({ dataDir: '.' });
+    let calls = 0;
+    manager.refreshDueTokens = async () => { if (++calls === 1) throw new Error('disk unavailable'); return []; };
+    manager.startAutoRefresh({ intervalMs: 10 });
+    await new Promise(resolve => setTimeout(resolve, 80));
+    manager.dispose();
+    assert.ok(calls >= 2);
+    assert.equal(manager._autoRefreshRunning, false);
+  `], { encoding: "utf8", timeout: 5000, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+});
 
 const recordNames = ["constructor", "toString", "__proto__"];
 
@@ -682,4 +731,312 @@ test("Watcher rechecks an external edit received before the Hub records its writ
   const timeout = setTimeout(() => changed.reject(new Error("watch notification timed out")), 3000);
   try { assert.equal(await changed.promise, "test"); }
   finally { clearTimeout(timeout); }
+});
+
+test("OAuth auto refresh does not invoke callbacks or start timers after dispose", async () => {
+  const manager = new OAuthManager({ dataDir: "." });
+  let resolveRefresh;
+  let onRefreshedCalls = 0;
+  manager.refreshDueTokens = () => new Promise((resolve) => { resolveRefresh = resolve; });
+  manager.startAutoRefresh({
+    intervalMs: 10,
+    onRefreshed: async () => { onRefreshedCalls++; },
+  });
+  assert.equal(typeof resolveRefresh, "function");
+  manager.dispose();
+  resolveRefresh([{ serverKey: "https://example.com/mcp", accessToken: "tok" }]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(onRefreshedCalls, 0);
+  manager.startAutoRefresh({ intervalMs: 10 });
+  assert.equal(manager._autoRefreshTimer, null);
+});
+
+test("Raw config edit assigns unique aliases when another AI already owns a same-name MCP variant", async t => {
+  const { hub } = await fixture(t);
+  await hub.setTargetEnabled({ targetId: "pi", enabled: true });
+  await hub.setTargetEnabled({ targetId: "codex", enabled: true });
+
+  await hub.saveServer({
+    name: "github",
+    transport: { type: "http", url: "https://account-a.example/mcp" },
+    targets: ["pi"],
+    enabled: true,
+  });
+  await hub.applySync({ targetIds: ["pi"] });
+
+  const raw = await hub.readTargetRaw({ targetId: "codex" });
+  const saved = await hub.saveTargetRaw({
+    targetId: "codex",
+    expectedRevision: raw.configRevision,
+    rawText: '[mcp_servers.github]\nurl = "https://account-b.example/mcp"\n',
+  });
+  const githubCards = saved.overview.servers.filter((s) => s.name === "github");
+  assert.equal(githubCards.length, 2);
+  assert.notEqual(githubCards[0].alias, githubCards[1].alias);
+  assert.ok(githubCards[0].alias && githubCards[1].alias);
+
+  // Editing either card via saveServer must succeed without duplicate (name, alias) failure.
+  for (const card of githubCards) {
+    await assert.doesNotReject(hub.saveServer({
+      id: card.id,
+      name: card.name,
+      alias: card.alias,
+      description: `edited-${card.alias}`,
+      enabled: card.enabled,
+      transport: card.transport,
+      targets: card.targets,
+    }));
+  }
+});
+
+for (const mode of ["raw", "auto-sync", "import"]) test(`${mode} generated aliases remain unique within the saveServer 64-character limit`, async t => {
+  const { hub, home } = await fixture(t, { autoSync: mode === "auto-sync" });
+  const prefix64 = "A".repeat(64);
+  const prefix63 = "B".repeat(63);
+  await hub.saveServer({ name: "github", alias: prefix64, enabled: true, targets: [],
+    transport: { type: "http", url: "https://account-a.example/mcp" } });
+  await hub.saveServer({ name: "slack", alias: prefix63, enabled: true, targets: [],
+    transport: { type: "http", url: "https://slack-a.example/mcp" } });
+  const configPath = path.join(home, "long-agent.json");
+  const spaceCutPath = path.join(home, "space-cut-agent.json");
+  await writeConfig(configPath, '{"mcpServers":{}}');
+  await writeConfig(spaceCutPath, '{"mcpServers":{}}');
+  await hub.addCustomTarget({ name: `${prefix64} agent`, configPath });
+  await hub.addCustomTarget({ name: `${prefix63} agent`, configPath: spaceCutPath });
+  const targetId = `custom-${prefix64.toLowerCase()}-agent`;
+  const spaceCutTargetId = `custom-${prefix63.toLowerCase()}-agent`;
+  const raw = await hub.readTargetRaw({ targetId });
+  const rawSpace = await hub.readTargetRaw({ targetId: spaceCutTargetId });
+  const rawText = JSON.stringify({ mcpServers: { github: { url: "https://account-b.example/mcp" } } });
+  const rawSpaceText = JSON.stringify({ mcpServers: { slack: { url: "https://slack-b.example/mcp" } } });
+  if (mode === "raw") {
+    await hub.saveTargetRaw({ targetId, expectedRevision: raw.configRevision, rawText });
+    await hub.saveTargetRaw({ targetId: spaceCutTargetId, expectedRevision: rawSpace.configRevision, rawText: rawSpaceText });
+  } else if (mode === "auto-sync") {
+    await hub.setAutoSyncConfig({ enabled: true, targetIds: [targetId, spaceCutTargetId] });
+    await writeFile(configPath, rawText);
+    await hub.handleWatchedTargetChange(targetId);
+    const updatedSpace = JSON.parse(await readFile(spaceCutPath, "utf8"));
+    updatedSpace.mcpServers.slack = { url: "https://slack-b.example/mcp" };
+    await writeFile(spaceCutPath, JSON.stringify(updatedSpace));
+    await hub.handleWatchedTargetChange(spaceCutTargetId);
+  } else {
+    await writeFile(configPath, rawText);
+    await writeFile(spaceCutPath, rawSpaceText);
+    await hub.importFromTarget({ sourceTargetId: targetId });
+    await hub.importFromTarget({ sourceTargetId: spaceCutTargetId });
+  }
+  const overview = await hub.buildOverview();
+  for (const name of ["github", "slack"]) {
+    const cards = overview.servers.filter(s => s.name === name);
+    assert.equal(cards.length, 2, name);
+    for (const card of cards) {
+      await assert.doesNotReject(hub.saveServer({ ...card, description: "edited" }), `${name}:${card.alias}`);
+      assert.ok(card.alias.length <= 64, card.alias);
+      assert.equal(card.alias, card.alias.trim(), card.alias);
+    }
+    assert.equal(new Set(cards.map(s => s.alias)).size, cards.length, name);
+  }
+});
+
+test("probeMcpServer merges headers case-insensitively without corrupting Authorization or Content-Type", async t => {
+  let seenInit = null;
+  let seenGet = null;
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST") {
+      seenInit = { ...req.headers };
+      if (req.url === "/sse-fallback") {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { capabilities: {} } }));
+      return;
+    }
+    seenGet = { ...req.headers };
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(": ok\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const res1 = await probeMcpServer(
+    {
+      transport: {
+        type: "http",
+        url: `http://127.0.0.1:${port}/mcp`,
+        headers: { "content-type": "application/json", authorization: "" },
+      },
+    },
+    3000,
+    { Authorization: "Bearer fresh-token" },
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(seenInit.authorization, "Bearer fresh-token");
+  assert.equal(seenInit["content-type"], "application/json");
+
+  const res2 = await probeMcpServer(
+    {
+      transport: {
+        type: "http",
+        url: `http://127.0.0.1:${port}/sse-fallback`,
+        headers: { "content-type": "application/json" },
+      },
+    },
+    3000,
+  );
+  assert.equal(res2.ok, true);
+  assert.equal(res2.kind, "sse");
+  assert.equal(seenGet["content-type"], undefined);
+});
+
+test("removeCustomTarget clears stale unified gateway membership before a same-name target is recreated", async t => {
+  const { hub, home, store } = await fixture(t);
+  const customPath = path.join(home, "custom-agent.json");
+  await hub.addCustomTarget({ name: "MyAgent", configPath: customPath });
+  const state = await store.load();
+  state.gatewayMembersByTarget["custom-myagent"] = ["stale-server-id"];
+  await store.save(state);
+
+  await hub.removeCustomTarget({ targetId: "custom-myagent" });
+  const after = await store.load();
+  assert.equal(after.gatewayMembersByTarget["custom-myagent"], undefined);
+});
+
+test("Native config editor modal labels supportsJsonc targets as JSONC and targets tab ignores disabled targets when disabling an MCP", async t => {
+  installFixtureDom(t);
+  const modal = renderModal({
+    state: {
+      modal: {
+        type: "edit-config",
+        targetId: "codebuddy",
+        targetName: "CodeBuddy",
+        configPath: "/tmp/mcp.json",
+        format: "standard-json",
+        supportsJsonc: true,
+        exists: true,
+        rawText: "{}",
+        draft: "{}",
+      },
+      syncing: false,
+    },
+    api: { backend: { invoke: async () => ({}) } },
+    t: createTranslator("en"),
+    render() {},
+    showToast() {},
+    managedTargets: () => [],
+  });
+  assert.ok([...modal.querySelectorAll(".mh-tag")].some((node) => node.textContent === "JSONC"));
+
+  const calls = [];
+  const enabledTarget = { id: "codex", name: "Codex", enabled: true, installed: true, format: "codex-toml", configPath: "/a", nativeServers: [] };
+  const disabledTarget = { id: "pi", name: "Pi", enabled: false, detected: true, format: "standard-json", configPath: "/b", nativeServers: [] };
+  const server = {
+    id: "srv-1",
+    name: "demo",
+    enabled: true,
+    targets: ["codex", "pi"],
+    targetStatuses: { codex: "synced", pi: "off" },
+    transport: { type: "stdio", command: "node", args: [] },
+  };
+  const tree = renderTargetsTab({
+    state: { selectedTargetId: "codex", applyingServerIds: new Set(), overview: { servers: [server], targets: [enabledTarget, disabledTarget] } },
+    api: {
+      backend: {
+        invoke: async (method, params) => {
+          calls.push([method, params]);
+          if (method === "servers/apply-single") return { updatedCount: 1, errorCount: 0, overview: { revision: 2, servers: [], targets: [enabledTarget, disabledTarget] } };
+          return { revision: 1, servers: [server], targets: [enabledTarget, disabledTarget] };
+        },
+      },
+    },
+    t: createTranslator("en"),
+    render() {},
+    showToast() {},
+    sortedTargets: () => [enabledTarget, disabledTarget],
+    managedTargets: () => [enabledTarget],
+  });
+  const mcpSwitch = tree.querySelector(".mh-target-mcp-card").querySelector('[role="switch"]');
+  await mcpSwitch.fire("click");
+  const setTargetsCall = calls.find(([m]) => m === "servers/set-targets");
+  assert.ok(setTargetsCall);
+  assert.equal(setTargetsCall[1].enabled, false);
+});
+
+test("Tab switch resets IME composing flags so revision polling keeps running, and late oauth/start after unmount does not open browser", async t => {
+  installFixtureDom(t);
+  let revCalls = 0;
+  let resolveOAuthStart;
+  let windowOpened = 0;
+  globalThis.window.open = () => { windowOpened++; };
+  const intervals = new Set();
+  t.mock.method(globalThis, "setInterval", (fn, delay) => { const h = { fn, delay }; intervals.add(h); return h; });
+  t.mock.method(globalThis, "clearInterval", (h) => intervals.delete(h));
+
+  const overview = {
+    revision: 1,
+    revisionEpoch: "e1",
+    homeDir: "/home/u",
+    features: { autoSyncEnabled: true, oauthEnabled: true, gatewayEnabled: false },
+    servers: [{
+      id: "s1",
+      name: "remote",
+      enabled: true,
+      targets: [],
+      targetStatuses: {},
+      transport: { type: "http", url: "https://remote.example/mcp" },
+      oauthAuthHint: { needsAuth: true, status: 401 },
+    }],
+    targets: [],
+    diffs: [],
+    importCandidates: [],
+    excludedBuiltins: [],
+    autoSync: { enabled: false, targetIds: [] },
+    autoSyncLogs: [],
+    gateway: { enabled: false, runtime: { listening: false, upstreams: [] } },
+    summary: { lastSyncedAt: null },
+  };
+  const ac = new AbortController();
+  const root = new FixtureElement("root");
+  const unmount = await mount(root, {
+    locale: "en",
+    colorScheme: "light",
+    signal: ac.signal,
+    onLocaleChange: () => () => {},
+    onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async (method) => {
+        if (method === "overview") return overview;
+        if (method === "overview/revision") { revCalls++; return { revision: 1, revisionEpoch: "e1" }; }
+        if (method === "oauth/start") return new Promise((resolve) => { resolveOAuthStart = resolve; });
+        return {};
+      },
+    },
+  });
+  t.after(() => { ac.abort(); unmount(); });
+
+  // Start IME composition in server search, then switch to AI Targets tab without firing compositionend.
+  await root.querySelector(".mh-search").fire("compositionstart");
+  const targetsTab = [...root.querySelectorAll('[role="tab"]')].find((b) => b.textContent.includes("AI Targets"));
+  await targetsTab.fire("click");
+  const poll = [...intervals].find((h) => h.delay === 2500);
+  await poll.fn();
+  assert.equal(revCalls, 1, "revision polling must not remain frozen after tab switch mid-IME");
+
+  // Trigger OAuth login, unmount while oauth/start is pending, then resolve late.
+  const serversTab = [...root.querySelectorAll('[role="tab"]')].find((b) => b.textContent.includes("MCP Services"));
+  await serversTab.fire("click");
+  const signInBtn = [...root.querySelectorAll("button")].find((b) => b.textContent.trim() === "Sign in");
+  await signInBtn.fire("click");
+  const proceedBtn = [...root.querySelectorAll("button")].find((b) => b.textContent.includes("Continue to Browser"));
+  const startClick = proceedBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof resolveOAuthStart, "function");
+  unmount();
+  resolveOAuthStart({ ok: true, sessionId: "sess-1", authUrl: "https://auth.example/authorize", expiresAt: Date.now() + 60_000 });
+  await startClick;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(windowOpened, 0);
 });

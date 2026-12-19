@@ -31,8 +31,8 @@ function protectedServer(name, server) {
 export function diffConfigServers(before, after) {
   const changes = [];
   for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    const prev = before[name];
-    const next = after[name];
+    const prev = Object.hasOwn(before, name) ? before[name] : undefined;
+    const next = Object.hasOwn(after, name) ? after[name] : undefined;
     if (sameNativeServer(prev, next)) continue;
     if (protectedServer(name, prev) || protectedServer(name, next)) {
       throw configEditError("CONFIG_PROTECTED", `Built-in and Host loopback MCPs are protected: ${name}`);
@@ -56,7 +56,7 @@ export function planConfigEditTarget(changes, target, snapshot, ownerFor, home) 
       throw configEditError("CONFIG_NAME_COLLISION", `Multiple MCP names map to ${name} in ${target.name}`);
     }
     mappedNames.add(name);
-    const entry = snapshot.servers[name];
+    const entry = Object.hasOwn(snapshot.servers, name) ? snapshot.servers[name] : undefined;
     const native = entry && { ...entry, transport: resolveTransportForTarget(entry.transport, target, home) };
     const ownerId = ownerFor(name);
     if (protectedServer(name, native)) {

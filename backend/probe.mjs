@@ -159,16 +159,25 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
   const timer = setTimeout(() => controller.abort(), clamped);
 
   try {
-    const headers = {
+    const headers = new Headers({
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {}),
-      ...(t.headers ?? {}),
-    };
+    });
+    if (extraHeaders && typeof extraHeaders === "object") {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        headers.set(k, String(v ?? ""));
+      }
+    }
+    for (const [k, v] of Object.entries(t.headers ?? {})) {
+      if (k.toLowerCase() === "authorization" && !String(v ?? "").trim() && headers.has("authorization")) {
+        continue;
+      }
+      headers.set(k, String(v ?? ""));
+    }
     const envVarName = typeof t.bearerTokenEnvVar === "string" ? t.bearerTokenEnvVar.trim() : "";
-    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization" && String(headers[k] ?? "").trim());
+    const hasAuth = Boolean((headers.get("authorization") ?? "").trim());
     if (envVarName && !hasAuth && process.env[envVarName]) {
-      headers.Authorization = `Bearer ${String(process.env[envVarName]).trim()}`;
+      headers.set("Authorization", `Bearer ${String(process.env[envVarName]).trim()}`);
     }
     const initPayload = JSON.stringify({
       jsonrpc: "2.0",
@@ -194,9 +203,9 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
     ) {
       response.body?.cancel?.().catch(() => {});
       try {
-        const getHeaders = { ...headers };
-        delete getHeaders["Content-Type"];
-        getHeaders.Accept = "text/event-stream, application/json";
+        const getHeaders = new Headers(headers);
+        getHeaders.delete("content-type");
+        getHeaders.set("Accept", "text/event-stream, application/json");
         const getResp = await fetch(t.url, {
           method: "GET",
           headers: getHeaders,
@@ -229,7 +238,8 @@ export async function probeMcpServer(server, timeoutMs = 4000, extraHeaders = nu
         try {
           const sessionId = response.headers.get("mcp-session-id");
           await response.text().catch(() => "");
-          const listHeaders = sessionId ? { ...headers, "mcp-session-id": sessionId } : headers;
+          const listHeaders = new Headers(headers);
+          if (sessionId) listHeaders.set("mcp-session-id", sessionId);
           await fetch(t.url, {
             method: "POST",
             headers: listHeaders,

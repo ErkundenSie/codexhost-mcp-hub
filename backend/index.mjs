@@ -49,6 +49,29 @@ import { McpFileWatcher } from "./watcher.mjs";
 
 const MAX_AUTOSYNC_LOGS = 40;
 
+// Match saveServer's alias normalization before checking collisions, including suffixes.
+function normalizeServerAlias(alias) {
+  return typeof alias === "string" ? alias.trim().slice(0, 64).trim() : "";
+}
+
+function uniqueServerAlias(base, siblings) {
+  const normalizedBase = normalizeServerAlias(base) || "v1";
+  const used = new Set();
+  for (const s of siblings) {
+    if (typeof s.alias === "string" && s.alias) {
+      used.add(s.alias);
+      used.add(normalizeServerAlias(s.alias));
+    }
+  }
+  let value = normalizedBase;
+  for (let n = 2; used.has(value); n++) {
+    const suffix = ` (${n})`;
+    const prefix = normalizedBase.slice(0, 64 - suffix.length).trimEnd();
+    value = prefix ? `${prefix}${suffix}` : suffix.trim();
+  }
+  return value;
+}
+
 export function createHubController({
   dataDir,
   readSettings,
@@ -1154,7 +1177,7 @@ export function createHubController({
     return serialize(async () => {
       const state = await store.load();
       const name = normalizeServerName(input?.name);
-      const alias = typeof input?.alias === "string" ? input.alias.trim().slice(0, 64) : "";
+      const alias = normalizeServerAlias(input?.alias);
       const transport = normalizeTransport(input?.transport ?? input);
       const targets = Array.isArray(input?.targets)
         ? [...new Set(input.targets.map((x) => String(x).trim()).filter(Boolean))]
@@ -2012,19 +2035,17 @@ export function createHubController({
           if (needsAlias) {
             for (const existing of sameNameServers) {
               if (!existing.alias) {
-                existing.alias =
+                existing.alias = uniqueServerAlias(
                   makeAlias(existing.targets?.length ? existing.targets : []) ||
                   existing.transport?.type ||
-                  "v1";
+                  "v1", sameNameServers);
                 existing.autoAlias = true;
               }
             }
           }
 
-          let alias = needsAlias ? makeAlias(presentIds) : "";
-          if (alias && sameNameServers.some((s) => (s.alias || "") === alias)) {
-            alias = `${alias} (${native.transport?.type || "alt"})`;
-          }
+          const alias = needsAlias
+            ? uniqueServerAlias(makeAlias(presentIds) || native.transport?.type || "v1", sameNameServers) : "";
 
           const newServer = {
             id: randomUUID(),
@@ -2265,6 +2286,7 @@ export function createHubController({
       }
       delete state.managedKeysByTarget[targetId];
       delete state.managedOwnersByTarget[targetId];
+      delete state.gatewayMembersByTarget?.[targetId];
       delete state.targetPathOverrides[targetId];
       delete state.targetEnabledOverrides?.[targetId];
       delete state.targetConfigPaths?.[targetId];
@@ -2806,11 +2828,7 @@ export function createHubController({
           const siblings = state.servers.filter((s) => s.name === hubName);
           const label = (ids) => ids.slice(0, 2)
             .map((id) => scanById.get(id)?.shortName || scanById.get(id)?.name || id).join("/");
-          const uniqueAlias = (base) => {
-            let value = base;
-            for (let n = 2; siblings.some((s) => s.alias === value); n++) value = `${base} (${n})`;
-            return value;
-          };
+          const uniqueAlias = (base) => uniqueServerAlias(base, siblings);
           for (const sibling of siblings) {
             if (sibling.alias) continue;
             sibling.alias = uniqueAlias(label(sibling.targets || []) || sibling.transport.type || "v1");
@@ -3054,8 +3072,19 @@ export function createHubController({
           sameNativeServer({ ...s, transport: resolveTransportForTarget(s.transport, target, home) }, change.after));
         if (!server && previous && (previous.targets ?? []).every((id) => id === targetId)) server = previous;
         if (!server) {
-          server = { id: randomUUID(), name: change.name, alias: previous ? target.shortName || target.name : "",
-            autoAlias: Boolean(previous), description: previous?.description || "", targets: [], createdAt: now };
+          const siblings = state.servers.filter((s) => s.name === change.name);
+          const targetLabel = (ids) => ids.slice(0, 2)
+            .map((id) => targets.find((t) => t.id === id)?.shortName || targets.find((t) => t.id === id)?.name || id)
+            .join("/");
+          const uniqueAlias = (base) => uniqueServerAlias(base, siblings);
+          for (const sibling of siblings) {
+            if (sibling.alias) continue;
+            sibling.alias = uniqueAlias(targetLabel(sibling.targets || []) || sibling.transport?.type || "v1");
+            sibling.autoAlias = true;
+          }
+          const alias = siblings.length ? uniqueAlias(target.shortName || target.name) : "";
+          server = { id: randomUUID(), name: change.name, alias,
+            autoAlias: Boolean(alias), description: previous?.description || "", targets: [], createdAt: now };
           state.servers.push(server);
         }
         const transportChanged = transportSignature(server.transport) !== transportSignature(change.after.transport);

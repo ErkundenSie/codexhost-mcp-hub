@@ -75,6 +75,8 @@ export function parseJsonc(text) {
       while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
       if (i >= src.length) throw new Error("Unterminated block comment in JSONC");
       i++;
+      // Comments are whitespace, not token concatenation (1/**/2 is not 12).
+      stripped += " ";
       continue;
     }
     stripped += ch;
