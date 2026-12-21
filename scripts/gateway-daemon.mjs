@@ -15,6 +15,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalMcpGateway } from "../backend/gateway-core.mjs";
+import { hasExplicitAuthHeader, OAuthManager } from "../backend/oauth.mjs";
 import { HubStore, normalizeGatewayConfig } from "../backend/store.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
 
@@ -44,6 +45,7 @@ function parseArgs(argv) {
 const { dataDir, port: portOverride } = parseArgs(process.argv.slice(2));
 const statePath = path.join(dataDir, "hub-state.json");
 const store = new HubStore(dataDir);
+const oauth = new OAuthManager({ dataDir });
 let shuttingDown = false;
 let diskQueue = Promise.resolve();
 let lastStateText = null;
@@ -52,8 +54,20 @@ let lastStatus = null;
 const gateway = new LocalMcpGateway({
   home: os.homedir(),
   runtimeKind: "daemon",
+  overflowDir: path.join(dataDir, "gateway-overflow"),
   loadCatalog: () => store.loadGatewayCatalog(),
   saveCatalog: (catalog) => store.saveGatewayCatalog(catalog),
+  resolveAuthHeaders: async (server) => {
+    if (!server?.transport?.url || (server.transport.type !== "http" && server.transport.type !== "sse")) {
+      return null;
+    }
+    if (!server.oauthHeaderManaged && hasExplicitAuthHeader(server.transport?.headers)) {
+      return null;
+    }
+    const token = await oauth.getValidAccessToken(server.transport.url, 5000, server.id || null);
+    if (!token?.accessToken) return null;
+    return { Authorization: `${token.tokenType || "Bearer"} ${token.accessToken}` };
+  },
   onReloadRequest: () => syncFromDisk(true),
 });
 
@@ -118,6 +132,7 @@ async function shutdown(signal) {
   clearInterval(poll);
   try { fsWatcher?.close(); } catch { /* ignore */ }
   await diskQueue;
+  oauth.dispose();
   await gateway.dispose();
   process.exit(0);
 }

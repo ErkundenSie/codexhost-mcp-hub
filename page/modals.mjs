@@ -842,13 +842,38 @@ export function renderModal(ctx) {
             m.busy = true;
             render();
             try {
+              const targetIds = [...m.jsonTargets];
               const res = await api.backend.invoke("servers/import-json", {
                 jsonText: m.jsonText,
-                targets: [...m.jsonTargets],
+                targets: targetIds,
                 overwrite: m.jsonOverwrite,
               });
               acceptOverview(state, res.overview);
-              showToast(t("toastImported", { added: res.added, updated: res.updated }));
+              let syncErrorCount = 0;
+              let syncedAny = false;
+              const affectedIds = Array.isArray(res.affectedIds) ? res.affectedIds : [];
+              if (affectedIds.length > 0 && targetIds.length > 0) {
+                for (const serverId of affectedIds) {
+                  try {
+                    const applyRes = await api.backend.invoke("servers/apply-single", {
+                      id: serverId,
+                      targetIds,
+                    });
+                    if (applyRes?.overview) acceptOverview(state, applyRes.overview);
+                    if ((applyRes?.updatedCount ?? 0) > 0) syncedAny = true;
+                    syncErrorCount += Number(applyRes?.errorCount ?? 0);
+                  } catch {
+                    syncErrorCount += 1;
+                  }
+                }
+              }
+              if (syncErrorCount > 0) {
+                showToast(t("syncPartialErr", { count: syncErrorCount }), true);
+              } else if (syncedAny) {
+                showToast(t("toastImportedSynced", { added: res.added, updated: res.updated }));
+              } else {
+                showToast(t("toastImported", { added: res.added, updated: res.updated }));
+              }
               if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             } catch (err) {
@@ -878,16 +903,37 @@ export function renderModal(ctx) {
             m.busy = true;
             render();
             try {
-              acceptOverview(state, await api.backend.invoke("servers/save", {
+              const targetIds = [...m.formTargets];
+              const prevIds = new Set((state.overview?.servers ?? []).map((s) => s.id));
+              const savedOverview = await api.backend.invoke("servers/save", {
                 name: m.name,
                 alias: m.alias,
                 description: m.description,
-                enabled: m.formTargets.size > 0,
+                enabled: targetIds.length > 0,
                 transport: buildTransportFromForm(m),
-                targets: [...m.formTargets],
+                targets: targetIds,
                 allowOverwrite: false,
-              }));
-              showToast(t("toastSaved", { name: m.name.trim() }));
+              });
+              acceptOverview(state, savedOverview);
+              const created = (state.overview?.servers ?? []).find((s) => !prevIds.has(s.id));
+              let syncErrorCount = 0;
+              let syncedAny = false;
+              if (created && targetIds.length > 0) {
+                const applyRes = await api.backend.invoke("servers/apply-single", {
+                  id: created.id,
+                  targetIds,
+                });
+                if (applyRes?.overview) acceptOverview(state, applyRes.overview);
+                if ((applyRes?.updatedCount ?? 0) > 0) syncedAny = true;
+                syncErrorCount += Number(applyRes?.errorCount ?? 0);
+              }
+              if (syncErrorCount > 0) {
+                showToast(t("syncPartialErr", { count: syncErrorCount }), true);
+              } else if (syncedAny) {
+                showToast(t("toastSavedSynced", { name: m.name.trim() }));
+              } else {
+                showToast(t("toastSaved", { name: m.name.trim() }));
+              }
               if (state.modal === m) state.modal = null;
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             } catch (err) {

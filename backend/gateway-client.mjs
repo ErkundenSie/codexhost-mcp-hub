@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildDaemonLaunchCommand as formatDaemonLaunchCommand } from "../shared/gateway-command.mjs";
-import { detectBuiltinMcp, expandVscodeUserHome, gatewaySlugForServer, transportSignature } from "../shared/models.mjs";
+import { expandVscodeUserHome, gatewaySlugForServer, isGatewayHostableServer, transportSignature } from "../shared/models.mjs";
 
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -188,6 +188,10 @@ export class GatewayDaemonClient {
 
   getGatewayUrl(cfg, slug = null, targetId = null) {
     const base = this.getBaseUrl(cfg);
+    if (slug === "code") {
+      const qs = targetId ? `?target=${encodeURIComponent(targetId)}` : "";
+      return `${base}/mcp/code${qs}`;
+    }
     if (slug) return `${base}/mcp/${encodeURIComponent(slug)}`;
     const qs = targetId ? `?target=${encodeURIComponent(targetId)}` : "";
     return `${base}/mcp${qs}`;
@@ -215,17 +219,20 @@ export class GatewayDaemonClient {
     }
     const hostedSet = new Set(cfg?.hostedServerIds ?? []);
     const upstreams = (servers ?? [])
-      .filter((s) => s && s.enabled && s.transport?.type === "stdio" && hostedSet.has(s.id) &&
-        !detectBuiltinMcp(s.name, s.transport).isBuiltin)
+      .filter((s) => s && s.enabled && hostedSet.has(s.id) && isGatewayHostableServer(s, cfg))
       .map((s) => {
         const sig = transportSignature(s.transport);
         const cached = catalog[s.id];
         const hasValidCache = Boolean(cached && cached.transportSig === sig && Array.isArray(cached.tools));
+        const transportType = s.transport?.type || "stdio";
+        const isRemote = transportType === "http" || transportType === "sse";
         return {
           serverId: s.id,
           name: s.name,
           slug: hostedSlugById?.get(s.id) || gatewaySlugForServer(s.name, s.id),
-          status: "sleeping",
+          transportType,
+          isRemote,
+          status: isRemote ? "ready" : "sleeping",
           pid: null,
           callCount: 0,
           inFlight: 0,
@@ -242,14 +249,24 @@ export class GatewayDaemonClient {
           lastError: null,
         };
       });
+    const hostedStdioCount = upstreams.filter((u) => !u.isRemote).length;
+    const hostedRemoteCount = upstreams.filter((u) => u.isRemote).length;
     return {
       listening: false,
       daemonOnline: false,
       port: Number(cfg?.port) || 18766,
       url: this.getGatewayUrl(cfg),
+      codeUrl: this.getGatewayUrl(cfg, "code"),
+      unifiedLazyLoad: Boolean(cfg?.unifiedLazyLoad),
+      codeModeActive: Boolean(cfg?.routingMode === "code" || cfg?.codeModeCoexist),
       listenError: errorMessage,
       activeProcesses: 0,
       hostedCount: upstreams.length,
+      hostedStdioCount,
+      hostedRemoteCount,
+      savedCharsTotal: 0,
+      compressedCallCount: 0,
+      codeExecutionsCount: 0,
       gatewayMemoryBytes: 0,
       upstreamsMemoryBytes: 0,
       upstreams,

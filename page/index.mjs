@@ -1035,6 +1035,7 @@ export async function mount(root, api) {
                   state.gatewayToolsServerId = null;
                   state.gatewayToolsQuery = "";
                   state.gatewayToolsComposing = false;
+                  state.gatewaySearchComposing = false;
                 }
                 state.tab = id;
                 if (id === "project-backups") void refreshBackups();
@@ -1282,7 +1283,7 @@ export async function mount(root, api) {
     if (disposed || api.signal.aborted) return;
     refreshRelativeSyncTime();
     if (pollInFlight || state.loading || state.syncing || state.gatewayBusy || state.gatewayConfigBusy ||
-        state.gatewayConfigOpen || state.gatewayToolsServerId || state.gatewayBusyIds?.size || state.modal || state.searchComposing || state.projectDirComposing) {
+        state.gatewayConfigOpen || state.gatewayToolsServerId || state.gatewayBusyIds?.size || state.modal || state.searchComposing || state.projectDirComposing || state.gatewaySearchComposing) {
       return;
     }
     const { revision: knownRev, revisionEpoch: knownEpoch } = state.overview ?? {};

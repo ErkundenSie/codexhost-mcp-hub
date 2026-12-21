@@ -354,18 +354,35 @@ export function gatewaySlugForServer(name, fallbackId = "") {
   return suffix ? `mcp-${suffix}` : "mcp-server";
 }
 
+/**
+ * Check whether a Hub MCP server is eligible to be hosted behind the built-in local gateway.
+ * Supports `stdio`, `http`, and `sse` while excluding vendor built-ins, CodexHost loopback,
+ * and our own gateway endpoints.
+ */
+export function isGatewayHostableServer(server, gatewayCfg = null) {
+  if (!server?.id || !server.transport) return false;
+  if (!TRANSPORT_TYPES.includes(server.transport.type)) return false;
+  if (detectBuiltinMcp(server.name, server.transport).isBuiltin) return false;
+  if (isCodexhostLoopbackServer(server.name, server.transport)) return false;
+  if (isHubGatewayServer(server.name, server.transport, gatewayCfg)) return false;
+  return true;
+}
+
+const RESERVED_GATEWAY_SLUGS = new Set(["code"]);
+
 // Reserve routes for disabled/unhosted services too. Toggling one service must
 // not change the URL of another service with the same normalized name.
-export function gatewaySlugsById(servers) {
+export function gatewaySlugsById(servers, gatewayCfg = null) {
   const groups = new Map();
   for (const s of servers ?? []) {
-    if (!s?.id || s.transport?.type !== "stdio") continue;
-    const base = gatewaySlugForServer(s.name, s.id);
+    if (!isGatewayHostableServer(s, gatewayCfg)) continue;
+    let base = gatewaySlugForServer(s.name, s.id);
+    if (RESERVED_GATEWAY_SLUGS.has(base)) base = `${base}-mcp`;
     if (!groups.has(base)) groups.set(base, []);
     groups.get(base).push(s.id);
   }
   const routes = new Map();
-  const used = new Set(groups.keys());
+  const used = new Set([...groups.keys(), ...RESERVED_GATEWAY_SLUGS]);
   for (const [base, ids] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     if (ids.length === 1) {
       routes.set(ids[0], base);
@@ -404,11 +421,13 @@ export function isHubGatewayServer(name, transport, gatewayCfg = null) {
   if (port === 4398) return false;
   const configuredPort = Number(gatewayCfg?.port) || 18766;
   const endpointName = String(gatewayCfg?.endpointName || "mcp-sync-hub").trim().toLowerCase();
+  const codeEndpointName = String(gatewayCfg?.codeModeEndpointName || "mcp-code").trim().toLowerCase();
   const authorization = Object.entries(transport.headers || {}).find(([key]) => key.toLowerCase() === "authorization")?.[1];
   // Recognize our generated credentials even after port, name or token rotation.
   if (/^Bearer msh_[a-f0-9]{48}$/i.test(String(authorization || ""))) return true;
   if (port !== configuredPort || !gatewayCfg?.token) return false;
-  return (pathname.startsWith("/mcp/") || String(name ?? "").trim().toLowerCase() === endpointName) &&
+  const lowerName = String(name ?? "").trim().toLowerCase();
+  return (pathname.startsWith("/mcp/") || lowerName === endpointName || lowerName === codeEndpointName) &&
     authorization === `Bearer ${gatewayCfg.token}`;
 }
 

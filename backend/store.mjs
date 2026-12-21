@@ -17,6 +17,8 @@ const BACKUPS_DIR = "backups";
 export const DEFAULT_GATEWAY_PORT = 18766;
 export const DEFAULT_GATEWAY_IDLE_SLEEP_SEC = 900;
 export const DEFAULT_GATEWAY_ENDPOINT_NAME = "mcp-sync-hub";
+export const DEFAULT_GATEWAY_CODE_ENDPOINT_NAME = "mcp-code";
+export const DEFAULT_GATEWAY_CODE_TIMEOUT_SEC = 30;
 
 export function createDefaultGateway() {
   return {
@@ -27,6 +29,11 @@ export function createDefaultGateway() {
     idleSleepSeconds: DEFAULT_GATEWAY_IDLE_SLEEP_SEC,
     routingMode: "per-server",
     endpointName: DEFAULT_GATEWAY_ENDPOINT_NAME,
+    unifiedLazyLoad: false,
+    codeModeCoexist: false,
+    codeModeEndpointName: DEFAULT_GATEWAY_CODE_ENDPOINT_NAME,
+    codeModeTimeoutSec: DEFAULT_GATEWAY_CODE_TIMEOUT_SEC,
+    outputMaxChars: 0,
     token: "",
     daemonScriptPath: "",
     hostedServerIds: [],
@@ -51,14 +58,38 @@ export function normalizeGatewayConfig(raw) {
   const endpointRaw = typeof raw.endpointName === "string" ? raw.endpointName.trim() : "";
   const endpointName =
     /^[A-Za-z0-9_-]{1,64}$/.test(endpointRaw) ? endpointRaw : DEFAULT_GATEWAY_ENDPOINT_NAME;
+  const codeEndpointRaw = typeof raw.codeModeEndpointName === "string" ? raw.codeModeEndpointName.trim() : "";
+  const codeModeEndpointName =
+    /^[A-Za-z0-9_-]{1,64}$/.test(codeEndpointRaw) && codeEndpointRaw.toLowerCase() !== endpointName.toLowerCase()
+      ? codeEndpointRaw
+      : DEFAULT_GATEWAY_CODE_ENDPOINT_NAME;
+  const parsedCodeTimeout = raw.codeModeTimeoutSec == null || raw.codeModeTimeoutSec === ""
+    ? NaN : Number(raw.codeModeTimeoutSec);
+  const codeModeTimeoutSec =
+    Number.isFinite(parsedCodeTimeout) && parsedCodeTimeout >= 5 && parsedCodeTimeout <= 120
+      ? Math.round(parsedCodeTimeout)
+      : DEFAULT_GATEWAY_CODE_TIMEOUT_SEC;
+  const parsedMaxChars = raw.outputMaxChars == null || raw.outputMaxChars === ""
+    ? NaN : Number(raw.outputMaxChars);
+  const outputMaxChars =
+    Number.isFinite(parsedMaxChars) && parsedMaxChars > 0
+      ? Math.max(2000, Math.min(500_000, Math.round(parsedMaxChars)))
+      : 0;
+  const routingMode =
+    raw.routingMode === "unified" || raw.routingMode === "code" ? raw.routingMode : "per-server";
   return {
     enabled: Boolean(raw.enabled),
     featureEnabled: raw.featureEnabled !== false,
     runtimeMode: raw.runtimeMode === "daemon" ? "daemon" : "builtin",
     port,
     idleSleepSeconds,
-    routingMode: raw.routingMode === "unified" ? "unified" : "per-server",
+    routingMode,
     endpointName,
+    unifiedLazyLoad: Boolean(raw.unifiedLazyLoad),
+    codeModeCoexist: Boolean(raw.codeModeCoexist),
+    codeModeEndpointName,
+    codeModeTimeoutSec,
+    outputMaxChars,
     token: typeof raw.token === "string" && /^[A-Za-z0-9._~+/-]+=*$/.test(raw.token.trim())
       ? raw.token.trim()
       : "",

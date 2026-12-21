@@ -13,7 +13,9 @@ import test from "node:test";
 import { createHubController } from "../backend/index.mjs";
 import { buildDaemonLaunchCommand, resolveDaemonScriptPath } from "../backend/gateway-client.mjs";
 import { generateGatewayToken, LocalMcpGateway } from "../backend/gateway-core.mjs";
+import { compressTextPayload, compressToolCallResult, compressToolCallResultWithSpill } from "../backend/gateway-output.mjs";
 import { HubStore } from "../backend/store.mjs";
+import { renderModal } from "../page/modals.mjs";
 import { renderGatewayTab } from "../page/tabs/gateway.mjs";
 import { renderServersTab } from "../page/tabs/servers.mjs";
 import { renderTargetsTab } from "../page/tabs/targets.mjs";
@@ -698,9 +700,9 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   assert.equal(rowActionBtns[1].disabled, false);
   assert.equal(node.querySelector(".mh-gw-tfoot"), null, "Redundant card table footer is removed");
   assert.ok(text.includes("内置自动 · 15 分钟休眠"));
-  assert.ok(text.includes("托管本地 stdio MCP，多个 AI 共用同一服务进程，减少重复启动与内存占用"));
-  assert.equal(text.includes("减少重复启动与内存占用。"), false, "Hero description must not end with trailing period");
-  assert.ok(text.includes("本地服务托管"));
+  assert.ok(text.includes("统一托管本地 stdio 与远程 HTTP/SSE MCP，支持多 AI 复用进程、大结果压缩及 Code 模式编排"));
+  assert.equal(text.includes("Code 模式编排。"), false, "Hero description must not end with trailing period");
+  assert.ok(text.includes("服务托管"));
   assert.ok(text.includes("全部休眠"));
   assert.ok(text.includes("运行配置"));
 
@@ -739,8 +741,10 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   const drawerText = drawer.textContent;
   assert.ok(drawerText.includes("内置自动启动"));
   assert.ok(drawerText.includes("独立命令行进程"));
-  assert.ok(drawerText.includes("分服务独立端点"));
-  assert.ok(drawerText.includes("统一单入口"));
+  assert.ok(drawerText.includes("分服务"));
+  assert.ok(drawerText.includes("统一入口"));
+  assert.ok(drawerText.includes("Code 模式"));
+  assert.ok(drawerText.includes("大结果自动压缩"));
   assert.ok(drawerText.includes("推荐"));
   assert.ok(drawerText.includes("取消"));
   assert.ok(drawerText.includes("保存"));
@@ -1000,4 +1004,1309 @@ test("Servers and AI Targets tabs display linked Gateway badges, transport, and 
   assert.ok(tgtText.includes("figma-console"));
   assert.ok(tgtText.includes("网关"));
   assert.equal(tgtText.includes("原生非托管"), false, "Gateway loopback entry must not show as unmanaged");
+});
+
+test("LocalMcpGateway hosts Streamable HTTP and Legacy SSE servers with live OAuth header forwarding and 0 child processes", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-remote-"));
+  const store = new HubStore(dir);
+  let httpSessionId = "sess-1";
+  let lastHttpAuth = "";
+  let httpInitCount = 0;
+
+  let badRequests = 0;
+  // Mock Streamable HTTP MCP server with session tracking + 404 session recovery
+  const httpUpstream = http.createServer(async (req, res) => {
+    lastHttpAuth = String(req.headers.authorization || "");
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      httpInitCount++;
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": httpSessionId });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mock-http", version: "1.0" } },
+      }));
+      return;
+    }
+    if (body.method === "notifications/initialized") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (body.params?.arguments?.q === "invalid") {
+      badRequests++;
+      res.writeHead(400).end();
+      return;
+    }
+    if (req.headers["mcp-session-id"] !== httpSessionId) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Session expired" }));
+      return;
+    }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { tools: [{ name: "search_docs", description: "Search remote docs" }] },
+      }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ query: body.params?.arguments?.q, auth: lastHttpAuth }) }] },
+      }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  // Mock Legacy SSE MCP server
+  const sseClients = new Set();
+  const sseUpstream = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && u.pathname === "/sse") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+      res.write("event: endpoint\ndata: /messages\n\n");
+      sseClients.add(res);
+      req.on("close", () => sseClients.delete(res));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/messages") {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(202);
+      res.end();
+      if (body.method === "notifications/initialized") return;
+      let result = {};
+      if (body.method === "initialize") {
+        result = { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mock-sse", version: "1.0" } };
+      } else if (body.method === "tools/list") {
+        result = { tools: [{ name: "ping_sse", description: "Ping legacy SSE server" }] };
+      } else if (body.method === "tools/call") {
+        result = { content: [{ type: "text", text: `sse-pong:${body.params?.arguments?.msg || ""}` }] };
+      }
+      const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`;
+      for (const client of sseClients) client.write(payload);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const httpPort = await listenOnGatewayPort(httpUpstream);
+  const ssePort = await listenOnGatewayPort(sseUpstream);
+  const gwPort = await getFreePort();
+  const token = generateGatewayToken();
+  let liveOAuthToken = "fresh-oauth-token-1";
+
+  const gateway = new LocalMcpGateway({
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (c) => store.saveGatewayCatalog(c),
+    resolveAuthHeaders: async (srv) => srv.id === "srv-http" ? { Authorization: `Bearer ${liveOAuthToken}` } : null,
+  });
+
+  try {
+    const servers = [
+      {
+        id: "srv-http",
+        name: "docs-http",
+        enabled: true,
+        oauthHeaderManaged: true,
+        targets: ["antigravity"],
+        transport: { type: "http", url: `http://127.0.0.1:${httpPort}/mcp`, headers: { Authorization: "Bearer stale-token" } },
+      },
+      {
+        id: "srv-sse",
+        name: "legacy-sse",
+        enabled: true,
+        targets: ["antigravity"],
+        transport: { type: "sse", url: `http://127.0.0.1:${ssePort}/sse` },
+      },
+    ];
+    await gateway.reconcile({
+      gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "per-server", hostedServerIds: ["srv-http", "srv-sse"] },
+      servers,
+      featureEnabled: true,
+    });
+
+    const snap = await gateway.getRuntimeSnapshot({ includeMemory: false });
+    assert.equal(snap.listening, true);
+    assert.equal(snap.activeProcesses, 0, "Remote HTTP/SSE proxies spawn zero local child processes");
+    assert.equal(snap.hostedStdioCount, 0);
+    assert.equal(snap.hostedRemoteCount, 2);
+    assert.equal(snap.upstreams.every((u) => u.isRemote && u.status === "ready"), true);
+
+    const postGw = async (route, body) => {
+      const resp = await fetch(`http://127.0.0.1:${gwPort}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      return { status: resp.status, json: await resp.json() };
+    };
+
+    const denied = await postGw("/mcp/docs-http?target=unassigned", {
+      jsonrpc: "2.0", id: 90, method: "tools/list", params: {},
+    });
+    assert.equal(denied.json.error.code, -32004);
+
+    // Streamable HTTP upstream: live OAuth header overrides stale transport header
+    const httpTools = await postGw("/mcp/docs-http", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    assert.equal(httpTools.json.result.tools[0].name, "search_docs");
+    const httpCall = await postGw("/mcp/docs-http", {
+      jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_docs", arguments: { q: "mcp" } },
+    });
+    const parsedHttp = JSON.parse(httpCall.json.result.content[0].text);
+    assert.equal(parsedHttp.query, "mcp");
+    assert.equal(parsedHttp.auth, "Bearer fresh-oauth-token-1");
+
+    await postGw("/mcp/docs-http", {
+      jsonrpc: "2.0", id: 91, method: "tools/call", params: { name: "search_docs", arguments: { q: "invalid" } },
+    });
+    assert.equal(badRequests, 1, "Never replay a rejected tool call on generic HTTP 400");
+
+    // Simulate upstream session expiry + OAuth token rotation -> auto-recovers cleanly
+    httpSessionId = "sess-2";
+    liveOAuthToken = "fresh-oauth-token-2";
+    const httpCall2 = await postGw("/mcp/docs-http", {
+      jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "search_docs", arguments: { q: "recovered" } },
+    });
+    const parsedHttp2 = JSON.parse(httpCall2.json.result.content[0].text);
+    assert.equal(parsedHttp2.query, "recovered");
+    assert.equal(parsedHttp2.auth, "Bearer fresh-oauth-token-2");
+    assert.ok(httpInitCount >= 2, "404 session expiry triggers transparent re-initialize");
+
+    // Legacy SSE upstream: tools/list + tools/call
+    const sseTools = await postGw("/mcp/legacy-sse", { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
+    assert.equal(sseTools.json.result.tools[0].name, "ping_sse");
+    const sseCall = await postGw("/mcp/legacy-sse", {
+      jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "ping_sse", arguments: { msg: "hello" } },
+    });
+    assert.equal(sseCall.json.result.content[0].text, "sse-pong:hello");
+  } finally {
+    await gateway.dispose();
+    for (const c of sseClients) c.end();
+    await new Promise((r) => httpUpstream.close(r));
+    await new Promise((r) => sseUpstream.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Smart output compression trims oversized JSON and text while keeping valid JSON and tracking saved chars", async () => {
+  // 1. Unit test structural JSON compression
+  const bigObj = {
+    meta: { source: "figma", page: "Home" },
+    items: Array.from({ length: 400 }, (_, i) => ({
+      id: `node-${i}`,
+      title: `Component item number ${i}`,
+      blob: "x".repeat(200),
+    })),
+  };
+  const rawJson = JSON.stringify(bigObj);
+  assert.ok(rawJson.length > 80_000);
+  const compJson = compressTextPayload(rawJson, 4000);
+  assert.equal(compJson.compressed, true);
+  assert.ok(compJson.text.length <= 4000, `Expected <= 4000 chars, got ${compJson.text.length}`);
+  assert.ok(compJson.savedChars > 70_000);
+  const reparsed = JSON.parse(compJson.text);
+  assert.equal(reparsed.meta.source, "figma");
+  assert.ok(Array.isArray(reparsed.items));
+
+  // 2. Unit test plain text head+tail truncation
+  const rawText = `START_MARKER\n${"line data\n".repeat(2000)}END_MARKER`;
+  const compText = compressTextPayload(rawText, 2000);
+  assert.equal(compText.compressed, true);
+  assert.ok(compText.text.length <= 2000);
+  assert.ok(compText.text.includes("START_MARKER"));
+  assert.ok(compText.text.includes("END_MARKER"));
+
+  // 3. Tool call result wrapper
+  const wrapped = compressToolCallResult({ content: [{ type: "text", text: rawJson }] }, 4000);
+  assert.equal(wrapped.compressed, true);
+  assert.ok(wrapped.savedChars > 70_000);
+  assert.ok(JSON.parse(wrapped.result.content[0].text).meta.source === "figma");
+
+  // 4. Disabled (maxChars = 0) returns untouched
+  const untouched = compressToolCallResult({ content: [{ type: "text", text: rawJson }] }, 0);
+  assert.equal(untouched.compressed, false);
+  assert.equal(untouched.savedChars, 0);
+  assert.equal(untouched.result.content[0].text.length, rawJson.length);
+
+  // 5. Spill-to-file saves full uncompressed pretty JSON + returns path in trailing block while keeping block 0 valid JSON
+  const spillDir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-spill-"));
+  try {
+    const spilled = await compressToolCallResultWithSpill(
+      { content: [{ type: "text", text: rawJson }] },
+      4000,
+      { overflowDir: spillDir, serverSlug: "figma-console", toolName: "get_tree", maxFiles: 3 },
+    );
+    assert.equal(spilled.compressed, true);
+    assert.ok(spilled.overflowPath && spilled.overflowPath.endsWith(".json"));
+    assert.equal(spilled.result.content.length, 2);
+    assert.equal(JSON.parse(spilled.result.content[0].text).meta.source, "figma", "Primary block remains valid JSON");
+    assert.ok(spilled.result.content[1].text.includes(spilled.overflowPath), "Trailing notice includes saved file path");
+
+    // Full middle item omitted from compressed preview is completely intact in the spilled file
+    const savedOnDisk = JSON.parse(await readFile(spilled.overflowPath, "utf8"));
+    assert.equal(savedOnDisk.items.length, 400);
+    assert.equal(savedOnDisk.items[200].id, "node-200");
+
+    // Plain-text spill saves .txt file and auto-prunes to maxFiles
+    const { readdir } = await import("node:fs/promises");
+    for (let i = 0; i < 4; i++) {
+      await compressToolCallResultWithSpill(
+        { content: [{ type: "text", text: `LOG-${i}\n${"entry\n".repeat(1200)}END-${i}` }] },
+        1500,
+        { overflowDir: spillDir, serverSlug: "dbx", toolName: "logs", maxFiles: 3 },
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    const remaining = (await readdir(spillDir)).filter((f) => f.startsWith("msh-"));
+    assert.ok(remaining.length <= 3, `Expected auto-prune <= 3 files, got ${remaining.length}`);
+  } finally {
+    await rm(spillDir, { recursive: true, force: true });
+  }
+});
+
+test("Code Mode (/mcp/code) orchestrates stdio + HTTP MCPs in isolated sandbox, enforces target scope and timeouts", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-code-"));
+  const store = new HubStore(dir);
+  const stdioScript = path.join(dir, "mock-stdio.mjs");
+  await writeFile(
+    stdioScript,
+    [
+      'import readline from "node:readline";',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "local-math", version: "1.0" } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_records", description: "Return a huge list of records" }] } }) + "\\n");',
+      '  } else if (msg.method === "tools/call") {',
+      '    const rows = Array.from({ length: 200 }, (_, i) => ({ id: i, active: i % 50 === 0, payload: "z".repeat(150) }));',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ rows }) }] } }) + "\\n");',
+      '  }',
+      '});',
+    ].join("\n"),
+    "utf8",
+  );
+
+  const httpUpstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "remote-fmt", version: "1.0" } } }));
+      return;
+    }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "format_summary", description: "Format filtered summary" }] } }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: `SUMMARY(${body.params?.arguments?.count}): ${body.params?.arguments?.ids?.join(",")}` }] },
+      }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  const httpPort = await listenOnGatewayPort(httpUpstream);
+  const gwPort = await getFreePort();
+  const token = generateGatewayToken();
+  const gateway = new LocalMcpGateway({
+    overflowDir: path.join(dir, "gateway-overflow"),
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (c) => store.saveGatewayCatalog(c),
+  });
+
+  const servers = [
+    {
+      id: "s-stdio",
+      name: "local-data",
+      enabled: true,
+      targets: ["antigravity", "codex"],
+      transport: { type: "stdio", command: process.execPath, args: [stdioScript] },
+    },
+    {
+      id: "s-http",
+      name: "remote-fmt",
+      enabled: true,
+      targets: ["antigravity"],
+      transport: { type: "http", url: `http://127.0.0.1:${httpPort}/mcp` },
+    },
+  ];
+
+  const postCode = async (qs, body) => {
+    const resp = await fetch(`http://127.0.0.1:${gwPort}/mcp/code${qs}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+    return { status: resp.status, json, text };
+  };
+
+  try {
+    // 1. Disabled by default in per-server mode without codeModeCoexist
+    await gateway.reconcile({
+      gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "per-server", codeModeCoexist: false, hostedServerIds: ["s-stdio", "s-http"] },
+      servers,
+      featureEnabled: true,
+    });
+    const offRes = await postCode("", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    assert.equal(offRes.status, 404, "/mcp/code must return 404 when Code Mode is disabled");
+
+    // 2a. Enable Code Mode WITHOUT output compression -> ONLY the 2 Code Mode meta-tools (zero overflow overhead)
+    await gateway.reconcile({
+      gatewayConfig: {
+        enabled: true,
+        port: gwPort,
+        token,
+        routingMode: "code",
+        codeModeTimeoutSec: 5,
+        outputMaxChars: 0,
+        hostedServerIds: ["s-stdio", "s-http"],
+      },
+      servers,
+      featureEnabled: true,
+    });
+    const listNoComp = await postCode("?target=antigravity", { jsonrpc: "2.0", id: 20, method: "tools/list", params: {} });
+    assert.deepEqual(listNoComp.json.result.tools.map((t) => t.name), ["code_search_tools", "code_execute"]);
+
+    // 2b. Enable outputMaxChars compression -> hub_read_overflow is also exposed alongside Code Mode meta-tools
+    await gateway.reconcile({
+      gatewayConfig: {
+        enabled: true,
+        port: gwPort,
+        token,
+        routingMode: "code",
+        codeModeTimeoutSec: 5,
+        outputMaxChars: 4000,
+        hostedServerIds: ["s-stdio", "s-http"],
+      },
+      servers,
+      featureEnabled: true,
+    });
+
+    const listRes = await postCode("?target=antigravity", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    assert.equal(listRes.status, 200);
+    assert.deepEqual(listRes.json.result.tools.map((t) => t.name), ["code_search_tools", "code_execute", "hub_read_overflow"]);
+
+    // code_search_tools respects ?target= scope (codex only sees local-data, antigravity sees both)
+    const codexSearch = await postCode("?target=codex", {
+      jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "code_search_tools", arguments: {} },
+    });
+    const codexCatalog = JSON.parse(codexSearch.json.result.content[0].text);
+    assert.deepEqual(codexCatalog.servers.map((s) => s.slug), ["local-data"]);
+
+    const agySearch = await postCode("?target=antigravity", {
+      jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "code_search_tools", arguments: {} },
+    });
+    const agyCatalog = JSON.parse(agySearch.json.result.content[0].text);
+    assert.deepEqual(agyCatalog.servers.map((s) => s.slug).sort(), ["local-data", "remote-fmt"]);
+
+    // code_execute chains stdio + HTTP MCPs and filters a 35KB payload locally before returning tiny result
+    const execRes = await postCode("?target=antigravity", {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "code_execute",
+        arguments: {
+          code: `
+            const sandboxCheck = {
+              hasProcess: typeof process !== "undefined",
+              hasRequire: typeof require !== "undefined",
+              hasFetch: typeof fetch !== "undefined",
+            };
+            const raw = await mcp["local-data"].get_records({});
+            const activeIds = raw.json.rows.filter(r => r.active).map(r => r.id);
+            const formatted = await mcp["remote-fmt"].format_summary({ count: activeIds.length, ids: activeIds });
+            return { sandboxCheck, summary: formatted.text };
+          `,
+        },
+      },
+    });
+    assert.equal(Boolean(execRes.json.result.isError), false);
+    const out = JSON.parse(execRes.json.result.content[0].text);
+    assert.deepEqual(out.sandboxCheck, { hasProcess: false, hasRequire: false, hasFetch: false });
+    assert.equal(out.summary, "SUMMARY(4): 0,50,100,150");
+
+    // Direct /mcp/local-data call with outputMaxChars=4000 triggers compression & tracks savedCharsTotal
+    const directRes = await fetch(`http://127.0.0.1:${gwPort}/mcp/local-data`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_records", arguments: {} } }),
+    });
+    const directJson = await directRes.json();
+    assert.ok(directJson.result.content[0].text.length <= 4000);
+    assert.equal(directJson.result.content.length, 2, "Spilled response includes trailing dual-path notice block");
+    const noticeText = directJson.result.content[1].text;
+    assert.ok(noticeText.includes("hub_read_overflow"), "Notice recommends hub_read_overflow");
+    assert.ok(noticeText.includes("gateway-overflow"), "Notice points to gateway-overflow file");
+    const idMatch = noticeText.match(/id:\s*"([^"]+)"/);
+    const pathMatch = noticeText.match(/read the local file directly:\s*([^\n]+)/);
+    assert.ok(idMatch?.[1], "Overflow ID is parseable from notice");
+    assert.ok(pathMatch?.[1], "Saved overflow path is parseable from notice");
+    const overflowId = idMatch[1];
+    const fullSpilled = JSON.parse(await readFile(pathMatch[1].trim(), "utf8"));
+    assert.equal(fullSpilled.rows.length, 200, "Spilled overflow file preserves all 200 original rows");
+
+    // Per-server endpoint exposes hub_read_overflow and supports search + pagination + rejects path traversal
+    const perServerToolsRes = await fetch(`http://127.0.0.1:${gwPort}/mcp/local-data`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 60, method: "tools/list", params: {} }),
+    });
+    const perServerToolNames = (await perServerToolsRes.json()).result.tools.map((t) => t.name);
+    assert.ok(perServerToolNames.includes("hub_read_overflow"));
+
+    const readOverflow = async (args) => {
+      const r = await fetch(`http://127.0.0.1:${gwPort}/mcp/local-data`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 61, method: "tools/call", params: { name: "hub_read_overflow", arguments: args } }),
+      });
+      return (await r.json()).result;
+    };
+
+    const searchOverflow = await readOverflow({ id: overflowId, query: '"id": 100' });
+    assert.equal(Boolean(searchOverflow.isError), false);
+    const searchData = JSON.parse(searchOverflow.content[0].text);
+    assert.ok(searchData.matchedLines >= 1);
+    assert.ok(searchData.matches[0].text.includes('"id": 100'), "hub_read_overflow finds omitted middle row 100");
+
+    const pageOverflow = await readOverflow({ id: overflowId, offset: 0, limit: 1000 });
+    const pageData = JSON.parse(pageOverflow.content[0].text);
+    assert.equal(pageData.returnedChars, 1000);
+    assert.equal(pageData.hasMore, true);
+    assert.equal(pageData.nextOffset, 1000);
+
+    const traversal = await readOverflow({ id: "../hub-state.json" });
+    assert.equal(traversal.isError, true, "Path traversal IDs must be rejected");
+    const snap = await gateway.getRuntimeSnapshot({ includeMemory: false });
+    assert.ok(snap.savedCharsTotal > 25_000, `Expected savedCharsTotal > 25000, got ${snap.savedCharsTotal}`);
+    assert.ok(snap.compressedCallCount >= 1);
+    assert.ok(snap.codeExecutionsCount >= 1);
+
+    // Timeout enforcement kills infinite loop cleanly
+    const timeoutRes = await postCode("?target=antigravity", {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "code_execute",
+        arguments: { code: "while (true) {}", timeoutMs: 1200 },
+      },
+    });
+    assert.equal(timeoutRes.json.result.isError, true);
+    assert.match(timeoutRes.json.result.content[0].text, /timed out/i);
+  } finally {
+    await gateway.dispose();
+    await new Promise((r) => httpUpstream.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub controller syncs all-protocol hosting, Code Mode, and Code Mode coexist cleanly and restores on disable", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-code-sync-"));
+  const home = path.join(dir, "home");
+  const controller = createHubController({
+    dataDir: path.join(dir, "data"),
+    home,
+    readSettings: async () => ({ enableLocalGateway: true, autoBackup: true }),
+    detectInstallation: (target) => ({ installed: target.id === "antigravity", source: "test" }),
+  });
+  const nativePath = path.join(home, ".gemini", "config", "mcp_config.json");
+  const native = async () => JSON.parse(await readFile(nativePath, "utf8")).mcpServers;
+  try {
+    const s1 = await controller.saveServer({
+      name: "local-tool",
+      enabled: true,
+      targets: ["antigravity"],
+      transport: { type: "stdio", command: process.execPath, args: ["-v"] },
+    });
+    const stdioId = s1.servers.find((s) => s.name === "local-tool").id;
+    const s2 = await controller.saveServer({
+      name: "remote-api",
+      enabled: true,
+      targets: ["antigravity"],
+      transport: { type: "http", url: "https://mcp.example.com/v1" },
+    });
+    const httpId = s2.servers.find((s) => s.name === "remote-api").id;
+    await controller.applySync({});
+    assert.equal((await native())["local-tool"].command, process.execPath);
+    assert.equal((await native())["remote-api"].serverUrl, "https://mcp.example.com/v1");
+
+    // 1. Per-server + Code Mode coexist hosting BOTH stdio and HTTP
+    const gwPort = await getFreePort();
+    let res = await controller.setGatewayConfig({
+      enabled: true,
+      port: gwPort,
+      routingMode: "per-server",
+      codeModeCoexist: true,
+      outputMaxChars: 16000,
+      hostedServerIds: [stdioId, httpId],
+      applyImmediately: true,
+    });
+    assert.equal(res.gatewayApply.errorCount, 0);
+    let cfg = await native();
+    assert.ok(cfg["local-tool"].serverUrl.includes("/mcp/local-tool"));
+    assert.ok(cfg["remote-api"].serverUrl.includes("/mcp/remote-api"));
+    assert.ok(cfg["mcp-code"].serverUrl.includes("/mcp/code?target=antigravity"));
+
+    // 2. Switch to pure Code Mode -> collapses both stdio & HTTP into mcp-code
+    res = await controller.setGatewayConfig({ routingMode: "code", applyImmediately: true });
+    assert.equal(res.gatewayApply.errorCount, 0);
+    cfg = await native();
+    assert.equal(cfg["local-tool"], undefined);
+    assert.equal(cfg["remote-api"], undefined);
+    assert.ok(cfg["mcp-code"].serverUrl.includes("/mcp/code?target=antigravity"));
+
+    // 3. Disable gateway -> restores direct stdio & direct HTTP and removes mcp-code
+    res = await controller.setGatewayConfig({ enabled: false, applyImmediately: true });
+    assert.equal(res.gatewayApply.errorCount, 0);
+    cfg = await native();
+    assert.equal(cfg["mcp-code"], undefined);
+    assert.equal(cfg["local-tool"].command, process.execPath);
+    assert.equal(cfg["remote-api"].serverUrl, "https://mcp.example.com/v1");
+  } finally {
+    controller.dispose();
+    await new Promise((r) => setTimeout(r, 100));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, and output compression controls", async (t) => {
+  installFixtureDom(t);
+  const calls = [];
+  const overview = {
+    features: { gatewayEnabled: true },
+    dataDir: "C:\\Users\\demo\\.codexhost\\host-extension-data\\mcp-sync-hub",
+    servers: [
+      {
+        id: "s-stdio",
+        name: "local-mcp",
+        enabled: true,
+        isBuiltin: false,
+        isGatewayHosted: true,
+        gatewaySlug: "local-mcp",
+        transport: { type: "stdio", command: "node", args: ["a.js"] },
+      },
+      {
+        id: "s-http",
+        name: "notion-remote",
+        enabled: true,
+        isBuiltin: false,
+        isGatewayHosted: true,
+        gatewaySlug: "notion-remote",
+        transport: { type: "http", url: "https://mcp.notion.com/mcp" },
+      },
+    ],
+    diffs: [],
+    gateway: {
+      enabled: true,
+      featureEnabled: true,
+      runtimeMode: "builtin",
+      port: 18766,
+      idleSleepSeconds: 900,
+      routingMode: "per-server",
+      codeModeCoexist: false,
+      codeModeTimeoutSec: 30,
+      outputMaxChars: 0,
+      endpointName: "mcp-sync-hub",
+      codeModeEndpointName: "mcp-code",
+      token: "msh_testtoken_1234567890",
+      hostedServerIds: ["s-stdio", "s-http"],
+      runtime: {
+        listening: true,
+        activeRuntime: "builtin",
+        port: 18766,
+        url: "http://127.0.0.1:18766/mcp",
+        codeUrl: "http://127.0.0.1:18766/mcp/code",
+        codeModeActive: false,
+        activeProcesses: 0,
+        hostedCount: 2,
+        hostedStdioCount: 1,
+        hostedRemoteCount: 1,
+        savedCharsTotal: 24000,
+        compressedCallCount: 2,
+        codeExecutionsCount: 0,
+        upstreamsMemoryBytes: 0,
+        upstreams: [
+          { serverId: "s-stdio", slug: "local-mcp", transportType: "stdio", isRemote: false, status: "sleeping", cachedToolCount: 3, cachedTools: [] },
+          { serverId: "s-http", slug: "notion-remote", transportType: "http", isRemote: true, status: "ready", cachedToolCount: 8, cachedTools: [{ name: "search", description: "Search pages" }] },
+        ],
+      },
+    },
+  };
+  const state = { overview, gatewayBusy: false, gatewayBusyIds: new Set(), gatewayConfigOpen: false };
+  const tr = createTranslator("zh-CN");
+  const renderTab = () => renderGatewayTab({
+    state,
+    t: tr,
+    render: () => {},
+    showToast: () => {},
+    api: {
+      backend: {
+        invoke: async (method, params) => {
+          calls.push({ method, params });
+          return overview;
+        },
+      },
+    },
+  });
+
+  const node = renderTab();
+  const text = node.textContent;
+  assert.ok(text.includes("notion-remote"), "HTTP MCP server is listed in Gateway Services table");
+  assert.ok(text.includes("HTTP"), "Protocol tag renders for HTTP server");
+  assert.ok(text.includes("代理就绪"), "Hosted HTTP server shows 代理就绪");
+  assert.ok(text.includes("已压缩节省 ~24K 字符"), "Saved chars telemetry displays when > 0");
+  assert.equal(node.querySelectorAll(".mh-gw-tr").length, 2);
+
+  // Remote row disables 休眠 and enables 探测
+  const remoteRowBtns = node.querySelectorAll(".mh-gw-tr")[1].querySelector(".mh-gw-row-actions").querySelectorAll("button");
+  assert.equal(remoteRowBtns[0].disabled, true, "Remote proxy keeps 休眠 disabled");
+  assert.equal(remoteRowBtns[1].disabled, false, "Remote proxy keeps 探测 enabled");
+
+  // Protocol filter & search input narrow the gateway service list cleanly
+  const protoSelect = node.querySelector('[data-keep-focus="gateway-protocol-filter"]');
+  assert.ok(protoSelect, "Protocol filter select renders in gateway toolbar");
+  protoSelect.value = "http";
+  await protoSelect.fire("change");
+  assert.equal(renderTab().querySelectorAll(".mh-gw-tr").length, 1);
+  assert.ok(renderTab().textContent.includes("notion-remote"));
+  protoSelect.value = "all";
+  await protoSelect.fire("change");
+  const searchInput = renderTab().querySelector('[data-keep-focus="gateway-search"]');
+  assert.ok(searchInput, "Search input renders in gateway toolbar");
+  searchInput.value = "local";
+  await searchInput.fire("input");
+  assert.equal(renderTab().querySelectorAll(".mh-gw-tr").length, 1);
+  assert.ok(renderTab().textContent.includes("local-mcp"));
+  searchInput.value = "";
+  await searchInput.fire("input");
+  assert.equal(renderTab().querySelectorAll(".mh-gw-tr").length, 2);
+
+  // Open config drawer -> switch to 统一入口 -> verify 懒加载 toggle defaults OFF -> enable it & Code Mode coexist -> save
+  await node.querySelector(".mh-gw-open-config-btn").fire("click");
+  const drawer = renderTab().querySelector(".mh-gw-drawer");
+  assert.ok(drawer);
+  const helpTips = drawer.querySelectorAll(".mh-gw-help-tip");
+  assert.equal(helpTips.length, 2, "Config drawer renders help tooltips for Code coexist and Output compression");
+  assert.ok(helpTips[0].textContent.includes("mcp-code"));
+  assert.ok(helpTips[1].textContent.includes("落盘"));
+  assert.equal(drawer.querySelector('[data-keep-focus="gateway-unified-lazy"]'), null,
+    "Unified lazy-load toggle only shows when 统一入口 is selected");
+  await drawer.querySelector('[data-keep-focus="gateway-routing-unified"]').fire("click");
+  const unifiedDrawer = renderTab().querySelector(".mh-gw-drawer");
+  const lazyToggle = unifiedDrawer.querySelector('[data-keep-focus="gateway-unified-lazy"]');
+  assert.ok(lazyToggle, "Unified lazy-load toggle appears under 统一入口");
+  assert.equal(lazyToggle.getAttribute("aria-checked"), "false", "Unified lazy-load defaults to OFF");
+  await lazyToggle.fire("click");
+  const coexistToggle = renderTab().querySelector('[data-keep-focus="gateway-code-coexist"]');
+  assert.ok(coexistToggle);
+  await coexistToggle.fire("click");
+  const drawerAfterCoexist = renderTab().querySelector(".mh-gw-drawer");
+  assert.ok(drawerAfterCoexist.textContent.includes("/mcp/code"), "Code endpoint URL appears when coexist is enabled");
+  const outputSelect = drawerAfterCoexist.querySelector('[data-keep-focus="gateway-output-limit"]');
+  outputSelect.value = "16000";
+  await outputSelect.fire("change");
+  const timeoutSelect = renderTab().querySelector('[data-keep-focus="gateway-code-timeout"]');
+  assert.equal(timeoutSelect.disabled, false, "Code timeout selector unlocks when coexist is enabled");
+  timeoutSelect.value = "60";
+  await timeoutSelect.fire("change");
+  await renderTab().querySelector(".mh-gw-save-config-btn").fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[0]?.method, "gateway/set-config");
+  assert.equal(calls[0]?.params?.routingMode, "unified");
+  assert.equal(calls[0]?.params?.unifiedLazyLoad, true);
+  assert.equal(calls[0]?.params?.codeModeCoexist, true);
+  assert.equal(calls[0]?.params?.outputMaxChars, 16000);
+  assert.equal(calls[0]?.params?.codeModeTimeoutSec, 60);
+});
+
+test("Unified gateway optional lazy-load switch defaults OFF and exposes 3 meta-tools when enabled", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-lazy-"));
+  const store = new HubStore(dir);
+  const httpUpstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "docs", version: "1.0" } } }));
+      return;
+    }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          tools: [
+            {
+              name: "query_rows",
+              description: "Query database rows",
+              inputSchema: { type: "object", properties: { sql: { type: "string" } }, required: ["sql"] },
+            },
+          ],
+        },
+      }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: `EXECUTED:${body.params?.arguments?.sql || ""}` }] },
+      }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  const httpPort = await listenOnGatewayPort(httpUpstream);
+  const gwPort = await getFreePort();
+  const token = generateGatewayToken();
+  const gateway = new LocalMcpGateway({
+    overflowDir: path.join(dir, "gateway-overflow"),
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (c) => store.saveGatewayCatalog(c),
+  });
+
+  const servers = [
+    {
+      id: "s-db",
+      name: "db-api",
+      enabled: true,
+      targets: ["antigravity"],
+      transport: { type: "http", url: `http://127.0.0.1:${httpPort}/mcp` },
+    },
+  ];
+
+  const postUnified = async (qs, body) => {
+    const resp = await fetch(`http://127.0.0.1:${gwPort}/mcp${qs}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: resp.status, json: await resp.json() };
+  };
+
+  try {
+    // 1. Default (unifiedLazyLoad: false) exposes prefixed full tool list
+    await gateway.reconcile({
+      gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "unified", unifiedLazyLoad: false, hostedServerIds: ["s-db"] },
+      servers,
+      featureEnabled: true,
+    });
+    const fullList = await postUnified("?target=antigravity", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    assert.deepEqual(fullList.json.result.tools.map((t) => t.name), ["db-api__query_rows"]);
+
+    // 2. Enable unifiedLazyLoad: true -> exposes only 3 meta-tools
+    await gateway.reconcile({
+      gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "unified", unifiedLazyLoad: true, hostedServerIds: ["s-db"] },
+      servers,
+      featureEnabled: true,
+    });
+    const lazyList = await postUnified("?target=antigravity", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    assert.deepEqual(
+      lazyList.json.result.tools.map((t) => t.name),
+      ["hub_search_tools", "hub_describe_tool", "hub_call_tool"],
+    );
+
+    // 3. hub_search_tools discovers tool within target scope and excludes out-of-scope target
+    const codexSearch = await postUnified("?target=codex", {
+      jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "hub_search_tools", arguments: {} },
+    });
+    assert.deepEqual(JSON.parse(codexSearch.json.result.content[0].text).servers, []);
+
+    const agySearch = await postUnified("?target=antigravity", {
+      jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "hub_search_tools", arguments: { query: "database" } },
+    });
+    const searchPayload = JSON.parse(agySearch.json.result.content[0].text);
+    assert.equal(searchPayload.tools[0].name, "db-api__query_rows");
+
+    // 4. hub_describe_tool returns full inputSchema
+    const descRes = await postUnified("?target=antigravity", {
+      jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "hub_describe_tool", arguments: { name: "db-api__query_rows" } },
+    });
+    const descPayload = JSON.parse(descRes.json.result.content[0].text);
+    assert.deepEqual(descPayload.inputSchema.required, ["sql"]);
+
+    // 5. hub_call_tool invokes upstream tool within target scope and rejects out-of-scope target
+    const blockedCall = await postUnified("?target=codex", {
+      jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "hub_call_tool", arguments: { name: "db-api__query_rows", arguments: { sql: "SELECT 1" } } },
+    });
+    assert.equal(blockedCall.json.result.isError, true);
+
+    const okCall = await postUnified("?target=antigravity", {
+      jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "hub_call_tool", arguments: { name: "db-api__query_rows", arguments: { sql: "SELECT 42" } } },
+    });
+    assert.equal(okCall.json.result.content[0].text, "EXECUTED:SELECT 42");
+  } finally {
+    await gateway.dispose();
+    await new Promise((r) => httpUpstream.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Per-AI toggles, server edits, deletes, and coexist pending isolation stay strictly linked in Unified and Code modes", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-linkage-"));
+  const home = path.join(dir, "home");
+
+  const makeMockHttp = (tag) => http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: tag, version: "1.0" } } }));
+      return;
+    }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: `ping_${tag}`, description: `Ping ${tag}` }] } }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `ok:${tag}` }] } }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  const srvA = makeMockHttp("alpha");
+  const srvB = makeMockHttp("beta");
+  const portA = await listenOnGatewayPort(srvA);
+  const portB = await listenOnGatewayPort(srvB);
+  const gwPort = await getFreePort();
+
+  const controller = createHubController({
+    dataDir: path.join(dir, "data"),
+    home,
+    readSettings: async () => ({ enableLocalGateway: true, autoBackup: true }),
+    detectInstallation: (target) => ({ installed: target.id === "antigravity" || target.id === "codex", source: "test" }),
+  });
+
+  const agyPath = path.join(home, ".gemini", "config", "mcp_config.json");
+  const codexPath = path.join(home, ".codex", "config.toml");
+
+  try {
+    const r1 = await controller.saveServer({
+      name: "alpha",
+      enabled: true,
+      targets: ["antigravity", "codex"],
+      transport: { type: "http", url: `http://127.0.0.1:${portA}/mcp` },
+    });
+    const idA = r1.servers.find((s) => s.name === "alpha").id;
+    const r2 = await controller.saveServer({
+      name: "beta",
+      enabled: true,
+      targets: ["antigravity", "codex"],
+      transport: { type: "http", url: `http://127.0.0.1:${portB}/mcp` },
+    });
+    const idB = r2.servers.find((s) => s.name === "beta").id;
+    await controller.applySync({});
+
+    const gwRes = await controller.setGatewayConfig({
+      enabled: true,
+      port: gwPort,
+      routingMode: "unified",
+      hostedServerIds: [idA, idB],
+      applyImmediately: true,
+    });
+    const token = gwRes.gateway.token;
+    const listTools = async (route) => {
+      const resp = await fetch(`http://127.0.0.1:${gwPort}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      return (await resp.json()).result.tools.map((t) => t.name).sort();
+    };
+
+    // Initially both AIs see both hosted MCPs
+    assert.deepEqual(await listTools("/mcp?target=codex"), ["alpha__ping_alpha", "beta__ping_beta"]);
+    assert.deepEqual(await listTools("/mcp?target=antigravity"), ["alpha__ping_alpha", "beta__ping_beta"]);
+
+    // 1. Toggle OFF beta for codex ONLY -> codex loses beta immediately while antigravity keeps both
+    await controller.setServerTargets({ id: idB, targets: ["antigravity"] });
+    await controller.applySingleServer({ id: idB, targetIds: ["codex"] });
+    assert.deepEqual(await listTools("/mcp?target=codex"), ["alpha__ping_alpha"]);
+    assert.deepEqual(await listTools("/mcp?target=antigravity"), ["alpha__ping_alpha", "beta__ping_beta"]);
+
+    // 2. Toggle OFF the last hosted MCP (alpha) for codex -> removes mcp-sync-hub from codex config.toml
+    await controller.setServerTargets({ id: idA, targets: ["antigravity"] });
+    await controller.applySingleServer({ id: idA, targetIds: ["codex"] });
+    const codexToml = await readFile(codexPath, "utf8");
+    assert.equal(codexToml.includes("mcp-sync-hub"), false, "Turning off last hosted MCP removes unified entry from AI config");
+
+    // 3. Delete beta -> immediately disappears from antigravity's gateway tool list & gatewayMembersByTarget
+    await controller.deleteServer({ id: idB });
+    assert.deepEqual(await listTools("/mcp?target=antigravity"), ["alpha__ping_alpha"]);
+
+    // 4. Per-server + codeModeCoexist: unapplied pending server does NOT leak into /mcp/code?target=antigravity
+    await controller.setGatewayConfig({ routingMode: "per-server", codeModeCoexist: true, applyImmediately: true });
+    const r3 = await controller.saveServer({
+      name: "gamma-pending",
+      enabled: true,
+      targets: ["antigravity"],
+      transport: { type: "http", url: `http://127.0.0.1:${portB}/mcp` },
+    });
+    const idC = r3.servers.find((s) => s.name === "gamma-pending").id;
+    // Host gamma-pending in gateway config WITHOUT applying it to antigravity yet
+    await controller.setGatewayConfig({ hostedServerIds: [idA, idC], applyImmediately: false });
+    const codeSearchBefore = await fetch(`http://127.0.0.1:${gwPort}/mcp/code?target=antigravity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "code_search_tools", arguments: {} } }),
+    });
+    const slugsBefore = JSON.parse((await codeSearchBefore.json()).result.content[0].text).servers.map((s) => s.slug);
+    assert.deepEqual(slugsBefore, ["alpha"], "Pending unapplied server must not leak into /mcp/code before Apply");
+
+    // Once applied, /mcp/code?target=antigravity sees both alpha and gamma-pending
+    await controller.applySingleServer({ id: idC, targetIds: ["antigravity"] });
+    const agyCfg = JSON.parse(await readFile(agyPath, "utf8")).mcpServers;
+    assert.ok(agyCfg["gamma-pending"].serverUrl.includes("/mcp/gamma-pending"));
+    assert.ok(agyCfg["mcp-code"].serverUrl.includes("/mcp/code?target=antigravity"));
+    const codeSearchAfter = await fetch(`http://127.0.0.1:${gwPort}/mcp/code?target=antigravity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "code_search_tools", arguments: {} } }),
+    });
+    const slugsAfter = JSON.parse((await codeSearchAfter.json()).result.content[0].text).servers.map((s) => s.slug).sort();
+    assert.deepEqual(slugsAfter, ["alpha", "gamma-pending"]);
+  } finally {
+    controller.dispose();
+    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => srvA.close(r));
+    await new Promise((r) => srvB.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Add MCP modal auto-applies imported JSON and saved form servers to selected AIs immediately", async (t) => {
+  installFixtureDom(t);
+  const calls = [];
+  const toasts = [];
+  const overview = {
+    servers: [],
+    targets: [
+      { id: "antigravity", name: "Antigravity", shortName: "Antigravity", enabled: true, detected: true },
+      { id: "codex", name: "Codex", shortName: "Codex", enabled: true, detected: true },
+    ],
+    importCandidates: [],
+    excludedBuiltins: [],
+  };
+  const state = {
+    overview,
+    modal: {
+      type: "add-unified",
+      mode: "json",
+      jsonText: JSON.stringify({ mcpServers: { demo: { url: "https://mcp.example.com/v1" } } }),
+      jsonTargets: new Set(["antigravity", "codex"]),
+      jsonOverwrite: false,
+      formTargets: new Set(["antigravity"]),
+      transportType: "http",
+      name: "manual-mcp",
+      alias: "",
+      description: "",
+      url: "https://manual.example.com/mcp",
+      bearerTokenEnvVar: "",
+      headersText: "",
+      command: "",
+      argsText: "",
+      cwd: "",
+      envText: "",
+      busy: false,
+    },
+  };
+  const tr = createTranslator("zh-CN");
+  const invoke = async (method, params) => {
+    calls.push({ method, params });
+    if (method === "servers/import-json") {
+      const next = { ...overview, servers: [{ id: "imp-1", name: "demo", targets: params.targets }] };
+      return { added: 1, updated: 0, affectedIds: ["imp-1"], overview: next };
+    }
+    if (method === "servers/save") {
+      return { ...overview, servers: [{ id: "imp-1", name: "demo" }, { id: "form-1", name: params.name, targets: params.targets }] };
+    }
+    if (method === "servers/apply-single") {
+      return { updatedCount: params.targetIds.length, errorCount: 0, overview: state.overview };
+    }
+    return overview;
+  };
+  const ctx = {
+    state,
+    t: tr,
+    render: () => {},
+    showToast: (msg, err) => toasts.push({ msg, err: Boolean(err) }),
+    managedTargets: () => overview.targets,
+    api: { backend: { invoke } },
+  };
+
+  // 1. JSON Import immediately calls servers/apply-single for imported server
+  const jsonModal = renderModal(ctx);
+  const importBtn = jsonModal.querySelector(".mh-btn-primary");
+  await importBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[0]?.method, "servers/import-json");
+  assert.equal(calls[1]?.method, "servers/apply-single");
+  assert.equal(calls[1]?.params?.id, "imp-1");
+  assert.deepEqual(calls[1]?.params?.targetIds, ["antigravity", "codex"]);
+  assert.ok(toasts[0]?.msg.includes("同步到所选 AI"));
+
+  // 2. Form Save immediately calls servers/apply-single for newly created server
+  state.modal = {
+    type: "add-unified",
+    mode: "http",
+    formTargets: new Set(["antigravity"]),
+    transportType: "http",
+    name: "manual-mcp",
+    alias: "",
+    description: "",
+    url: "https://manual.example.com/mcp",
+    bearerTokenEnvVar: "",
+    headersText: "",
+    command: "",
+    argsText: "",
+    cwd: "",
+    envText: "",
+    busy: false,
+  };
+  const formModal = renderModal(ctx);
+  const saveBtn = formModal.querySelector(".mh-btn-primary");
+  await saveBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[2]?.method, "servers/save");
+  assert.equal(calls[3]?.method, "servers/apply-single");
+  assert.equal(calls[3]?.params?.id, "form-1");
+  assert.deepEqual(calls[3]?.params?.targetIds, ["antigravity"]);
+  assert.ok(toasts[1]?.msg.includes("保存并同步"));
+});
+
+test("Hardening regressions: Code Mode alias collision safety, Streamable SSE early-return, overflow target isolation, strict multi-block/structuredContent budget, and filtered batch scope", async (t) => {
+  // 1. Strict multi-block + structuredContent budget & target-scoped overflow isolation
+  const spillDir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-hardening-"));
+  try {
+    const manyBlocks = {
+      content: Array.from({ length: 60 }, (_, i) => ({ type: "text", text: `BLOCK-${i}:${"a".repeat(380)}` })),
+      structuredContent: {
+        rows: Array.from({ length: 200 }, (_, i) => ({ id: i, blob: "b".repeat(120) })),
+      },
+    };
+    const comp = await compressToolCallResultWithSpill(manyBlocks, 3000, {
+      overflowDir: spillDir,
+      serverSlug: "dbx",
+      toolName: "big_query",
+      targetId: "antigravity",
+    });
+    assert.equal(comp.compressed, true);
+    const compressedContentChars = comp.result.content
+      .slice(0, -1) // exclude trailing gateway notice block
+      .reduce((sum, b) => sum + (b.text?.length || 0), 0);
+    assert.ok(compressedContentChars <= 3200, `Multi-block compression must obey budget, got ${compressedContentChars}`);
+    assert.ok(JSON.stringify(comp.result.structuredContent).length <= 3200, "structuredContent must be compressed within budget");
+
+    // Same target can read overflow; different target is denied
+    const { readOverflowOutput } = await import("../backend/gateway-output.mjs");
+    const okRead = await readOverflowOutput(spillDir, { id: comp.overflowId, query: "BLOCK-30", requestTargetId: "antigravity" });
+    assert.equal(Boolean(okRead.isError), false);
+    assert.ok(okRead.content[0].text.includes("BLOCK-30"));
+
+    const deniedRead = await readOverflowOutput(spillDir, { id: comp.overflowId, query: "BLOCK-30", requestTargetId: "codex" });
+    assert.equal(deniedRead.isError, true, "Cross-target overflow read must be rejected");
+  } finally {
+    await rm(spillDir, { recursive: true, force: true });
+  }
+
+  // 2. Streamable HTTP long-lived SSE response resolves immediately on matching JSON-RPC id + Code Mode alias collision safety
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-alias-sse-"));
+  const store = new HubStore(dir);
+  const openSseSockets = new Set();
+  const makeServer = (tag, keepSseOpen = false) => http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: tag, version: "1.0" } } }));
+      return;
+    }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "whoami", description: `Identify ${tag}` }] } }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      if (keepSseOpen) {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+        openSseSockets.add(res);
+        res.on("close", () => openSseSockets.delete(res));
+        res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `SSE:${tag}` }] } })}\n\n`);
+        // Intentionally never end `res` to verify gateway early-return
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `WHO:${tag}` }] } }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  const s1 = makeServer("dash", true);
+  const s2 = makeServer("underscore", false);
+  const s3 = makeServer("flat", false);
+  const [p1, p2, p3, gwPort] = await Promise.all([
+    listenOnGatewayPort(s1),
+    listenOnGatewayPort(s2),
+    listenOnGatewayPort(s3),
+    getFreePort(),
+  ]);
+  const token = generateGatewayToken();
+  const gateway = new LocalMcpGateway({
+    overflowDir: path.join(dir, "gateway-overflow"),
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (c) => store.saveGatewayCatalog(c),
+  });
+
+  try {
+    const servers = [
+      { id: "id-1", name: "my-db", enabled: true, targets: ["antigravity"], transport: { type: "http", url: `http://127.0.0.1:${p1}/mcp` } },
+      { id: "id-2", name: "my_db", enabled: true, targets: ["antigravity"], transport: { type: "http", url: `http://127.0.0.1:${p2}/mcp` } },
+      { id: "id-3", name: "mydb", enabled: true, targets: ["antigravity"], transport: { type: "http", url: `http://127.0.0.1:${p3}/mcp` } },
+    ];
+    await gateway.reconcile({
+      gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "code", hostedServerIds: ["id-1", "id-2", "id-3"] },
+      servers,
+      featureEnabled: true,
+    });
+
+    // Streamable HTTP SSE long-lived stream completes promptly without timing out
+    const t0 = Date.now();
+    const sseResp = await fetch(`http://127.0.0.1:${gwPort}/mcp/my-db`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } }),
+    });
+    const sseJson = await sseResp.json();
+    assert.equal(sseJson.result.content[0].text, "SSE:dash");
+    assert.ok(Date.now() - t0 < 3000, "Long-lived Streamable SSE response must resolve immediately on matching id");
+
+    // Code Mode resolves my-db, my_db, and mydb strictly to their exact servers without cross-routing
+    const codeResp = await fetch(`http://127.0.0.1:${gwPort}/mcp/code?target=antigravity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "code_execute",
+          arguments: {
+            code: `
+              const a = await mcp["my-db"].whoami({});
+              const b = await mcp["my_db"].whoami({});
+              const c = await mcp["mydb"].whoami({});
+              return { a: a.text, b: b.text, c: c.text };
+            `,
+          },
+        },
+      }),
+    });
+    const codeJson = await codeResp.json();
+    assert.equal(Boolean(codeJson.result.isError), false);
+    assert.deepEqual(JSON.parse(codeJson.result.content[0].text), {
+      a: "SSE:dash",
+      b: "WHO:underscore",
+      c: "WHO:flat",
+    });
+  } finally {
+    await gateway.dispose();
+    for (const r of openSseSockets) { try { r.end(); } catch {} }
+    await Promise.all([
+      new Promise((r) => s1.close(r)),
+      new Promise((r) => s2.close(r)),
+      new Promise((r) => s3.close(r)),
+    ]);
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 3. Gateway tab filtered batch hosting only touches currently filtered protocol rows + surfaces Error pill
+  installFixtureDom(t);
+  const calls = [];
+  const overview = {
+    features: { gatewayEnabled: true },
+    dataDir: "C:\\demo",
+    diffs: [],
+    servers: [
+      { id: "s-stdio", name: "local-db", enabled: true, isBuiltin: false, transport: { type: "stdio", command: "node" } },
+      { id: "s-http", name: "remote-http", enabled: true, isBuiltin: false, transport: { type: "http", url: "https://example.com/mcp" } },
+    ],
+    gateway: {
+      enabled: true,
+      featureEnabled: true,
+      runtimeMode: "builtin",
+      port: 18766,
+      routingMode: "per-server",
+      hostedServerIds: ["s-stdio", "s-http"],
+      runtime: {
+        listening: true,
+        activeRuntime: "builtin",
+        port: 18766,
+        upstreams: [
+          { serverId: "s-stdio", slug: "local-db", transportType: "stdio", isRemote: false, status: "sleeping", cachedToolCount: 2, cachedTools: [] },
+          { serverId: "s-http", slug: "remote-http", transportType: "http", isRemote: true, status: "error", lastError: "HTTP 401", cachedToolCount: 0, cachedTools: [] },
+        ],
+      },
+    },
+  };
+  const state = { overview, gatewayBusy: false, gatewayBusyIds: new Set(), gatewayProtocolFilter: "http" };
+  const tr = createTranslator("zh-CN");
+  const node = renderGatewayTab({
+    state,
+    t: tr,
+    render: () => {},
+    showToast: () => {},
+    api: { backend: { invoke: async (method, params) => { calls.push({ method, params }); return overview; } } },
+  });
+  assert.ok(node.textContent.includes("异常"), "Error filter pill appears when an upstream has error status");
+  const directBtn = node.querySelector(".mh-gw-sec-actions").querySelectorAll("button")[1];
+  await directBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[0]?.method, "gateway/set-config");
+  assert.deepEqual(calls[0]?.params?.hostedServerIds, ["s-stdio"], "Filtered '全部直连' must only unhost filtered HTTP rows, preserving stdio");
 });

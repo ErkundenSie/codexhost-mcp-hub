@@ -42,9 +42,11 @@ export function connectionState(server, probe, oauthEnabled, gatewayCtx = null) 
   if (server.isGatewayHosted && gatewayCtx) {
     if (!gatewayCtx.listening) return { key: "statusGatewayOffline", tone: "warn" };
     const up = gatewayCtx.upstreamsById?.get(server.id);
-    if (up?.status === "error") return { key: "statusFailed", tone: "danger" };
-    if (up?.status === "running") return { key: "statusGatewayRunning", tone: "ok" };
-    if (up?.status === "starting") return { key: "gatewayStateStarting", tone: "warn" };
+    if (!up) return { key: "statusGatewayOffline", tone: "warn" };
+    if (up.status === "error") return { key: "statusFailed", tone: "danger" };
+    if (up.status === "ready") return { key: "statusGatewayProxy", tone: "ok" };
+    if (up.status === "running") return { key: "statusGatewayRunning", tone: "ok" };
+    if (up.status === "starting") return { key: "gatewayStateStarting", tone: "warn" };
     return { key: "statusGatewayReady", tone: "ok" };
   }
   if (probe?.viaGateway) probe = null;
@@ -221,7 +223,9 @@ export function renderServersTab(ctx) {
     const gwRouteLabel = s.isGatewayHosted
       ? gatewayCtx?.routingMode === "per-server"
         ? `/mcp/${gwUp?.slug || s.gatewaySlug || s.name}`
-        : `/mcp (${gwUp?.slug || s.gatewaySlug || s.name}__*)`
+        : gatewayCtx?.routingMode === "code"
+          ? `/mcp/code (mcp.${gwUp?.slug || s.gatewaySlug || s.name}.*)`
+          : `/mcp (${gwUp?.slug || s.gatewaySlug || s.name}__*)`
       : "";
     const transportLabel = s.isGatewayHosted
       ? t("transportViaGateway")

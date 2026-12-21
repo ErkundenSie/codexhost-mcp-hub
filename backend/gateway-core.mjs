@@ -20,16 +20,21 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
-  detectBuiltinMcp,
   expandVscodeUserHome,
   gatewaySlugForServer,
   gatewaySlugsById,
+  isGatewayHostableServer,
   transportSignature,
 } from "../shared/models.mjs";
+import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-output.mjs";
 
 const execFileAsync = promisify(execFile);
+const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
+const MAX_CODE_MODE_CALLS = 50;
+const MAX_HTTP_UPSTREAM_BYTES = 8 * 1024 * 1024;
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
@@ -520,11 +525,604 @@ class StdioUpstreamWorker {
   }
 }
 
+function parseJsonRpcResponseText(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    const msgs = [];
+    let dataLines = [];
+    const flush = () => {
+      if (dataLines.length === 0) return;
+      const body = dataLines.join("\n").trim();
+      dataLines = [];
+      if (!body || body === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === "object") msgs.push(parsed);
+      } catch {
+        // Ignore non-JSON SSE event data
+      }
+    };
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) {
+        flush();
+        continue;
+      }
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    flush();
+    return msgs;
+  }
+}
+
+const MAX_CONCURRENT_CODE_RUNNERS = 4;
+const MAX_CONCURRENT_PROBES = 3;
+
+async function readStreamableSseUntilId(resp, targetId, maxBytes = MAX_HTTP_UPSTREAM_BYTES) {
+  if (!resp.body) return [];
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let buffer = "";
+  let dataLines = [];
+  const msgs = [];
+
+  const flushEvent = () => {
+    if (dataLines.length === 0) return null;
+    const raw = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!raw || raw === "[DONE]") return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === "object") msgs.push(item);
+        }
+      } else if (parsed && typeof parsed === "object") {
+        msgs.push(parsed);
+      }
+      return msgs.find((m) => m && m.id === targetId) || null;
+    } catch {
+      return null;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Upstream HTTP SSE response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        if (!line) {
+          if (flushEvent()) {
+            await reader.cancel().catch(() => {});
+            return msgs;
+          }
+          continue;
+        }
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim().startsWith("data:")) {
+      dataLines.push(buffer.trim().slice(5).trimStart());
+    }
+    flushEvent();
+    return msgs;
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
+async function readBoundedResponseText(resp, maxBytes = MAX_HTTP_UPSTREAM_BYTES) {
+  if (!resp.body) return "";
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Upstream HTTP response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * Remote/local Streamable HTTP & legacy SSE upstream proxy worker.
+ * Spawns zero child processes and consumes 0 MB of local worker memory.
+ */
+class HttpUpstreamWorker {
+  constructor({ server, home, resolveAuthHeaders, onStateChange }) {
+    this.server = server;
+    this.home = home;
+    this.resolveAuthHeaders = resolveAuthHeaders || null;
+    this.onStateChange = onStateChange;
+    this.isRemoteProxy = true;
+    this.child = null;
+    this.status = "ready";
+    this.sessionId = null;
+    this.initialized = false;
+    this.initPromise = null;
+    this.nextRpcId = 1;
+    this.lastError = null;
+    this.callCount = 0;
+    this.inFlight = 0;
+    this.transportSig = transportSignature(server.transport);
+    // Legacy SSE stream state
+    this.sseAbort = null;
+    this.sseEndpointUrl = null;
+    this.ssePending = new Map();
+  }
+
+  updateServer(server) {
+    const nextSig = transportSignature(server.transport);
+    this.server = server;
+    if (nextSig !== this.transportSig) {
+      this.transportSig = nextSig;
+      this.lastError = null;
+      return this.sleep();
+    }
+    return Promise.resolve();
+  }
+
+  resetIdleTimer() {}
+  getIdleRemainingSec() {
+    return null;
+  }
+
+  async #buildHeaders() {
+    const tr = this.server?.transport || {};
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    };
+    if (tr.headers && typeof tr.headers === "object") {
+      for (const [k, v] of Object.entries(tr.headers)) {
+        if (v !== undefined && v !== null) {
+          headers[k] = expandVscodeUserHome(String(v), this.home);
+        }
+      }
+    }
+    let extra = null;
+    if (this.resolveAuthHeaders) {
+      try {
+        extra = await this.resolveAuthHeaders(this.server);
+      } catch (err) {
+        if (this.server?.oauthHeaderManaged) {
+          for (const existingKey of Object.keys(headers)) {
+            if (existingKey.toLowerCase() === "authorization") delete headers[existingKey];
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          this.lastError = `OAuth token refresh failed: ${msg}`;
+          this.status = "error";
+          this.onStateChange?.();
+          throw new Error(this.lastError);
+        }
+      }
+    }
+    if (extra && typeof extra === "object") {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v === undefined || v === null || !String(v).trim()) continue;
+        if (k.toLowerCase() === "authorization") {
+          for (const existingKey of Object.keys(headers)) {
+            if (existingKey.toLowerCase() === "authorization") delete headers[existingKey];
+          }
+        }
+        headers[k] = String(v);
+      }
+    }
+    const hasAuth = Object.keys(headers).some(
+      (k) => k.toLowerCase() === "authorization" && String(headers[k] ?? "").trim(),
+    );
+    const envVar = typeof tr.bearerTokenEnvVar === "string" ? tr.bearerTokenEnvVar.trim() : "";
+    if (!hasAuth && envVar && process.env[envVar]) {
+      headers.Authorization = `Bearer ${String(process.env[envVar]).trim()}`;
+    }
+    if (this.sessionId) {
+      headers["mcp-session-id"] = this.sessionId;
+    }
+    return headers;
+  }
+
+  async #postStreamable(url, payload, timeoutMs, externalSignal = null) {
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const headers = await this.#buildHeaders();
+      const resp = await fetch(url, {
+        redirect: "error",
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const nextSession = resp.headers.get("mcp-session-id");
+      if (resp.ok && payload.method === "initialize" && nextSession) this.sessionId = nextSession;
+      if (!resp.ok) {
+        const text = await readBoundedResponseText(resp).catch(() => "");
+        const err = new Error(`Upstream HTTP ${resp.status}${text ? `: ${text.slice(0, 240)}` : ""}`);
+        err.httpStatus = resp.status;
+        throw err;
+      }
+      const ct = String(resp.headers.get("content-type") || "").toLowerCase();
+      if (ct.includes("text/event-stream") && payload.id !== undefined) {
+        const msgs = await readStreamableSseUntilId(resp, payload.id);
+        return { resp, msgs };
+      }
+      const text = await readBoundedResponseText(resp);
+      const msgs = parseJsonRpcResponseText(text);
+      return { resp, msgs };
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  async #ensureStreamableInitialized(url, timeoutMs) {
+    if (this.initPromise) return this.initPromise;
+    if (this.initialized) return;
+    this.initPromise = (async () => {
+      const id = this.nextRpcId++;
+      const { msgs } = await this.#postStreamable(
+        url,
+        {
+          jsonrpc: "2.0",
+          id,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "mcp-sync-hub-gateway", version: GATEWAY_VERSION },
+          },
+        },
+        timeoutMs,
+      );
+      const reply = msgs.find((m) => m?.id === id);
+      if (!reply?.result && !reply?.error) throw new Error("Missing upstream initialize response");
+      if (reply?.error) {
+        throw Object.assign(new Error(reply.error.message || "Upstream initialize error"), { rpcError: reply.error });
+      }
+      this.initialized = true;
+      // Fire notifications/initialized best-effort
+      await this.#postStreamable(
+        url,
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        Math.min(5000, timeoutMs),
+      ).catch(() => {});
+    })().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  async #connectLegacySse(url, timeoutMs) {
+    if (this.sseEndpointUrl && this.sseAbort && !this.sseAbort.signal.aborted) {
+      return this.sseEndpointUrl;
+    }
+    this.#closeSse();
+    const ac = new AbortController();
+    this.sseAbort = ac;
+    const headers = await this.#buildHeaders();
+    delete headers["Content-Type"];
+    headers.Accept = "text/event-stream";
+
+    let resp;
+    const connectTimer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      resp = await fetch(url, { method: "GET", redirect: "error", headers, signal: ac.signal });
+    } finally {
+      clearTimeout(connectTimer);
+    }
+    if (!resp.ok || !resp.body) {
+      ac.abort();
+      throw new Error(`Upstream SSE ${resp.status}`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "message";
+    let dataLines = [];
+
+    return new Promise((resolve, reject) => {
+      let resolved = false;
+      const timer = setTimeout(() => {
+        if (!resolved) {
+          resolved = true;
+          this.#closeSse();
+          reject(new Error(`Upstream SSE endpoint discovery timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+
+      const flushEvent = () => {
+        if (dataLines.length === 0) {
+          eventName = "message";
+          return;
+        }
+        const data = dataLines.join("\n").trim();
+        const ev = eventName || "message";
+        dataLines = [];
+        eventName = "message";
+        if (ev === "endpoint" && data) {
+          try {
+            if (resolved || this.sseAbort !== ac) return;
+            const endpoint = new URL(data, url);
+            if (endpoint.origin !== new URL(url).origin) {
+              ac.abort();
+              throw new Error("Cross-origin SSE endpoint rejected");
+            }
+            this.sseEndpointUrl = endpoint.href;
+            if (!resolved) {
+              resolved = true;
+              clearTimeout(timer);
+              resolve(this.sseEndpointUrl);
+            }
+          } catch (err) {
+            if (!resolved) {
+              resolved = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          }
+          return;
+        }
+        if (data && data !== "[DONE]") {
+          try {
+            const msg = JSON.parse(data);
+            const list = Array.isArray(msg) ? msg : [msg];
+            for (const item of list) {
+              if (item && item.id !== undefined && this.ssePending.has(item.id)) {
+                const entry = this.ssePending.get(item.id);
+                this.ssePending.delete(item.id);
+                clearTimeout(entry.timer);
+                if (item.error) {
+                  entry.reject(Object.assign(new Error(item.error.message || "Upstream SSE error"), { rpcError: item.error }));
+                } else {
+                  entry.resolve(item.result);
+                }
+              }
+            }
+          } catch {
+            // Ignore non-JSON SSE keepalives
+          }
+        }
+      };
+
+      (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            while (true) {
+              const nl = buffer.indexOf("\n");
+              if (nl === -1) break;
+              const line = buffer.slice(0, nl).replace(/\r$/, "");
+              buffer = buffer.slice(nl + 1);
+              if (!line) {
+                flushEvent();
+                continue;
+              }
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+            }
+          }
+        } catch {
+          // Stream aborted or closed
+        } finally {
+          reader.releaseLock();
+          if (this.sseAbort === ac) {
+            this.initialized = false;
+            this.sseEndpointUrl = null;
+            this.sseAbort = null;
+            for (const entry of this.ssePending.values()) {
+              clearTimeout(entry.timer);
+              entry.reject(new Error(`Upstream SSE "${this.server.name}" disconnected`));
+            }
+            this.ssePending.clear();
+          }
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            reject(new Error(`Upstream SSE "${this.server.name}" closed before sending endpoint`));
+          }
+        }
+      })();
+    });
+  }
+
+  async #requestViaLegacySse(baseUrl, method, params, timeoutMs) {
+    const endpoint = await (this.sseConnecting ??= this.#connectLegacySse(baseUrl, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS))
+      .finally(() => { this.sseConnecting = null; }));
+    const sendSseRpc = async (rpcMethod, rpcParams, rpcTimeout) => {
+      const id = this.nextRpcId++;
+      const waitReply = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.ssePending.delete(id);
+          reject(new Error(`Upstream SSE "${this.server.name}" timed out on ${rpcMethod}`));
+        }, rpcTimeout);
+        timer.unref?.();
+        this.ssePending.set(id, { resolve, reject, timer });
+      });
+      // A disconnect can reject the reply before POST headers arrive.
+      waitReply.catch(() => {});
+      try {
+        const headers = await this.#buildHeaders();
+        const postResp = await fetch(endpoint, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(rpcTimeout),
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, ...(rpcParams !== undefined ? { params: rpcParams } : {}) }),
+        });
+        if (!postResp.ok) {
+          await postResp.body?.cancel();
+          throw new Error(`Upstream SSE POST HTTP ${postResp.status}`);
+        }
+        // Some servers reply inline on POST rather than over SSE stream
+        const postText = await readBoundedResponseText(postResp).catch(() => "");
+        if (postText.trim()) {
+          const inline = parseJsonRpcResponseText(postText).find((m) => m && m.id === id);
+          if (inline) {
+            const entry = this.ssePending.get(id);
+            if (entry) {
+              clearTimeout(entry.timer);
+              this.ssePending.delete(id);
+            }
+            if (inline.error) {
+              throw Object.assign(new Error(inline.error.message || "Upstream SSE error"), { rpcError: inline.error });
+            }
+            return inline.result;
+          }
+        }
+        return await waitReply;
+      } finally {
+        clearTimeout(this.ssePending.get(id)?.timer);
+        this.ssePending.delete(id);
+      }
+    };
+
+    if (!this.initialized) {
+      await (this.initPromise ??= (async () => {
+        await sendSseRpc(
+          "initialize",
+          {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "mcp-sync-hub-gateway", version: GATEWAY_VERSION },
+          },
+          Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS),
+        );
+        const headers = await this.#buildHeaders();
+        await fetch(endpoint, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        }).then(resp => resp.body?.cancel()).catch(() => {});
+        if (!this.sseEndpointUrl) throw new Error("SSE disconnected during initialization");
+        this.initialized = true;
+      })().finally(() => { this.initPromise = null; }));
+    }
+    return sendSseRpc(method, params, timeoutMs);
+  }
+
+  #closeSse() {
+    const ac = this.sseAbort;
+    this.sseAbort = null;
+    this.sseEndpointUrl = null;
+    if (ac) {
+      try { ac.abort(); } catch { /* ignore */ }
+    }
+    for (const entry of this.ssePending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`Upstream "${this.server.name}" session reset`));
+    }
+    this.ssePending.clear();
+  }
+
+  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null } = {}) {
+    const url = expandVscodeUserHome(String(this.server?.transport?.url || "").trim(), this.home);
+    if (!url) throw new Error(`Upstream "${this.server?.name || "unknown"}" is missing URL`);
+    if (signal?.aborted) throw new Error("Request aborted");
+    this.inFlight++;
+    if (countCall) this.callCount++;
+    try {
+      let result;
+      if (this.server.transport.type === "sse") {
+        result = await this.#requestViaLegacySse(url, method, params, timeoutMs);
+      } else {
+        const executeStreamable = async () => {
+          await this.#ensureStreamableInitialized(url, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS));
+          const id = this.nextRpcId++;
+          const { msgs } = await this.#postStreamable(
+            url,
+            { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) },
+            timeoutMs,
+            signal,
+          );
+          const reply = msgs.find((m) => m?.id === id);
+          if (!reply) throw new Error(`Upstream "${this.server.name}" returned empty JSON-RPC response`);
+          if (reply.error) {
+            throw Object.assign(new Error(reply.error.message || "Upstream MCP error"), { rpcError: reply.error });
+          }
+          return reply.result;
+        };
+        try {
+          result = await executeStreamable();
+        } catch (err) {
+          // Recover transparently once if remote session expired (HTTP 404)
+          if (this.sessionId && err?.httpStatus === 404) {
+            this.sessionId = null;
+            this.initialized = false;
+            result = await executeStreamable();
+          } else {
+            throw err;
+          }
+        }
+      }
+      this.status = "ready";
+      this.lastError = null;
+      return result;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.status = "error";
+      this.onStateChange?.();
+      throw err;
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+    }
+  }
+
+  sleep() {
+    this.sessionId = null;
+    this.initialized = false;
+    this.status = "ready";
+    this.#closeSse();
+    this.onStateChange?.();
+    return Promise.resolve();
+  }
+}
+
 export class LocalMcpGateway {
   constructor({
     home = os.homedir(),
     loadCatalog,
     saveCatalog,
+    resolveAuthHeaders,
+    overflowDir = "",
     onReloadRequest,
     onChange,
     runtimeKind = "builtin",
@@ -532,6 +1130,8 @@ export class LocalMcpGateway {
     this.home = home;
     this.loadCatalog = loadCatalog || (async () => ({}));
     this.saveCatalog = saveCatalog || (async () => {});
+    this.resolveAuthHeaders = resolveAuthHeaders || null;
+    this.overflowDir = typeof overflowDir === "string" ? overflowDir.trim() : "";
     this.onReloadRequest = onReloadRequest || null;
     this.onChange = onChange;
     this.runtimeKind = runtimeKind;
@@ -546,6 +1146,11 @@ export class LocalMcpGateway {
       idleSleepSeconds: 900,
       routingMode: "per-server",
       endpointName: "mcp-sync-hub",
+      unifiedLazyLoad: false,
+      codeModeCoexist: false,
+      codeModeEndpointName: "mcp-code",
+      codeModeTimeoutSec: 30,
+      outputMaxChars: 0,
       token: "",
       hostedServerIds: [],
     };
@@ -560,6 +1165,10 @@ export class LocalMcpGateway {
     this.probeInFlight = new Map();
     this.sessions = new Map();
     this.sseStreams = new Set();
+    this.activeCodeRunners = new Set();
+    this.savedCharsTotal = 0;
+    this.compressedCallCount = 0;
+    this.codeExecutionsCount = 0;
     this.reconcileChain = Promise.resolve();
     this.disposed = false;
   }
@@ -585,42 +1194,56 @@ export class LocalMcpGateway {
   getGatewayUrl(slug = null, targetId = null) {
     const port = this.boundPort || this.config.port || 18766;
     if (slug) {
-      return `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}`;
+      const qs = slug === "code" && targetId ? `?target=${encodeURIComponent(targetId)}` : "";
+      return `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}${qs}`;
     }
     const qs = targetId ? `?target=${encodeURIComponent(targetId)}` : "";
     return `http://127.0.0.1:${port}/mcp${qs}`;
   }
 
+  isCodeModeEnabled() {
+    return this.config.routingMode === "code" || Boolean(this.config.codeModeCoexist);
+  }
+
   #rebuildRoutingTables(servers, hostedServerIds) {
     const hostedSet = new Set(hostedServerIds || []);
     const hosted = (servers || []).filter(
-      (s) => s && s.enabled && s.transport?.type === "stdio" && hostedSet.has(s.id) &&
-        !detectBuiltinMcp(s.name, s.transport).isBuiltin,
+      (s) => s && s.enabled && hostedSet.has(s.id) && isGatewayHostableServer(s, this.config),
     );
     this.hostedServers = hosted;
 
     const nextSlugById = new Map();
     const nextServerBySlug = new Map();
-    const allSlugs = gatewaySlugsById(servers);
+    const allSlugs = gatewaySlugsById(servers, this.config);
     const cleanups = [];
 
     for (const s of hosted) {
       const slug = allSlugs.get(s.id);
+      if (!slug) continue;
       nextSlugById.set(s.id, slug);
       nextServerBySlug.set(slug, s);
 
+      const isStdio = s.transport?.type === "stdio";
       const existing = this.workers.get(s.id);
-      if (existing) {
+      if (existing && Boolean(existing.isRemoteProxy) === !isStdio) {
         cleanups.push(existing.updateServer(s));
       } else {
+        if (existing) cleanups.push(existing.sleep({ retire: true }));
         this.workers.set(
           s.id,
-          new StdioUpstreamWorker({
-            server: s,
-            home: this.home,
-            getIdleSleepSeconds: () => this.config.idleSleepSeconds,
-            onStateChange: () => this.onChange?.(),
-          }),
+          isStdio
+            ? new StdioUpstreamWorker({
+                server: s,
+                home: this.home,
+                getIdleSleepSeconds: () => this.config.idleSleepSeconds,
+                onStateChange: () => this.onChange?.(),
+              })
+            : new HttpUpstreamWorker({
+                server: s,
+                home: this.home,
+                resolveAuthHeaders: this.resolveAuthHeaders,
+                onStateChange: () => this.onChange?.(),
+              }),
         );
       }
     }
@@ -654,10 +1277,18 @@ export class LocalMcpGateway {
     const prevPort = this.boundPort;
     const prevIdle = this.config.idleSleepSeconds;
     const prevToken = this.config.token;
+    const prevUnifiedLazy = Boolean(this.config.unifiedLazyLoad);
+    const prevOverflowReader = this.#isOverflowReaderEnabled();
     this.config = { ...this.config, ...(gatewayConfig || {}) };
     const shouldListen = Boolean(featureEnabled && this.config.enabled);
 
-    if (prevToken !== this.config.token) this.#clearSessions();
+    if (
+      prevToken !== this.config.token ||
+      prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
+      prevOverflowReader !== this.#isOverflowReaderEnabled()
+    ) {
+      this.#clearSessions();
+    }
     await this.#rebuildRoutingTables(servers, this.config.hostedServerIds);
 
     if (!shouldListen || !this.config.token) {
@@ -837,6 +1468,7 @@ export class LocalMcpGateway {
     let upstreamsMemoryBytes = 0;
     const upstreams = this.hostedServers.map((s) => {
       const worker = this.workers.get(s.id);
+      const isRemote = Boolean(worker?.isRemoteProxy || s.transport?.type !== "stdio");
       const pid = worker?.child?.pid || null;
       const memoryBytes = pid && memMap.has(pid) ? memMap.get(pid) : 0;
       upstreamsMemoryBytes += memoryBytes;
@@ -847,7 +1479,9 @@ export class LocalMcpGateway {
         serverId: s.id,
         name: s.name,
         slug: this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id),
-        status: worker?.status || "sleeping",
+        transportType: s.transport?.type || "stdio",
+        isRemote,
+        status: worker?.status || (isRemote ? "ready" : "sleeping"),
         pid,
         callCount: worker?.callCount || 0,
         inFlight: worker?.inFlight || 0,
@@ -865,15 +1499,27 @@ export class LocalMcpGateway {
       };
     });
 
-    const activeProcesses = upstreams.filter((u) => u.status === "running" || u.status === "starting").length;
+    const activeProcesses = upstreams.filter(
+      (u) => !u.isRemote && (u.status === "running" || u.status === "starting"),
+    ).length;
+    const hostedStdioCount = upstreams.filter((u) => !u.isRemote).length;
+    const hostedRemoteCount = upstreams.filter((u) => u.isRemote).length;
     return {
       listening: this.listening,
       daemonOnline: this.listening,
       port: this.boundPort || this.config.port,
       url: this.getGatewayUrl(),
+      codeUrl: this.getGatewayUrl("code"),
+      unifiedLazyLoad: Boolean(this.config.unifiedLazyLoad),
+      codeModeActive: this.isCodeModeEnabled(),
       listenError: this.listenError,
       activeProcesses,
       hostedCount: upstreams.length,
+      hostedStdioCount,
+      hostedRemoteCount,
+      savedCharsTotal: this.savedCharsTotal,
+      compressedCallCount: this.compressedCallCount,
+      codeExecutionsCount: this.codeExecutionsCount,
       gatewayMemoryBytes: process.memoryUsage().rss,
       upstreamsMemoryBytes,
       upstreams,
@@ -915,9 +1561,9 @@ export class LocalMcpGateway {
   }
 
   #resolveScopeServers(slug, targetId) {
-    if (slug) {
+    if (slug && slug !== "code") {
       const srv = this.serverBySlug.get(slug);
-      return srv ? [srv] : null;
+      return srv && (!targetId || this.#resolveScopeServers(null, targetId).includes(srv)) ? [srv] : null;
     }
     if (!targetId) return [...this.hostedServers];
     const members = this.config.appliedMembersByTarget?.[targetId];
@@ -928,6 +1574,661 @@ export class LocalMcpGateway {
     return this.hostedServers.filter(
       (s) => Array.isArray(s.targets) && s.targets.includes(targetId),
     );
+  }
+
+  #isOverflowReaderEnabled() {
+    return Boolean(this.overflowDir && (Number(this.config.outputMaxChars) || 0) > 0);
+  }
+
+  #buildOverflowReaderToolDefinition(toolName = "hub_read_overflow") {
+    return {
+      name: toolName,
+      description:
+        "Read or search full uncompressed MCP tool output saved by the gateway when a large result was compressed. " +
+        "Pass `id` from the compression notice, plus either `query` (keyword search) or `offset` & `limit` (pagination). " +
+        "Works in any client or sandbox without filesystem permissions.",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string", description: "Overflow ID from the gateway notice (e.g. \"msh-...json\")." },
+          query: { type: "string", description: "Optional case-insensitive keyword to search within the full output." },
+          offset: { type: "integer", minimum: 0, description: "Character offset for paginated reading (default 0)." },
+          limit: { type: "integer", minimum: 500, maximum: 32000, description: "Max characters to return (default 8000)." },
+        },
+      },
+    };
+  }
+
+  async #handleReadOverflow(args = {}, targetId = "") {
+    return readOverflowOutput(this.overflowDir, { ...args, requestTargetId: targetId || "" });
+  }
+
+  async #applyOutputCompression(result, { serverSlug = "mcp", toolName = "tool", targetId = "", readerToolName = "hub_read_overflow" } = {}) {
+    const budget = Number(this.config.outputMaxChars) || 0;
+    if (budget <= 0) return result;
+    const out = await compressToolCallResultWithSpill(result, budget, {
+      overflowDir: this.overflowDir,
+      serverSlug,
+      toolName,
+      targetId,
+      readerToolName,
+    });
+    if (out.compressed && out.savedChars > 0) {
+      this.savedCharsTotal += out.savedChars;
+      this.compressedCallCount += 1;
+      this.onChange?.();
+    }
+    return out.result;
+  }
+
+  async #ensureCatalogForServers(scopeServers) {
+    const missing = scopeServers.filter((s) => {
+      const sig = transportSignature(s.transport);
+      const cached = this.catalog[s.id];
+      return !cached || cached.transportSig !== sig || !Array.isArray(cached.tools);
+    });
+    if (missing.length === 0) return;
+    let cursor = 0;
+    const concurrency = Math.min(MAX_CONCURRENT_PROBES, missing.length);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (cursor < missing.length) {
+          const s = missing[cursor++];
+          try {
+            await this.probeUpstreamTools(s.id, { force: false, sleepAfterProbe: false });
+          } catch {
+            // Keep listing healthy upstreams
+          }
+        }
+      }),
+    );
+  }
+
+  #buildCodeModeToolDefinitions(scopeServers) {
+    const slugs = scopeServers.map((s) => this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id));
+    const serverHint = slugs.length > 0 ? slugs.join(", ") : "(none)";
+    return [
+      {
+        name: "code_search_tools",
+        description:
+          `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. ` +
+          "Returns each tool's JS invocation path `mcp[\"<server>\"][\"<tool>\"](args)` and compact parameter signatures.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." },
+            query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
+            includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema for matched tools." },
+            limit: { type: "integer", minimum: 1, maximum: 200, description: "Max tools to return (default 40)." },
+          },
+        },
+      },
+      {
+        name: "code_execute",
+        description:
+          "Execute an async JavaScript body inside an isolated sandbox with direct access to all scoped MCP tools via " +
+          "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. " +
+          "Each tool call returns `{ isError, text, json, content }` (`json` is auto-parsed when `text` is JSON). " +
+          "Use this to batch multiple MCP calls, filter/aggregate large payloads locally, and `return` only a concise summary.",
+        inputSchema: {
+          type: "object",
+          required: ["code"],
+          properties: {
+            code: {
+              type: "string",
+              description: "Async JavaScript function body (supports `await` and `return`). Example: `const r = await mcp.dbx.dbx_list_tables({}); return r.json?.slice(0, 5);`",
+            },
+            timeoutMs: {
+              type: "integer",
+              minimum: 1000,
+              maximum: 120000,
+              description: "Optional execution timeout in ms (capped by gateway setting).",
+            },
+          },
+        },
+      },
+      ...(this.#isOverflowReaderEnabled() ? [this.#buildOverflowReaderToolDefinition()] : []),
+    ];
+  }
+
+  #formatToolSummaryForCodeMode(server, slug, tool, includeSchema) {
+    const props = tool?.inputSchema?.properties && typeof tool.inputSchema.properties === "object"
+      ? Object.entries(tool.inputSchema.properties)
+      : [];
+    const reqSet = new Set(Array.isArray(tool?.inputSchema?.required) ? tool.inputSchema.required : []);
+    const paramsSig = props
+      .slice(0, 12)
+      .map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${v?.type || "any"}`)
+      .join(", ");
+    const safeProp = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+    const callExpr =
+      safeProp.test(slug) && safeProp.test(tool.name)
+        ? `mcp.${slug}.${tool.name}({ ${paramsSig} })`
+        : `mcp[${JSON.stringify(slug)}][${JSON.stringify(tool.name)}]({ ${paramsSig} })`;
+    return {
+      server: slug,
+      serverName: server.name,
+      transport: server.transport?.type || "stdio",
+      tool: tool.name,
+      call: callExpr,
+      description: String(tool.description || "").slice(0, 240),
+      ...(includeSchema ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
+    };
+  }
+
+  async #handleCodeSearchTools(scopeServers, args = {}) {
+    await this.#ensureCatalogForServers(scopeServers);
+    const serverFilter = String(args?.server || "").trim().toLowerCase();
+    const query = String(args?.query || "").trim().toLowerCase();
+    const includeSchema = Boolean(args?.includeSchema);
+    const limit = Math.max(1, Math.min(200, Number(args?.limit) || 40));
+
+    const serversSummary = [];
+    const matches = [];
+    let totalMatched = 0;
+
+    for (const s of scopeServers) {
+      const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
+      const cached = this.catalog[s.id];
+      const tools = cached?.transportSig === transportSignature(s.transport) && Array.isArray(cached.tools)
+        ? cached.tools
+        : [];
+      serversSummary.push({
+        slug,
+        name: s.name,
+        transport: s.transport?.type || "stdio",
+        toolCount: tools.length,
+      });
+      if (serverFilter && slug.toLowerCase() !== serverFilter && s.name.toLowerCase() !== serverFilter) {
+        continue;
+      }
+      for (const tool of tools) {
+        const name = String(tool?.name || "").trim();
+        if (!name) continue;
+        const desc = String(tool?.description || "");
+        if (query && !name.toLowerCase().includes(query) && !desc.toLowerCase().includes(query) && !slug.toLowerCase().includes(query)) {
+          continue;
+        }
+        totalMatched++;
+        if (matches.length < limit) {
+          matches.push(this.#formatToolSummaryForCodeMode(s, slug, tool, includeSchema));
+        }
+      }
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              servers: serversSummary,
+              totalMatched,
+              returned: matches.length,
+              tools: matches,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
+
+  #normalizeMcpResultForCode(raw) {
+    const content = Array.isArray(raw?.content) ? raw.content : [];
+    const textParts = [];
+    for (const block of content) {
+      if (block && block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      }
+    }
+    const text = textParts.join("\n");
+    let json = null;
+    const trimmed = text.trim();
+    if (trimmed && ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))) {
+      try {
+        json = JSON.parse(trimmed);
+      } catch {
+        json = null;
+      }
+    }
+    return {
+      isError: Boolean(raw?.isError),
+      text,
+      json,
+      content,
+    };
+  }
+
+  async #runCodeModeScript(scopeServers, args = {}, targetId = "") {
+    const code = typeof args?.code === "string" ? args.code : "";
+    if (!code.trim()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Missing non-empty `code` string." }],
+      };
+    }
+    if (this.activeCodeRunners.size >= MAX_CONCURRENT_CODE_RUNNERS) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Too many concurrent Code Mode executions (max ${MAX_CONCURRENT_CODE_RUNNERS}). Please retry shortly.` }],
+      };
+    }
+
+    const maxTimeoutMs = Math.max(5000, Math.min(120_000, (Number(this.config.codeModeTimeoutSec) || 30) * 1000));
+    const timeoutMs = Math.max(1000, Math.min(maxTimeoutMs, Number(args?.timeoutMs) || maxTimeoutMs));
+    const scopeBySlug = new Map();
+    const slugs = [];
+    const exactLower = new Set();
+    const aliasCounts = new Map();
+    const aliasCandidates = [];
+
+    for (const s of scopeServers) {
+      const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
+      const lower = slug.toLowerCase();
+      slugs.push(slug);
+      exactLower.add(lower);
+      scopeBySlug.set(lower, s);
+    }
+    for (const s of scopeServers) {
+      const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
+      const snake = slug.replace(/-/g, "_").toLowerCase();
+      const camel = slug.replace(/-([a-z0-9])/gi, (_, ch) => ch.toUpperCase()).toLowerCase();
+      for (const alias of [snake, camel]) {
+        if (exactLower.has(alias)) continue;
+        aliasCounts.set(alias, (aliasCounts.get(alias) || 0) + 1);
+        aliasCandidates.push([alias, s]);
+      }
+    }
+    for (const [alias, s] of aliasCandidates) {
+      if (aliasCounts.get(alias) === 1 && !scopeBySlug.has(alias)) {
+        scopeBySlug.set(alias, s);
+      }
+    }
+
+    this.codeExecutionsCount++;
+    const minimalEnv = {};
+    for (const key of ["SystemRoot", "PATH", "Path", "TEMP", "TMP", "LANG", "LC_ALL"]) {
+      if (process.env[key] !== undefined) minimalEnv[key] = process.env[key];
+    }
+
+    const child = spawn(
+      process.execPath,
+      ["--max-old-space-size=64", CODE_MODE_RUNNER_PATH],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        detached: process.platform !== "win32",
+        env: minimalEnv,
+      },
+    );
+    this.activeCodeRunners.add(child);
+    const runAbort = new AbortController();
+
+    let toolCallsUsed = 0;
+    let stdoutBuf = "";
+    let stderrTail = "";
+    let finished = false;
+
+    const sendToRunner = (obj) => {
+      if (!child.stdin || child.stdin.destroyed) return;
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+      } catch {
+        // Runner already closed
+      }
+    };
+
+    return new Promise((resolve) => {
+      const finish = (mcpResult) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        runAbort.abort();
+        this.activeCodeRunners.delete(child);
+        void killProcessTree(child);
+        void this.#applyOutputCompression(mcpResult, { serverSlug: "mcp-code", toolName: "code_execute", targetId })
+          .then(resolve, () => resolve(mcpResult));
+      };
+
+      const timer = setTimeout(() => {
+        finish({
+          isError: true,
+          content: [{ type: "text", text: `Code Mode execution timed out after ${timeoutMs}ms` }],
+        });
+      }, timeoutMs);
+      timer.unref?.();
+
+      const handleRpc = async (msg) => {
+        try {
+          if (msg.op === "listTools") {
+            if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
+              throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
+            }
+            const res = await this.#handleCodeSearchTools(scopeServers, {
+              server: msg.server,
+              query: msg.query,
+              includeSchema: false,
+              limit: 100,
+            });
+            const parsed = JSON.parse(res.content[0].text);
+            sendToRunner({ type: "rpc-result", id: msg.id, ok: true, result: parsed });
+            return;
+          }
+          if (msg.op === "callTool") {
+            if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
+              throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
+            }
+            const srvKey = String(msg.server || "").trim().toLowerCase();
+            const targetSrv = scopeBySlug.get(srvKey);
+            if (!targetSrv) {
+              throw new Error(`MCP server "${msg.server}" is not hosted in this target scope`);
+            }
+            const worker = this.workers.get(targetSrv.id);
+            if (!worker) throw new Error(`Worker unavailable for "${targetSrv.name}"`);
+            const rawRes = await worker.request(
+              "tools/call",
+              {
+                name: String(msg.tool || "").trim(),
+                arguments: msg.arguments && typeof msg.arguments === "object" ? msg.arguments : {},
+              },
+              { countCall: true, timeoutMs: Math.min(timeoutMs, DEFAULT_CALL_TIMEOUT_MS), signal: runAbort.signal },
+            );
+            sendToRunner({
+              type: "rpc-result",
+              id: msg.id,
+              ok: true,
+              result: this.#normalizeMcpResultForCode(rawRes),
+            });
+            return;
+          }
+          sendToRunner({ type: "rpc-result", id: msg.id, ok: false, error: `Unsupported op: ${msg.op}` });
+        } catch (err) {
+          sendToRunner({
+            type: "rpc-result",
+            id: msg.id,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      };
+
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        while (true) {
+          const nl = stdoutBuf.indexOf("\n");
+          if (nl === -1) break;
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg.type === "rpc") {
+            void handleRpc(msg);
+          } else if (msg.type === "done") {
+            const parts = [];
+            if (Array.isArray(msg.logs) && msg.logs.length > 0) {
+              parts.push(`[console]\n${msg.logs.join("\n")}`);
+            }
+            if (msg.ok) {
+              if (msg.output !== null && msg.output !== undefined) {
+                parts.push(String(msg.output));
+              } else if (parts.length === 0) {
+                parts.push("undefined");
+              }
+              finish({ content: [{ type: "text", text: parts.join("\n\n") }] });
+            } else {
+              parts.push(`Error: ${msg.error || "Execution failed"}`);
+              finish({ isError: true, content: [{ type: "text", text: parts.join("\n\n") }] });
+            }
+          }
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+      });
+
+      child.once("error", (err) => {
+        finish({
+          isError: true,
+          content: [{ type: "text", text: `Failed to start Code Mode runner: ${err.message}` }],
+        });
+      });
+
+      child.once("exit", (code, signal) => {
+        if (!finished) {
+          finish({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Code Mode runner exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrTail.trim() ? `: ${stderrTail.trim()}` : ""}`,
+              },
+            ],
+          });
+        }
+      });
+
+      sendToRunner({ type: "run", code, slugs, timeoutMs });
+    });
+  }
+
+  #buildUnifiedLazyToolDefinitions(scopeServers) {
+    const serverNames = scopeServers
+      .map((s) => this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id))
+      .slice(0, 40);
+    const serversHint = serverNames.length
+      ? ` Available servers: ${serverNames.join(", ")}.`
+      : " No hosted MCP servers are currently assigned to this AI target.";
+    return [
+      {
+        name: "hub_search_tools",
+        description:
+          "Lazy-load discovery for hosted MCP tools. Lists available servers and searches tool names/descriptions " +
+          "without loading every schema upfront." + serversHint,
+        inputSchema: {
+          type: "object",
+          properties: {
+            server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." },
+            query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
+            includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema in search results." },
+            limit: { type: "integer", minimum: 1, maximum: 100, description: "Max tools to return (default 25)." },
+          },
+        },
+      },
+      {
+        name: "hub_describe_tool",
+        description:
+          "Inspect the full description and JSON inputSchema of a specific hosted MCP tool before calling it. " +
+          "Pass either `name` (e.g. \"dbx__dbx_query\") or `{ server, tool }`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Prefixed tool name `<server>__<tool>`." },
+            server: { type: "string", description: "Server slug (when not using `name`)." },
+            tool: { type: "string", description: "Original tool name (when not using `name`)." },
+          },
+        },
+      },
+      {
+        name: "hub_call_tool",
+        description:
+          "Invoke a hosted MCP tool on demand (waking sleeping local stdio processes automatically). " +
+          "Pass either `{ name: \"<server>__<tool>\", arguments }` or `{ server, tool, arguments }`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Prefixed tool name `<server>__<tool>`." },
+            server: { type: "string", description: "Server slug (when not using `name`)." },
+            tool: { type: "string", description: "Original tool name (when not using `name`)." },
+            arguments: { type: "object", description: "JSON arguments object for the target tool." },
+          },
+        },
+      },
+      ...(this.#isOverflowReaderEnabled() ? [this.#buildOverflowReaderToolDefinition()] : []),
+    ];
+  }
+
+  #resolveLazyToolTarget(scopeServers, args = {}) {
+    let serverInput = String(args?.server || "").trim();
+    let toolInput = String(args?.tool || "").trim();
+    const prefixed = String(args?.name || "").trim();
+    if ((!serverInput || !toolInput) && prefixed) {
+      const sep = prefixed.indexOf("__");
+      if (sep > 0) {
+        serverInput = serverInput || prefixed.slice(0, sep);
+        toolInput = toolInput || prefixed.slice(sep + 2);
+      }
+    }
+    if (!serverInput || !toolInput) return null;
+    const needle = serverInput.toLowerCase();
+    const srv = scopeServers.find((s) => {
+      const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
+      return slug.toLowerCase() === needle || s.name.toLowerCase() === needle;
+    });
+    if (!srv) return null;
+    const slug = this.slugByServerId.get(srv.id) || gatewaySlugForServer(srv.name, srv.id);
+    return { server: srv, slug, toolName: toolInput };
+  }
+
+  async #handleUnifiedLazySearch(scopeServers, args = {}) {
+    await this.#ensureCatalogForServers(scopeServers);
+    const serverFilter = String(args?.server || "").trim().toLowerCase();
+    const query = String(args?.query || "").trim().toLowerCase();
+    const includeSchema = Boolean(args?.includeSchema);
+    const limit = Math.max(1, Math.min(100, Number(args?.limit) || 25));
+
+    const serversSummary = [];
+    const matches = [];
+    let totalMatched = 0;
+
+    for (const s of scopeServers) {
+      const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
+      const cached = this.catalog[s.id];
+      const tools = cached?.transportSig === transportSignature(s.transport) && Array.isArray(cached.tools)
+        ? cached.tools
+        : [];
+      serversSummary.push({
+        slug,
+        name: s.name,
+        transport: s.transport?.type || "stdio",
+        toolCount: tools.length,
+      });
+      if (serverFilter && slug.toLowerCase() !== serverFilter && s.name.toLowerCase() !== serverFilter) {
+        continue;
+      }
+      for (const tool of tools) {
+        const name = String(tool?.name || "").trim();
+        if (!name) continue;
+        const desc = String(tool?.description || "");
+        if (query && !name.toLowerCase().includes(query) && !desc.toLowerCase().includes(query) && !slug.toLowerCase().includes(query)) {
+          continue;
+        }
+        totalMatched++;
+        if (matches.length < limit) {
+          matches.push({
+            server: slug,
+            name: `${slug}__${name}`,
+            tool: name,
+            description: desc.slice(0, 240),
+            ...(includeSchema ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
+          });
+        }
+      }
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              servers: serversSummary,
+              totalMatched,
+              returned: matches.length,
+              tools: matches,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
+
+  async #handleUnifiedLazyDescribe(scopeServers, args = {}) {
+    const resolved = this.#resolveLazyToolTarget(scopeServers, args);
+    if (!resolved) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Provide either `name` (`<server>__<tool>`) or `{ server, tool }` for a scoped server." }],
+      };
+    }
+    await this.#ensureCatalogForServers([resolved.server]);
+    const cached = this.catalog[resolved.server.id];
+    const tools = cached?.transportSig === transportSignature(resolved.server.transport) && Array.isArray(cached.tools)
+      ? cached.tools
+      : [];
+    const found = tools.find((t) => String(t?.name || "").trim() === resolved.toolName);
+    if (!found) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Tool "${resolved.toolName}" not found on server "${resolved.slug}".` }],
+      };
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              server: resolved.slug,
+              name: `${resolved.slug}__${found.name}`,
+              tool: found.name,
+              description: String(found.description || ""),
+              inputSchema: found.inputSchema || { type: "object" },
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
+
+  async #handleUnifiedLazyCall(scopeServers, args = {}, targetId = "") {
+    const resolved = this.#resolveLazyToolTarget(scopeServers, args);
+    if (!resolved) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Unknown or out-of-scope server/tool. Call `hub_search_tools` first." }],
+      };
+    }
+    const worker = this.workers.get(resolved.server.id);
+    if (!worker) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Upstream worker unavailable for "${resolved.slug}".` }],
+      };
+    }
+    const toolArgs = args?.arguments && typeof args.arguments === "object" ? args.arguments : {};
+    const rawResult = await worker.request(
+      "tools/call",
+      { name: resolved.toolName, arguments: toolArgs },
+      { countCall: true },
+    );
+    return this.#applyOutputCompression(rawResult, {
+      serverSlug: resolved.slug,
+      toolName: resolved.toolName,
+      targetId,
+    });
   }
 
   #buildExposedToolsForScope(scopeServers, isUnified) {
@@ -1018,23 +2319,67 @@ export class LocalMcpGateway {
       };
     }
 
+    const isCodeEndpoint = slug === "code";
     const isUnified = !slug;
 
+    if (isCodeEndpoint) {
+      if (method === "tools/list") {
+        return {
+          response: isNotification
+            ? null
+            : { jsonrpc: "2.0", id, result: { tools: this.#buildCodeModeToolDefinitions(scopeServers) } },
+        };
+      }
+      if (method === "tools/call") {
+        const requestedTool = typeof params?.name === "string" ? params.name.trim() : "";
+        if (requestedTool === "code_search_tools") {
+          const res = await this.#handleCodeSearchTools(scopeServers, params?.arguments);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+        if (requestedTool === "code_execute") {
+          const res = await this.#runCodeModeScript(scopeServers, params?.arguments, targetId);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+        if (requestedTool === "hub_read_overflow" && this.#isOverflowReaderEnabled()) {
+          const res = await this.#handleReadOverflow(params?.arguments, targetId);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+        return {
+          response: isNotification
+            ? null
+            : { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown Code Mode tool: ${requestedTool}` } },
+        };
+      }
+      if (method === "prompts/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { prompts: [] } } };
+      if (method === "resources/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resources: [] } } };
+      if (method === "resources/templates/list") {
+        return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resourceTemplates: [] } } };
+      }
+      return {
+        response: isNotification
+          ? null
+          : { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } },
+      };
+    }
+
     if (method === "tools/list") {
-      await Promise.all(
-        scopeServers.map(async (s) => {
-          const sig = transportSignature(s.transport);
-          const cached = this.catalog[s.id];
-          if (!cached || cached.transportSig !== sig || !Array.isArray(cached.tools)) {
-            try {
-              await this.probeUpstreamTools(s.id, { force: false, sleepAfterProbe: false });
-            } catch {
-              // Keep listing healthy upstreams
-            }
-          }
-        }),
-      );
+      if (isUnified && this.config.unifiedLazyLoad) {
+        return {
+          response: isNotification
+            ? null
+            : { jsonrpc: "2.0", id, result: { tools: this.#buildUnifiedLazyToolDefinitions(scopeServers) } },
+        };
+      }
+      await this.#ensureCatalogForServers(scopeServers);
       const { tools } = this.#buildExposedToolsForScope(scopeServers, isUnified);
+      if (this.#isOverflowReaderEnabled()) {
+        const readerName = tools.some((t) => t.name === "hub_read_overflow")
+          ? "mcp_hub_read_overflow"
+          : "hub_read_overflow";
+        if (!tools.some((t) => t.name === readerName)) {
+          tools.push(this.#buildOverflowReaderToolDefinition(readerName));
+        }
+      }
       return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { tools } } };
     }
 
@@ -1046,6 +2391,45 @@ export class LocalMcpGateway {
             ? null
             : { jsonrpc: "2.0", id, error: { code: -32602, message: "Missing tool name" } },
         };
+      }
+
+      if (this.#isOverflowReaderEnabled()) {
+        const { tools: exposedTools } = isUnified && this.config.unifiedLazyLoad
+          ? { tools: [] }
+          : this.#buildExposedToolsForScope(scopeServers, isUnified);
+        const readerName = exposedTools.some((t) => t.name === "hub_read_overflow")
+          ? "mcp_hub_read_overflow"
+          : "hub_read_overflow";
+        if (requestedTool === readerName) {
+          const res = await this.#handleReadOverflow(params?.arguments, targetId);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+      }
+
+      if (isUnified && this.config.unifiedLazyLoad) {
+        if (requestedTool === "hub_search_tools") {
+          const res = await this.#handleUnifiedLazySearch(scopeServers, params?.arguments);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+        if (requestedTool === "hub_describe_tool") {
+          const res = await this.#handleUnifiedLazyDescribe(scopeServers, params?.arguments);
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+        }
+        if (requestedTool === "hub_call_tool") {
+          try {
+            const res = await this.#handleUnifiedLazyCall(scopeServers, params?.arguments, targetId);
+            return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+          } catch (err) {
+            if (err?.rpcError) {
+              return { response: isNotification ? null : { jsonrpc: "2.0", id, error: err.rpcError } };
+            }
+            return {
+              response: isNotification
+                ? null
+                : { jsonrpc: "2.0", id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } },
+            };
+          }
+        }
       }
 
       let targetServerId = null;
@@ -1084,7 +2468,7 @@ export class LocalMcpGateway {
       }
 
       try {
-        const result = await worker.request(
+        const rawResult = await worker.request(
           "tools/call",
           {
             name: upstreamToolName,
@@ -1092,6 +2476,17 @@ export class LocalMcpGateway {
           },
           { countCall: true },
         );
+        const serverSlug = this.slugByServerId.get(targetServerId) || "mcp";
+        const { tools: exposedForReader } = this.#buildExposedToolsForScope(scopeServers, isUnified);
+        const readerToolName = exposedForReader.some((t) => t.name === "hub_read_overflow")
+          ? "mcp_hub_read_overflow"
+          : "hub_read_overflow";
+        const result = await this.#applyOutputCompression(rawResult, {
+          serverSlug,
+          toolName: upstreamToolName,
+          targetId,
+          readerToolName,
+        });
         return { response: isNotification ? null : { jsonrpc: "2.0", id, result } };
       } catch (err) {
         if (err?.rpcError) {
@@ -1234,7 +2629,7 @@ export class LocalMcpGateway {
 
     if (req.method === "GET" && pathname === "/health") {
       const activeProcesses = [...this.workers.values()].filter(
-        (w) => w.status === "running" || w.status === "starting",
+        (w) => !w.isRemoteProxy && (w.status === "running" || w.status === "starting"),
       ).length;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -1247,6 +2642,10 @@ export class LocalMcpGateway {
           port: this.boundPort || this.config.port,
           hostedCount: this.hostedServers.length,
           activeProcesses,
+          codeModeActive: this.isCodeModeEnabled(),
+          savedCharsTotal: this.savedCharsTotal,
+          compressedCallCount: this.compressedCallCount,
+          codeExecutionsCount: this.codeExecutionsCount,
           gatewayMemoryBytes: process.memoryUsage().rss,
         }),
       );
@@ -1282,7 +2681,10 @@ export class LocalMcpGateway {
     const targetId = url.searchParams.get("target") || null;
     const sessionId = String(req.headers["mcp-session-id"] || "").trim() || null;
     const session = sessionId && this.sessions.get(sessionId);
-    if ((slug !== null && !this.serverBySlug.has(slug)) ||
+    const slugValid =
+      slug === null ||
+      (slug === "code" ? this.isCodeModeEnabled() : this.serverBySlug.has(slug));
+    if (!slugValid ||
         (sessionId && (!session || session.slug !== slug || session.targetId !== targetId))) {
       res.writeHead(404).end();
       return;
@@ -1388,7 +2790,11 @@ export class LocalMcpGateway {
     this.disposed = true;
     await this.reconcileChain;
     await this.stopListening();
-    await Promise.all([...this.workers.values()].map((worker) => worker.sleep({ retire: true })));
+    await Promise.all([
+      ...[...this.workers.values()].map((worker) => worker.sleep({ retire: true })),
+      ...[...this.activeCodeRunners].map((runner) => killProcessTree(runner)),
+    ]);
+    this.activeCodeRunners.clear();
     await this.catalogWrites;
   }
 }
