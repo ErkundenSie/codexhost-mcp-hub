@@ -2,7 +2,7 @@
   <img src="assets/icon.png" alt="MCP Sync Hub" width="80" height="80" />
   <h1>MCP Sync Hub（MCP 统一中心）</h1>
   <p>
-    <strong>面向 CodexHost Desktop &amp; Web 的跨 AI MCP 统一管理、本地 stdio 网关托管、多账户 OAuth 授权与实时同步中心</strong>
+    <strong>面向 CodexHost Desktop &amp; Web 的跨 AI MCP 统一管理、本地多协议网关、Code Mode、多账户 OAuth 授权与实时同步中心</strong>
   </p>
   <p>
     <a href="https://github.com/ErkundenSie/codexhost-mcp-hub/releases/latest">
@@ -163,9 +163,24 @@
 
 ## 🔒 安全与隐私
 
-- **零外部依赖 & 隔离的本地网关进程**：全部基于 Node.js 原生内置模块，无 `eval` / `new Function`；除 `backend/gateway-core.mjs` 在用户显式开启本地网关并托管 `stdio` MCP 时按需拉起对应子进程外，其余模块不调用 `child_process`。本地网关仅绑定 `127.0.0.1`，强制校验 Bearer 令牌与 `Host` / `Origin` 白名单。
+- **零外部依赖 & 本地网关进程**：全部基于 Node.js 原生内置模块。网关可共享本地 `stdio` 进程、代理 HTTP/SSE，并在启用 Code Mode 后启动临时 Node 执行进程；仅绑定 `127.0.0.1`，强制校验 Bearer 令牌与 `Host` / `Origin` 白名单。
 - **令牌私有隔离**：OAuth 令牌独立存储在插件私有目录 `oauth-tokens.json`（POSIX `0600`）；多账户按配置 ID 严格隔离。
 - **原子写入与熔断保护**：写入优先采用临时文件原子替换（`atomicWriteText`），内置整文件清空熔断与 TOML / YAML / JSON / JSONC 语法错误熔断，并保留官方内置 MCP 与非托管条目。
+
+### Code Mode 的使用与边界
+
+- **使用方式**：启用 Code Mode 或共存模式后，AI 通过 `code_search_tools` 按需查找工具，再用 `code_execute` 编排调用。用户仍可直接说“用 GitHub 查找问题”，无需手写 JavaScript。这是同类 Code Mode 架构的本地实现，不代表直接使用 Cloudflare SDK 或具有相同的隔离能力。
+- **原始数据与结果**：`await mcp["server"]["tool"](args)` 返回 `{ isError, text, json, content, structuredContent, _meta }`（后两项按上游结果提供）。`json` 优先取 `structuredContent`，否则尝试解析文本 JSON。上游中间结果保持完整；网关输出压缩作用于最终返回给 AI 的结果。脚本应检查 `isError`、等待每次调用，并只返回需要的摘要。
+- **执行诊断**：`code_execute` 的 `structuredContent.execution` 包含执行 ID、总耗时、调用数及各步骤状态；管理接口也返回最近一次执行诊断。`completed` 表示脚本正常结束，不保证每个工具都成功，需检查步骤中的 `tool_error`。`failed` / `timed_out` / `cancelled` / `incomplete` 分别表示脚本失败、超时、取消及遗漏等待调用。`outcome_unknown` 表示请求已经发出但最终结果未确认；诊断不保存工具参数或返回数据，工具名和错误信息仍可能包含业务信息。
+- **取消与重试**：支持 HTTP 断连，以及同一 MCP 会话内的 `notifications/cancelled` 和会话删除；运行中重新检查已应用的服务范围，撤销范围后阻止后续派发，Token 轮换和关闭 Code Mode 会终止已有执行。stdio 会发送尽力而为的取消通知，HTTP/SSE 会结束本地等待；已经发出的写入仍可能生效，插件不自动重放未知结果的操作。
+- **审批不是逐工具继承**：客户端批准 `code_execute`，相当于批准整段代码调用其范围内的工具。网关未接入各 AI 客户端的内部逐工具审批、工具白名单或拒绝列表；需保留这类细粒度审批的服务应继续直连。执行工具声明为可能写入、非幂等，但 MCP annotations 只是提示，不是权限强制机制。
+- **Target 不是身份认证**：目前网关共享一个 Bearer Token，`?target=` 只限定当前请求的服务范围，不是每 AI 的独立身份凭证。已存在的应用成员快照具有优先权，缺失目标不回退到草稿；持有共享 Token 的客户端仍能请求其他 Target 或不带 Target 的入口。
+- **不是强安全沙箱**：当前使用受限环境变量、Node 子进程与 `node:vm`，附带超时、调用配额和全局并发限制；`node:vm` 不是安全边界，子进程仍以当前用户身份运行。不要将此模式当作可承载不受信任租户代码的 OS 沙箱。参考 [Node.js VM 文档](https://nodejs.org/api/vm.html)。
+- **硬截断与溢出文件**：执行器最终输出上限为 512 Ki 字符，控制台日志上限为 32 Ki 字符；达到上限会明确提示，并设置 `outputTruncated` / `logsTruncated`。执行器硬截断发生在网关压缩之前，已省略内容不会凭空出现在溢出文件中。大数据应在脚本内聚合后返回。
+
+### 网关配置失败保护
+
+内置网关更改端口时先绑定新监听器，成功后才关闭旧监听器；端口冲突保留原监听与配置。启用“立即应用”的配置变更和 Token 轮换若有 AI 写入失败，会尝试恢复已写入文件、Hub 配置和运行状态，并返回 `gatewayApply.rolledBack`。回滚前核对文件内容，遇到外部编辑则保留编辑并报告恢复失败，需对照备份处理；这属于进程内的失败恢复，不是跨文件的崩溃一致性事务。独立 daemon 的改端口预检也不是持有到实际启动时的端口锁，daemon 仍自行监听和加载配置。既有 MCP 副作用不属于配置回滚范围。
 
 ## ❓ 常见问题
 
@@ -190,7 +205,7 @@
 node scripts/pack.mjs
 
 # 运行全部自动化测试
-node --test test/hub.test.mjs test/detection.test.mjs test/target-paths.test.mjs test/regressions.test.mjs test/project-backups.test.mjs test/gateway.test.mjs test/gateway-v2.test.mjs
+node --test test/*.test.mjs
 ```
 
 <details>

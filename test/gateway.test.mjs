@@ -850,9 +850,11 @@ test("Gateway immediate hosting applies and restores only related AI connections
     assert.ok((await controller.listBackups()).backups.length > 0);
     next = await controller.setGatewayConfig({ enabled: true, runtimeMode: "daemon", applyImmediately: true });
     assert.ok(next.gatewayApply.errorCount > 0, "offline daemon reports unapplied configs");
+    assert.equal(next.gatewayApply.rolledBack, true, "failed migration restores the previous gateway configuration");
+    assert.equal(next.gateway.enabled, false);
     assert.ok((await controller.buildOverview()).gateway.connectionErrors.length > 0, "failed updates remain visible after reload");
     assert.equal((await native())["local-service"].command, process.execPath);
-    next = await controller.setGatewayConfig({ runtimeMode: "builtin", applyImmediately: true });
+    next = await controller.setGatewayConfig({ enabled: true, runtimeMode: "builtin", applyImmediately: true });
     assert.equal(next.gatewayApply.errorCount, 0);
     assert.ok((await native())["mcp-sync-hub"]);
     assert.equal(next.gateway.connectionErrors.length, 0);

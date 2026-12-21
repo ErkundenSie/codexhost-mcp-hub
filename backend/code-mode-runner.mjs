@@ -1,11 +1,12 @@
 /**
- * Isolated Node child-process runner for MCP Sync Hub Gateway Code Mode.
+ * Restricted Node child-process runner for MCP Sync Hub Gateway Code Mode.
  *
  * Runs user/AI-provided JavaScript inside a restricted `node:vm` context with
  * `codeGeneration: { strings: false, wasm: false }` and NO `process`, `require`,
  * `fs`, `fetch`, or subprocess bindings. Every MCP tool invocation is bridged
  * over NDJSON stdin/stdout back to the gateway host, which enforces target scope,
  * call quotas, and wall-clock timeouts.
+ * This is not an OS security sandbox; node:vm is not a security boundary.
  */
 
 import readline from "node:readline";
@@ -18,13 +19,15 @@ let nextCallId = 1;
 const pendingCalls = new Map();
 const logs = [];
 let logChars = 0;
+let logsTruncated = false;
+let outputTruncated = false;
 
-function sendHostMessage(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+function sendHostMessage(msg, onWritten) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`, onWritten);
 }
 
 function appendLog(level, args) {
-  if (logChars >= MAX_LOG_CHARS) return;
+  if (logChars >= MAX_LOG_CHARS) { logsTruncated = true; return; }
   const parts = args.map((v) => {
     if (typeof v === "string") return v;
     try {
@@ -36,6 +39,7 @@ function appendLog(level, args) {
   const line = level === "log" ? parts.join(" ") : `[${level}] ${parts.join(" ")}`;
   const remaining = MAX_LOG_CHARS - logChars;
   const clipped = line.length > remaining ? `${line.slice(0, Math.max(0, remaining - 3))}...` : line;
+  if (line.length > remaining) logsTruncated = true;
   logs.push(clipped);
   logChars += clipped.length + 1;
 }
@@ -50,16 +54,23 @@ function hostRequest(op, payload) {
 
 function safeSerializeValue(value) {
   if (value === undefined) return null;
-  if (typeof value === "string") {
-    return value.length > MAX_RESULT_CHARS ? `${value.slice(0, MAX_RESULT_CHARS)}...[truncated]` : value;
+  let text = value;
+  if (typeof value !== "string") {
+    try {
+      text = JSON.stringify(value, null, 2) ?? String(value);
+    } catch {
+      text = String(value);
+    }
   }
-  try {
-    const json = JSON.stringify(value, null, 2);
-    if (json === undefined) return String(value);
-    return json.length > MAX_RESULT_CHARS ? `${json.slice(0, MAX_RESULT_CHARS)}...[truncated]` : json;
-  } catch {
-    return String(value);
+  outputTruncated = text.length > MAX_RESULT_CHARS;
+  return outputTruncated ? `${text.slice(0, MAX_RESULT_CHARS)}...[truncated]` : text;
+}
+
+function toolArguments(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("MCP tool arguments must be an object");
   }
+  return value;
 }
 
 function buildMcpProxy(slugs) {
@@ -73,7 +84,7 @@ function buildMcpProxy(slugs) {
           hostRequest("callTool", {
             server: serverSlug,
             tool: prop,
-            arguments: args && typeof args === "object" && !Array.isArray(args) ? args : {},
+            arguments: toolArguments(args),
           });
       },
       ownKeys() {
@@ -121,7 +132,7 @@ async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
     hostRequest("callTool", {
       server: String(server || ""),
       tool: String(tool || ""),
-      arguments: args && typeof args === "object" && !Array.isArray(args) ? args : {},
+      arguments: toolArguments(args),
     });
   const listTools = (server = "", query = "") =>
     hostRequest("listTools", {
@@ -162,6 +173,8 @@ async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
     ok: true,
     output: safeSerializeValue(value),
     logs,
+    logsTruncated,
+    outputTruncated,
   };
 }
 
@@ -187,17 +200,17 @@ rl.on("line", (line) => {
   if (msg.type === "run") {
     void runCode(msg)
       .then((res) => {
-        sendHostMessage({ type: "done", ...res });
-        process.exit(0);
+        sendHostMessage({ type: "done", ...res }, () => process.exit(0));
       })
       .catch((err) => {
         sendHostMessage({
           type: "done",
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: safeSerializeValue(err instanceof Error ? err.message : String(err)),
           logs,
-        });
-        process.exit(0);
+          logsTruncated,
+          outputTruncated,
+        }, () => process.exit(0));
       });
   }
 });

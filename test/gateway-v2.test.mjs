@@ -269,27 +269,27 @@ test("unhosted filter selects effective unhosted services without misclassifying
     { id: "direct", name: "direct", enabled: true, transport: { type: "stdio", command: "node" } },
     { id: "disabled", name: "disabled", enabled: false, transport: { type: "stdio", command: "node" } },
     { id: "http", name: "http", enabled: true, transport: { type: "http", url: "https://example.invalid" } },
-    { id: "builtin", name: "builtin", enabled: true, isBuiltin: true, transport: { type: "stdio", command: "node" } });
+    { id: "builtin", name: "node_repl", enabled: true, isBuiltin: true, transport: { type: "stdio", command: "node_repl" } });
   h.overview.gateway.hostedServerIds.push("disabled");
   const unhosted = () => h.render().querySelector('[data-keep-focus="gateway-filter-unhosted"]');
-  assert.equal(unhosted().textContent, "Unhosted2");
+  assert.equal(unhosted().textContent, "Unhosted3");
   await unhosted().fire("click");
   assert.equal(unhosted().getAttribute("aria-pressed"), "true");
-  assert.deepEqual(h.render().querySelectorAll(".mh-gw-srv-name").map(n => n.textContent), ["direct", "disabled"]);
+  assert.deepEqual(h.render().querySelectorAll(".mh-gw-srv-name").map(n => n.textContent), ["direct", "disabled", "http"]);
   h.upstream.status = "error";
-  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 2);
-  h.overview.gateway.runtime.listening = false;
-  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 2);
-  h.overview.gateway.enabled = false;
-  assert.equal(unhosted().textContent, "Unhosted3");
   assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 3);
-  h.overview.gateway.enabled = true; h.overview.gateway.hostedServerIds = ["s", "direct"];
+  h.overview.gateway.runtime.listening = false;
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 3);
+  h.overview.gateway.enabled = false;
+  assert.equal(unhosted().textContent, "Unhosted4");
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 4);
+  h.overview.gateway.enabled = true; h.overview.gateway.hostedServerIds = ["s", "direct", "http"];
   h.overview.servers.find(s => s.id === "disabled").enabled = true;
   h.overview.gateway.hostedServerIds.push("disabled");
   assert.ok(h.render().querySelector(".mh-gw-empty-filter"));
   await findButton(h.render(), "Show all").fire("click");
   assert.equal(h.state.gatewayFilter, "all");
-  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 3);
+  assert.equal(h.render().querySelectorAll(".mh-gw-tr").length, 4);
 });
 test("empty service list keeps summary and refresh without redundant filter or bulk controls", t => {
   const h = setup(t); h.overview.servers = [];

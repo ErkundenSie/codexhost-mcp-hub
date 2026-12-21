@@ -20,6 +20,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -46,6 +47,32 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2025-06-18",
   "2025-11-25",
 ]);
+
+function requestCancelledError() {
+  return Object.assign(new Error("Request cancelled; an upstream operation already dispatched may still have taken effect"), {
+    name: "AbortError",
+  });
+}
+
+// Stop waiting for a shared startup/handshake without cancelling other clients.
+function waitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(requestCancelledError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(requestCancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
 
 function readExtensionVersion() {
   try {
@@ -281,7 +308,7 @@ class StdioUpstreamWorker {
 
   #rejectAllPending(err) {
     for (const entry of this.pending.values()) {
-      clearTimeout(entry.timer);
+      entry.cleanup();
       entry.reject(err);
     }
     this.pending.clear();
@@ -330,7 +357,7 @@ class StdioUpstreamWorker {
       if (item.method === undefined && item.id != null && this.pending.has(item.id)) {
         const entry = this.pending.get(item.id);
         this.pending.delete(item.id);
-        clearTimeout(entry.timer);
+        entry.cleanup();
         if (item.error) {
           const err = new Error(item.error.message || "Upstream MCP error");
           err.rpcError = item.error;
@@ -349,15 +376,31 @@ class StdioUpstreamWorker {
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  #sendRequestRaw(method, params, timeoutMs) {
+  #sendRequestRaw(method, params, timeoutMs, signal = null) {
+    if (signal?.aborted) return Promise.reject(requestCancelledError());
     const id = this.nextRpcId++;
     return new Promise((resolve, reject) => {
+      const cancel = (err) => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
+        try {
+          if (method !== "initialize") {
+            this.#sendRaw({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: err.message } });
+          }
+        } catch { /* Upstream may already be closed. */ }
+        reject(err);
+      };
+      const onAbort = () => cancel(requestCancelledError());
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Upstream "${this.server.name}" timed out on ${method} after ${timeoutMs}ms`));
+        cancel(new Error(`Upstream "${this.server.name}" timed out on ${method} after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, cleanup });
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.#sendRaw({
           jsonrpc: "2.0",
@@ -366,7 +409,7 @@ class StdioUpstreamWorker {
           ...(params !== undefined ? { params } : {}),
         });
       } catch (err) {
-        clearTimeout(timer);
+        cleanup();
         this.pending.delete(id);
         reject(err);
       }
@@ -488,16 +531,18 @@ class StdioUpstreamWorker {
     }
   }
 
-  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false } = {}) {
+  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null } = {}) {
+    if (signal?.aborted) throw requestCancelledError();
     const generation = this.generation;
     this.#clearIdleTimer();
     this.inFlight++;
     if (countCall) this.callCount++;
     try {
-      await this.ensureStarted();
+      await waitWithSignal(this.ensureStarted(), signal);
       if (this.generation !== generation) throw new Error("Upstream request interrupted");
+      beforeDispatch?.();
       this.lastActivityAt = Date.now();
-      const result = await this.#sendRequestRaw(method, params, timeoutMs);
+      const result = await this.#sendRequestRaw(method, params, timeoutMs, signal);
       this.lastActivityAt = Date.now();
       return result;
     } finally {
@@ -748,7 +793,7 @@ class HttpUpstreamWorker {
     return headers;
   }
 
-  async #postStreamable(url, payload, timeoutMs, externalSignal = null) {
+  async #postStreamable(url, payload, timeoutMs, externalSignal = null, beforeDispatch = null) {
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
@@ -758,7 +803,8 @@ class HttpUpstreamWorker {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-      const headers = await this.#buildHeaders();
+      const headers = await waitWithSignal(this.#buildHeaders(), controller.signal);
+      beforeDispatch?.();
       const resp = await fetch(url, {
         redirect: "error",
         method: "POST",
@@ -962,12 +1008,23 @@ class HttpUpstreamWorker {
     });
   }
 
-  async #requestViaLegacySse(baseUrl, method, params, timeoutMs) {
-    const endpoint = await (this.sseConnecting ??= this.#connectLegacySse(baseUrl, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS))
-      .finally(() => { this.sseConnecting = null; }));
-    const sendSseRpc = async (rpcMethod, rpcParams, rpcTimeout) => {
+  async #requestViaLegacySse(baseUrl, method, params, timeoutMs, signal = null, beforeDispatch = null) {
+    const endpoint = await waitWithSignal(this.sseConnecting ??= this.#connectLegacySse(baseUrl, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS))
+      .finally(() => { this.sseConnecting = null; }), signal);
+    const sendSseRpc = async (rpcMethod, rpcParams, rpcTimeout, rpcSignal = null, authorize = null) => {
+      if (rpcSignal?.aborted) throw requestCancelledError();
       const id = this.nextRpcId++;
+      const requestSignal = rpcSignal ? AbortSignal.any([rpcSignal, AbortSignal.timeout(rpcTimeout)]) : AbortSignal.timeout(rpcTimeout);
+      let rejectReply;
+      const onAbort = () => {
+        const entry = this.ssePending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.ssePending.delete(id);
+        rejectReply(requestCancelledError());
+      };
       const waitReply = new Promise((resolve, reject) => {
+        rejectReply = reject;
         const timer = setTimeout(() => {
           this.ssePending.delete(id);
           reject(new Error(`Upstream SSE "${this.server.name}" timed out on ${rpcMethod}`));
@@ -975,14 +1032,16 @@ class HttpUpstreamWorker {
         timer.unref?.();
         this.ssePending.set(id, { resolve, reject, timer });
       });
+      requestSignal.addEventListener("abort", onAbort, { once: true });
       // A disconnect can reject the reply before POST headers arrive.
       waitReply.catch(() => {});
       try {
-        const headers = await this.#buildHeaders();
+        const headers = await waitWithSignal(this.#buildHeaders(), requestSignal);
+        authorize?.();
         const postResp = await fetch(endpoint, {
           method: "POST",
           redirect: "error",
-          signal: AbortSignal.timeout(rpcTimeout),
+          signal: requestSignal,
           headers,
           body: JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, ...(rpcParams !== undefined ? { params: rpcParams } : {}) }),
         });
@@ -1008,13 +1067,14 @@ class HttpUpstreamWorker {
         }
         return await waitReply;
       } finally {
+        requestSignal.removeEventListener("abort", onAbort);
         clearTimeout(this.ssePending.get(id)?.timer);
         this.ssePending.delete(id);
       }
     };
 
     if (!this.initialized) {
-      await (this.initPromise ??= (async () => {
+      await waitWithSignal(this.initPromise ??= (async () => {
         await sendSseRpc(
           "initialize",
           {
@@ -1034,9 +1094,9 @@ class HttpUpstreamWorker {
         }).then(resp => resp.body?.cancel()).catch(() => {});
         if (!this.sseEndpointUrl) throw new Error("SSE disconnected during initialization");
         this.initialized = true;
-      })().finally(() => { this.initPromise = null; }));
+      })().finally(() => { this.initPromise = null; }), signal);
     }
-    return sendSseRpc(method, params, timeoutMs);
+    return sendSseRpc(method, params, timeoutMs, signal, beforeDispatch);
   }
 
   #closeSse() {
@@ -1053,25 +1113,26 @@ class HttpUpstreamWorker {
     this.ssePending.clear();
   }
 
-  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null } = {}) {
+  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null } = {}) {
     const url = expandVscodeUserHome(String(this.server?.transport?.url || "").trim(), this.home);
     if (!url) throw new Error(`Upstream "${this.server?.name || "unknown"}" is missing URL`);
-    if (signal?.aborted) throw new Error("Request aborted");
+    if (signal?.aborted) throw requestCancelledError();
     this.inFlight++;
     if (countCall) this.callCount++;
     try {
       let result;
       if (this.server.transport.type === "sse") {
-        result = await this.#requestViaLegacySse(url, method, params, timeoutMs);
+        result = await this.#requestViaLegacySse(url, method, params, timeoutMs, signal, beforeDispatch);
       } else {
         const executeStreamable = async () => {
-          await this.#ensureStreamableInitialized(url, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS));
+          await waitWithSignal(this.#ensureStreamableInitialized(url, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS)), signal);
           const id = this.nextRpcId++;
           const { msgs } = await this.#postStreamable(
             url,
             { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) },
             timeoutMs,
             signal,
+            beforeDispatch,
           );
           const reply = msgs.find((m) => m?.id === id);
           if (!reply) throw new Error(`Upstream "${this.server.name}" returned empty JSON-RPC response`);
@@ -1097,6 +1158,7 @@ class HttpUpstreamWorker {
       this.lastError = null;
       return result;
     } catch (err) {
+      if (signal?.aborted || err?.code === "GATEWAY_SCOPE_CHANGED") throw err;
       this.lastError = err instanceof Error ? err.message : String(err);
       this.status = "error";
       this.onStateChange?.();
@@ -1166,6 +1228,9 @@ export class LocalMcpGateway {
     this.sessions = new Map();
     this.sseStreams = new Set();
     this.activeCodeRunners = new Set();
+    this.codeRunControllers = new Set();
+    this.codeRequests = new Map();
+    this.lastCodeExecution = null;
     this.savedCharsTotal = 0;
     this.compressedCallCount = 0;
     this.codeExecutionsCount = 0;
@@ -1277,13 +1342,26 @@ export class LocalMcpGateway {
     const prevPort = this.boundPort;
     const prevIdle = this.config.idleSleepSeconds;
     const prevToken = this.config.token;
+    const prevCodeModeEnabled = this.isCodeModeEnabled();
     const prevUnifiedLazy = Boolean(this.config.unifiedLazyLoad);
     const prevOverflowReader = this.#isOverflowReaderEnabled();
-    this.config = { ...this.config, ...(gatewayConfig || {}) };
-    const shouldListen = Boolean(featureEnabled && this.config.enabled);
+    const nextConfig = { ...this.config, ...(gatewayConfig || {}) };
+    const shouldListen = Boolean(featureEnabled && nextConfig.enabled);
+    // Bind the replacement before retiring a healthy listener. A busy new port
+    // must not take the existing gateway (or its routes/token) offline.
+    if (this.listening && shouldListen && nextConfig.token && prevPort !== nextConfig.port) {
+      const previousError = this.listenError;
+      if (!(await this.#startListening(nextConfig.port))) {
+        const error = new Error(this.listenError || "Gateway port change failed");
+        this.listenError = previousError;
+        throw error;
+      }
+    }
+    this.config = nextConfig;
 
     if (
       prevToken !== this.config.token ||
+      prevCodeModeEnabled !== this.isCodeModeEnabled() ||
       prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
       prevOverflowReader !== this.#isOverflowReaderEnabled()
     ) {
@@ -1303,10 +1381,6 @@ export class LocalMcpGateway {
     await this.ensureCatalogLoaded();
     if (this.disposed) return;
 
-    if (this.listening && prevPort !== this.config.port) {
-      await this.stopListening();
-    }
-
     if (!this.listening) {
       await this.#startListening(this.config.port);
       if (!this.listening) await this.sleepAll();
@@ -1317,6 +1391,7 @@ export class LocalMcpGateway {
   }
 
   async #startListening(port) {
+    const previousServer = this.server;
     this.listenError = null;
     const srv = http.createServer((req, res) => {
       void this.#handleHttpRequest(req, res).catch(() => {
@@ -1340,17 +1415,29 @@ export class LocalMcpGateway {
       const addr = srv.address();
       this.boundPort = typeof addr === "object" && addr ? addr.port : port;
       this.listenError = null;
+      if (previousServer && previousServer !== srv) {
+        this.#clearSessions();
+        await new Promise((resolve) => {
+          previousServer.close(resolve);
+          previousServer.closeAllConnections?.();
+        });
+      }
       this.onChange?.();
+      return true;
     } catch (err) {
-      this.listening = false;
-      this.boundPort = null;
+      if (!previousServer) {
+        this.listening = false;
+        this.boundPort = null;
+      }
       this.listenError = err instanceof Error ? err.message : String(err);
       try { srv.close(); } catch { /* ignore */ }
       this.onChange?.();
+      return false;
     }
   }
 
   #clearSessions() {
+    for (const controller of this.codeRunControllers) controller.abort();
     for (const res of [...this.sseStreams]) {
       try { res.end(); } catch { /* ignore */ }
     }
@@ -1520,6 +1607,8 @@ export class LocalMcpGateway {
       savedCharsTotal: this.savedCharsTotal,
       compressedCallCount: this.compressedCallCount,
       codeExecutionsCount: this.codeExecutionsCount,
+      activeCodeExecutions: this.activeCodeRunners.size,
+      lastCodeExecution: this.lastCodeExecution,
       gatewayMemoryBytes: process.memoryUsage().rss,
       upstreamsMemoryBytes,
       upstreams,
@@ -1567,8 +1656,10 @@ export class LocalMcpGateway {
     }
     if (!targetId) return [...this.hostedServers];
     const members = this.config.appliedMembersByTarget?.[targetId];
-    if (Array.isArray(members)) {
-      const ids = new Set(members);
+    if (this.config.appliedMembersByTarget !== undefined) {
+      // An existing applied snapshot is authoritative, including an empty or
+      // missing target entry. Never promote unsynced draft membership.
+      const ids = new Set(Array.isArray(members) ? members : []);
       return this.hostedServers.filter((s) => ids.has(s.id));
     }
     return this.hostedServers.filter(
@@ -1622,7 +1713,8 @@ export class LocalMcpGateway {
     return out.result;
   }
 
-  async #ensureCatalogForServers(scopeServers) {
+  async #ensureCatalogForServers(scopeServers, signal = null) {
+    if (signal?.aborted) throw requestCancelledError();
     const missing = scopeServers.filter((s) => {
       const sig = transportSignature(s.transport);
       const cached = this.catalog[s.id];
@@ -1633,16 +1725,17 @@ export class LocalMcpGateway {
     const concurrency = Math.min(MAX_CONCURRENT_PROBES, missing.length);
     await Promise.all(
       Array.from({ length: concurrency }, async () => {
-        while (cursor < missing.length) {
+        while (!signal?.aborted && cursor < missing.length) {
           const s = missing[cursor++];
           try {
-            await this.probeUpstreamTools(s.id, { force: false, sleepAfterProbe: false });
+            await waitWithSignal(this.probeUpstreamTools(s.id, { force: false, sleepAfterProbe: false }), signal);
           } catch {
             // Keep listing healthy upstreams
           }
         }
       }),
     );
+    if (signal?.aborted) throw requestCancelledError();
   }
 
   #buildCodeModeToolDefinitions(scopeServers) {
@@ -1651,6 +1744,7 @@ export class LocalMcpGateway {
     return [
       {
         name: "code_search_tools",
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         description:
           `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. ` +
           "Returns each tool's JS invocation path `mcp[\"<server>\"][\"<tool>\"](args)` and compact parameter signatures.",
@@ -1666,11 +1760,13 @@ export class LocalMcpGateway {
       },
       {
         name: "code_execute",
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
         description:
-          "Execute an async JavaScript body inside an isolated sandbox with direct access to all scoped MCP tools via " +
+          "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
           "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. " +
-          "Each tool call returns `{ isError, text, json, content }` (`json` is auto-parsed when `text` is JSON). " +
-          "Use this to batch multiple MCP calls, filter/aggregate large payloads locally, and `return` only a concise summary.",
+          "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
+          "Check isError, await every call, and return only a concise summary. Approval covers the entire code block, not each nested tool. " +
+          "Execution diagnostics are returned in structuredContent.execution. Cancellation is best effort; never replay writes with unknown outcomes automatically.",
         inputSchema: {
           type: "object",
           required: ["code"],
@@ -1717,8 +1813,8 @@ export class LocalMcpGateway {
     };
   }
 
-  async #handleCodeSearchTools(scopeServers, args = {}) {
-    await this.#ensureCatalogForServers(scopeServers);
+  async #handleCodeSearchTools(scopeServers, args = {}, signal = null) {
+    await this.#ensureCatalogForServers(scopeServers, signal);
     const serverFilter = String(args?.server || "").trim().toLowerCase();
     const query = String(args?.query || "").trim().toLowerCase();
     const includeSchema = Boolean(args?.includeSchema);
@@ -1797,12 +1893,14 @@ export class LocalMcpGateway {
     return {
       isError: Boolean(raw?.isError),
       text,
-      json,
+      json: raw?.structuredContent ?? json,
       content,
+      ...(raw?.structuredContent !== undefined ? { structuredContent: raw.structuredContent } : {}),
+      ...(raw?._meta !== undefined ? { _meta: raw._meta } : {}),
     };
   }
 
-  async #runCodeModeScript(scopeServers, args = {}, targetId = "") {
+  async #runCodeModeScript(scopeServers, args = {}, targetId = "", signal = null) {
     const code = typeof args?.code === "string" ? args.code : "";
     if (!code.trim()) {
       return {
@@ -1816,7 +1914,14 @@ export class LocalMcpGateway {
         content: [{ type: "text", text: `Too many concurrent Code Mode executions (max ${MAX_CONCURRENT_CODE_RUNNERS}). Please retry shortly.` }],
       };
     }
+    if (signal?.aborted) {
+      return { isError: true, content: [{ type: "text", text: requestCancelledError().message }] };
+    }
 
+    const executionId = randomUUID();
+    const startedAt = Date.now();
+    const requestToken = this.config.token;
+    const scopeSignatures = new Map(scopeServers.map((s) => [s.id, transportSignature(s.transport)]));
     const maxTimeoutMs = Math.max(5000, Math.min(120_000, (Number(this.config.codeModeTimeoutSec) || 30) * 1000));
     const timeoutMs = Math.max(1000, Math.min(maxTimeoutMs, Number(args?.timeoutMs) || maxTimeoutMs));
     const scopeBySlug = new Map();
@@ -1866,8 +1971,11 @@ export class LocalMcpGateway {
     );
     this.activeCodeRunners.add(child);
     const runAbort = new AbortController();
+    this.codeRunControllers.add(runAbort);
 
     let toolCallsUsed = 0;
+    const calls = [];
+    const stdoutDecoder = new StringDecoder("utf8");
     let stdoutBuf = "";
     let stderrTail = "";
     let finished = false;
@@ -1882,60 +1990,136 @@ export class LocalMcpGateway {
     };
 
     return new Promise((resolve) => {
-      const finish = (mcpResult) => {
+      const finish = (mcpResult, status = "failed", diagnostics = {}) => {
         if (finished) return;
+        const unfinished = calls.filter((call) => call.status === "pending");
+        if (status === "completed" && unfinished.length) {
+          status = "incomplete";
+          mcpResult = {
+            ...mcpResult,
+            isError: true,
+            content: [...(mcpResult.content || []), { type: "text", text: "Code returned with unawaited MCP calls. Their outcomes may be unknown; do not replay writes automatically." }],
+          };
+        }
         finished = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onExternalAbort);
+        runAbort.signal.removeEventListener("abort", onRunAbort);
+        this.codeRunControllers.delete(runAbort);
+        for (const call of unfinished) {
+          call.status = call.dispatched ? "outcome_unknown" : "cancelled";
+          call.durationMs = Date.now() - call.startedAt;
+        }
+        if (status !== "completed" && calls.some((call) => call.dispatched)) {
+          mcpResult = {
+            ...mcpResult,
+            content: [...(mcpResult.content || []), { type: "text", text: "Earlier upstream operations may already have taken effect. Check execution diagnostics and the original operation before retrying any write." }],
+          };
+        }
+        const execution = {
+          id: executionId,
+          status,
+          durationMs: Date.now() - startedAt,
+          toolCallsUsed,
+          outputTruncated: Boolean(diagnostics.outputTruncated),
+          logsTruncated: Boolean(diagnostics.logsTruncated),
+          calls: calls.map(({ dispatched, ...call }) => ({ ...call })),
+        };
+        this.lastCodeExecution = execution;
+        mcpResult = { ...mcpResult, structuredContent: { execution } };
         runAbort.abort();
-        this.activeCodeRunners.delete(child);
-        void killProcessTree(child);
-        void this.#applyOutputCompression(mcpResult, { serverSlug: "mcp-code", toolName: "code_execute", targetId })
+        // Keep the global slot occupied until the runner has actually exited.
+        void killProcessTree(child)
+          .finally(() => this.activeCodeRunners.delete(child))
+          .then(() => this.#applyOutputCompression(mcpResult, { serverSlug: "mcp-code", toolName: "code_execute", targetId }))
           .then(resolve, () => resolve(mcpResult));
       };
+
+      const onRunAbort = () => finish({ isError: true, content: [{ type: "text", text: requestCancelledError().message }] }, "cancelled");
+      const onExternalAbort = () => runAbort.abort();
 
       const timer = setTimeout(() => {
         finish({
           isError: true,
           content: [{ type: "text", text: `Code Mode execution timed out after ${timeoutMs}ms` }],
-        });
+        }, "timed_out");
       }, timeoutMs);
       timer.unref?.();
+      runAbort.signal.addEventListener("abort", onRunAbort, { once: true });
+      signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+      const assertScope = (server = null) => {
+        if (finished || runAbort.signal.aborted) throw requestCancelledError();
+        if (this.disposed || !this.listening || requestToken !== this.config.token || !this.isCodeModeEnabled()) {
+          throw Object.assign(new Error("Code Mode authorization changed during execution"), { code: "GATEWAY_SCOPE_CHANGED" });
+        }
+        if (server && !this.#resolveScopeServers("code", targetId).some((s) =>
+          s.id === server.id && transportSignature(s.transport) === scopeSignatures.get(s.id))) {
+          throw Object.assign(new Error(`MCP server "${server.name}" is no longer authorized in this target scope`), { code: "GATEWAY_SCOPE_CHANGED" });
+        }
+      };
 
       const handleRpc = async (msg) => {
+        if (finished) return;
+        let call;
         try {
+          assertScope();
+          if (msg.op !== "listTools" && msg.op !== "callTool") throw new Error(`Unsupported op: ${msg.op}`);
+          if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
+            throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
+          }
+          call = { id: msg.id, operation: msg.op, server: String(msg.server || ""), tool: String(msg.tool || ""), status: "pending", startedAt: Date.now(), dispatched: false };
+          calls.push(call);
           if (msg.op === "listTools") {
-            if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
-              throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
-            }
-            const res = await this.#handleCodeSearchTools(scopeServers, {
+            const currentScope = this.#resolveScopeServers("code", targetId).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
+            const searchArgs = {
               server: msg.server,
               query: msg.query,
               includeSchema: false,
               limit: 100,
-            });
+            };
+            let res = await this.#handleCodeSearchTools(currentScope, searchArgs, runAbort.signal);
+            assertScope();
+            const latestScope = this.#resolveScopeServers("code", targetId).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
+            if (currentScope.length !== latestScope.length || currentScope.some((s, i) => s.id !== latestScope[i]?.id)) {
+              res = await this.#handleCodeSearchTools(latestScope, searchArgs, runAbort.signal);
+              assertScope();
+            }
             const parsed = JSON.parse(res.content[0].text);
+            call.status = "completed";
+            call.durationMs = Date.now() - call.startedAt;
             sendToRunner({ type: "rpc-result", id: msg.id, ok: true, result: parsed });
             return;
           }
           if (msg.op === "callTool") {
-            if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
-              throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
-            }
             const srvKey = String(msg.server || "").trim().toLowerCase();
             const targetSrv = scopeBySlug.get(srvKey);
             if (!targetSrv) {
               throw new Error(`MCP server "${msg.server}" is not hosted in this target scope`);
             }
+            assertScope(targetSrv);
             const worker = this.workers.get(targetSrv.id);
             if (!worker) throw new Error(`Worker unavailable for "${targetSrv.name}"`);
+            const toolName = String(msg.tool || "").trim();
+            if (!toolName || !msg.arguments || typeof msg.arguments !== "object" || Array.isArray(msg.arguments)) {
+              throw new Error("A tool name and object arguments are required");
+            }
             const rawRes = await worker.request(
               "tools/call",
               {
-                name: String(msg.tool || "").trim(),
-                arguments: msg.arguments && typeof msg.arguments === "object" ? msg.arguments : {},
+                name: toolName,
+                arguments: msg.arguments,
               },
-              { countCall: true, timeoutMs: Math.min(timeoutMs, DEFAULT_CALL_TIMEOUT_MS), signal: runAbort.signal },
+              {
+                countCall: true,
+                timeoutMs: Math.max(1, Math.min(timeoutMs - (Date.now() - startedAt), DEFAULT_CALL_TIMEOUT_MS)),
+                signal: runAbort.signal,
+                beforeDispatch: () => { assertScope(targetSrv); call.dispatched = true; },
+              },
             );
+            if (finished) return;
+            call.status = rawRes?.isError ? "tool_error" : "completed";
+            call.durationMs = Date.now() - call.startedAt;
             sendToRunner({
               type: "rpc-result",
               id: msg.id,
@@ -1946,6 +2130,12 @@ export class LocalMcpGateway {
           }
           sendToRunner({ type: "rpc-result", id: msg.id, ok: false, error: `Unsupported op: ${msg.op}` });
         } catch (err) {
+          if (finished) return;
+          if (call) {
+            call.status = call.dispatched && !err?.rpcError ? "outcome_unknown" : "error";
+            call.durationMs = Date.now() - call.startedAt;
+            call.error = String(err instanceof Error ? err.message : err).slice(0, 1000);
+          }
           sendToRunner({
             type: "rpc-result",
             id: msg.id,
@@ -1956,8 +2146,14 @@ export class LocalMcpGateway {
       };
 
       child.stdout.on("data", (chunk) => {
-        stdoutBuf += chunk.toString("utf8");
+        if (finished) return;
+        stdoutBuf += stdoutDecoder.write(chunk);
+        if (Buffer.byteLength(stdoutBuf, "utf8") > MAX_BODY_BYTES) {
+          finish({ isError: true, content: [{ type: "text", text: "Code Mode runner message exceeded the transport limit" }] });
+          return;
+        }
         while (true) {
+          if (finished) break;
           const nl = stdoutBuf.indexOf("\n");
           if (nl === -1) break;
           const line = stdoutBuf.slice(0, nl).trim();
@@ -1982,10 +2178,14 @@ export class LocalMcpGateway {
               } else if (parts.length === 0) {
                 parts.push("undefined");
               }
-              finish({ content: [{ type: "text", text: parts.join("\n\n") }] });
+              if (msg.outputTruncated) parts.push("[Runner output exceeded its hard limit and was truncated before gateway compression; omitted data is not recoverable from overflow. Return a smaller summary.]");
+              if (msg.logsTruncated) parts.push("[Console logs exceeded their hard limit and were truncated.]");
+              finish({ content: [{ type: "text", text: parts.join("\n\n") }] }, "completed", msg);
             } else {
               parts.push(`Error: ${msg.error || "Execution failed"}`);
-              finish({ isError: true, content: [{ type: "text", text: parts.join("\n\n") }] });
+              if (msg.logsTruncated) parts.push("[Console logs exceeded their hard limit and were truncated.]");
+              if (msg.outputTruncated) parts.push("[Runner error exceeded its hard limit and was truncated before gateway compression.]");
+              finish({ isError: true, content: [{ type: "text", text: parts.join("\n\n") }] }, "failed", msg);
             }
           }
         }
@@ -2017,6 +2217,7 @@ export class LocalMcpGateway {
       });
 
       sendToRunner({ type: "run", code, slugs, timeoutMs });
+      if (signal?.aborted) runAbort.abort();
     });
   }
 
@@ -2259,7 +2460,7 @@ export class LocalMcpGateway {
     return { tools, routeMap };
   }
 
-  async #handleJsonRpcMessage(msg, { slug, targetId, sessionId }) {
+  async #handleJsonRpcMessage(msg, { slug, targetId, sessionId, signal = null }) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         response: {
@@ -2273,7 +2474,11 @@ export class LocalMcpGateway {
     const { id, method, params } = msg;
     const isNotification = id === undefined || id === null;
 
-    if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    if (method === "notifications/cancelled") {
+      if (sessionId) this.codeRequests.get(JSON.stringify([sessionId, params?.requestId]))?.abort();
+      return { response: null };
+    }
+    if (method === "notifications/initialized") {
       return { response: null };
     }
     if (method === "ping") {
@@ -2337,8 +2542,22 @@ export class LocalMcpGateway {
           return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
         }
         if (requestedTool === "code_execute") {
-          const res = await this.#runCodeModeScript(scopeServers, params?.arguments, targetId);
-          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+          const key = sessionId ? JSON.stringify([sessionId, id]) : null;
+          if (key && this.codeRequests.has(key)) {
+            return { response: { jsonrpc: "2.0", id, error: { code: -32600, message: "Duplicate active Code Mode request ID" } } };
+          }
+          const controller = new AbortController();
+          const onAbort = () => controller.abort();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (signal?.aborted) controller.abort();
+          if (key) this.codeRequests.set(key, controller);
+          try {
+            const res = await this.#runCodeModeScript(scopeServers, params?.arguments, targetId, controller.signal);
+            return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
+          } finally {
+            signal?.removeEventListener("abort", onAbort);
+            if (key) this.codeRequests.delete(key);
+          }
         }
         if (requestedTool === "hub_read_overflow" && this.#isOverflowReaderEnabled()) {
           const res = await this.#handleReadOverflow(params?.arguments, targetId);
@@ -2691,7 +2910,12 @@ export class LocalMcpGateway {
     }
 
     if (req.method === "DELETE") {
-      if (sessionId) this.sessions.delete(sessionId);
+      if (sessionId) {
+        this.sessions.delete(sessionId);
+        for (const [key, controller] of this.codeRequests) {
+          if (JSON.parse(key)[0] === sessionId) controller.abort();
+        }
+      }
       res.writeHead(204);
       res.end();
       return;
@@ -2760,13 +2984,19 @@ export class LocalMcpGateway {
     const messages = isBatch ? payload : [payload];
     const responses = [];
     let responseSessionId = sessionId;
+    const httpAbort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) httpAbort.abort(); };
+    res.once("close", onClose);
+    res.once("finish", () => res.removeListener("close", onClose));
+    if (res.destroyed || req.aborted) httpAbort.abort();
 
     for (const msg of messages) {
+      if (httpAbort.signal.aborted) return;
       if (requestToken !== this.config.token) {
         res.writeHead(401).end();
         return;
       }
-      const out = await this.#handleJsonRpcMessage(msg, { slug, targetId, sessionId: responseSessionId });
+      const out = await this.#handleJsonRpcMessage(msg, { slug, targetId, sessionId: responseSessionId, signal: httpAbort.signal });
       if (out.sessionId) responseSessionId = out.sessionId;
       if (out.response) responses.push(out.response);
     }

@@ -6,8 +6,9 @@
 
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import net from "node:net";
 import path from "node:path";
-import { realpath } from "node:fs/promises";
+import { realpath, unlink } from "node:fs/promises";
 import {
   detectBuiltinMcp,
   detectVscodeInputPlaceholders,
@@ -3703,22 +3704,100 @@ export function createHubController({
         merged.initializedHosting = true;
       }
       state.gateway = merged;
-      await saveState(state);
-      await syncGatewayRuntime(state, gatewayEnabled);
-      let gatewayApply;
-      if (patch?.applyImmediately === true) {
-        gatewayApply = await applyGatewayConnections(state, previousState, gatewayEnabled, settings);
-        await saveState(state);
-        await syncGatewayRuntime(state, gatewayEnabled);
-      }
-      revision++;
-      const overview = await buildOverview({ locked: true });
-      return gatewayApply ? { ...overview, gatewayApply } : overview;
+      return commitGatewayConfig(state, previousState, gatewayEnabled, settings, patch?.applyImmediately === true);
     });
   }
 
+  async function restoreGatewayWrites(journal) {
+    const errors = [];
+    for (const entry of [...journal].reverse()) {
+      try {
+        const current = await readTargetConfig(entry.target);
+        if (!current.exists || current.rawText !== entry.writtenText) {
+          throw new Error("Configuration changed externally; restore from backup after reviewing the edit");
+        }
+        watcher.markSelfWrite(entry.target.id, 1800);
+        if (entry.before.exists) await atomicWriteText(entry.target.configPath, entry.before.rawText);
+        else await unlink(entry.target.configPath);
+        watcher.markSelfWrite(entry.target.id, 1800, entry.before.rawText);
+        await refreshBaselineForTarget(entry.target);
+      } catch (error) {
+        errors.push({ targetId: entry.target.id, targetName: entry.target.name, error: `Rollback failed: ${error.message}` });
+      }
+    }
+    return errors;
+  }
+
+  async function commitGatewayConfig(state, previousState, gatewayEnabled, settings, applyImmediately) {
+    const cfg = normalizeGatewayConfig(state.gateway);
+    const prev = normalizeGatewayConfig(previousState.gateway);
+    // The external daemon owns its listener. Preflight a changed destination,
+    // but accept a matching, already-running daemon rather than treating it as
+    // an unrelated port conflict. This reservation is only a preflight, not a lock.
+    if (gatewayEnabled && cfg.enabled && cfg.runtimeMode === "daemon" &&
+        (!prev.enabled || prev.runtimeMode !== "daemon" || prev.port !== cfg.port)) {
+      const runtime = await gatewayClient.getRuntimeSnapshot({ cfg });
+      if (!runtime.daemonOnline && !(builtinGateway.listening && builtinGateway.boundPort === cfg.port)) {
+        const probe = net.createServer();
+        await new Promise((resolve, reject) => {
+          probe.once("error", reject);
+          probe.listen(cfg.port, "127.0.0.1", () => probe.close(resolve));
+        });
+      }
+    }
+    const journal = [];
+    let gatewayApply;
+    let persistenceAttempted = false;
+    try {
+      // A built-in bind failure is detected before any persistent/client write.
+      await syncGatewayRuntime(state, gatewayEnabled);
+      if (gatewayEnabled && cfg.enabled && cfg.runtimeMode === "builtin" && !builtinGateway.listening) {
+        throw new Error(builtinGateway.listenError || "Local gateway is not listening");
+      }
+      persistenceAttempted = true;
+      await saveState(state);
+      if (applyImmediately) {
+        gatewayApply = await applyGatewayConnections(state, previousState, gatewayEnabled, settings, journal);
+        if (gatewayApply.errorCount) throw new Error("Gateway connection migration failed");
+        await saveState(state);
+        await syncGatewayRuntime(state, gatewayEnabled);
+      }
+    } catch (error) {
+      const rollbackErrors = await restoreGatewayWrites(journal);
+      const failures = gatewayApply?.results.filter((entry) => entry.status === "error") || [];
+      if (!failures.length && persistenceAttempted) {
+        failures.push({ targetId: "hub", targetName: "Hub", status: "error", error: error.message });
+      }
+      if (persistenceAttempted) {
+        previousState.gateway.connectionErrors = [...failures, ...rollbackErrors];
+        try { await saveState(previousState); } catch (rollbackError) {
+          rollbackErrors.push({ targetId: "hub", targetName: "Hub", error: `State rollback failed: ${rollbackError.message}` });
+        }
+      }
+      try { await syncGatewayRuntime(previousState, gatewayEnabled); } catch (rollbackError) {
+        rollbackErrors.push({ targetId: "gateway", targetName: "Gateway", error: `Runtime rollback failed: ${rollbackError.message}` });
+      }
+      if (!gatewayApply || rollbackErrors.length) {
+        throw new Error(`${error.message}${rollbackErrors.length ? `; ${rollbackErrors.map((entry) => entry.error).join("; ")}` : ""}`);
+      }
+      gatewayApply = {
+        ...gatewayApply,
+        updatedCount: 0,
+        errorCount: failures.length,
+        rolledBack: true,
+        results: [
+          ...gatewayApply.results.map((entry) => entry.status === "updated" ? { ...entry, status: "rolled_back" } : entry),
+          ...failures.filter((entry) => !gatewayApply.results.includes(entry)),
+        ],
+      };
+    }
+    revision++;
+    const overview = await buildOverview({ locked: true });
+    return gatewayApply ? { ...overview, gatewayApply } : overview;
+  }
+
   // Only migrate gateway connections. Never flush unrelated MCP drafts.
-  async function applyGatewayConnections(state, previousState, featureEnabled, settings) {
+  async function applyGatewayConnections(state, previousState, featureEnabled, settings, journal = []) {
     const scans = await scanTargets(state);
     const descriptors = new Map((await resolveTargets(state)).map((target) => [target.id, target]));
     const cfg = normalizeGatewayConfig(state.gateway);
@@ -3784,8 +3863,11 @@ export function createHubController({
         await ready(upserts);
         const changed = Object.keys(upserts).length > 0 || removes.length > 0;
         if (changed) {
+          const before = await readTargetConfig(target);
+          if (before.error) throw new Error(before.error);
           if (scan.exists) await backupTargetIfNeeded(target, settings.autoBackup !== false);
-          await writeTargetSafe(target, upserts, removes);
+          const written = await writeTargetSafe(target, upserts, removes);
+          journal.push({ target, before: { exists: written.hadOriginal, rawText: written.originalText }, writtenText: written.nextText });
           for (const name of removes) clearManagedOwner(state, scan.id, name);
         }
         for (const [name, srv] of claims) await confirmTargetOwner(state, scan, name, srv, Object.hasOwn(upserts, name));
@@ -3880,16 +3962,7 @@ export function createHubController({
       const previousState = structuredClone(state);
       const prev = normalizeGatewayConfig(state.gateway);
       state.gateway = { ...prev, token: generateGatewayToken() };
-      await saveState(state);
-      await syncGatewayRuntime(state, gatewayEnabled);
-      let gatewayApply;
-      if (applyImmediately) {
-        gatewayApply = await applyGatewayConnections(state, previousState, gatewayEnabled, settings);
-        await saveState(state);
-      }
-      revision++;
-      const overview = await buildOverview({ locked: true });
-      return gatewayApply ? { ...overview, gatewayApply } : overview;
+      return commitGatewayConfig(state, previousState, gatewayEnabled, settings, applyImmediately);
     });
   }
 
