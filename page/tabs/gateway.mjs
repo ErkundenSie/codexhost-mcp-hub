@@ -147,6 +147,7 @@ export function renderGatewayTab(ctx) {
     codeModeCoexist: false,
     codeModeEndpointName: "mcp-code",
     codeModeTimeoutSec: 30,
+    codeModeReadOnly: false,
     outputMaxChars: 0,
     token: "",
     daemonScriptPath: "",
@@ -182,6 +183,7 @@ export function renderGatewayTab(ctx) {
   const unifiedLazyLoad = Boolean(gw.unifiedLazyLoad);
   const codeModeCoexist = Boolean(gw.codeModeCoexist);
   const codeModeTimeoutSec = Number(gw.codeModeTimeoutSec ?? 30) || 30;
+  const codeModeReadOnly = Boolean(gw.codeModeReadOnly);
   const outputMaxChars = Number(gw.outputMaxChars ?? 0) || 0;
   const daemonOffline = Boolean(!featureDisabled && gw.enabled && runtimeMode === "daemon" && !isLive && !hasListenError);
   const activeRuntimeKind = runtime.activeRuntime || (isLive ? runtimeMode : runtimeMode);
@@ -226,6 +228,7 @@ export function renderGatewayTab(ctx) {
       unifiedLazyLoad,
       codeModeCoexist,
       codeModeTimeoutSec,
+      codeModeReadOnly,
       outputMaxChars,
       port: String(gw.port ?? 18766),
       idleSleepSeconds: Number(gw.idleSleepSeconds ?? 900),
@@ -1231,6 +1234,7 @@ export function renderGatewayTab(ctx) {
       unifiedLazyLoad,
       codeModeCoexist,
       codeModeTimeoutSec,
+      codeModeReadOnly,
       outputMaxChars,
       port: String(gw.port ?? 18766),
       idleSleepSeconds: Number(gw.idleSleepSeconds ?? 900),
@@ -1241,6 +1245,7 @@ export function renderGatewayTab(ctx) {
     const draftUnifiedLazyLoad = Boolean(draft.unifiedLazyLoad);
     const draftCodeModeCoexist = Boolean(draft.codeModeCoexist);
     const draftCodeTimeoutSec = Number(draft.codeModeTimeoutSec ?? codeModeTimeoutSec) || 30;
+    const draftCodeReadOnly = Boolean(draft.codeModeReadOnly);
     const draftOutputMaxChars = Number(draft.outputMaxChars ?? outputMaxChars) || 0;
     const draftPortStr = String(draft.port ?? gw.port ?? 18766);
     const draftIdleSec = Number(draft.idleSleepSeconds ?? gw.idleSleepSeconds ?? 900);
@@ -1251,6 +1256,7 @@ export function renderGatewayTab(ctx) {
       draftUnifiedLazyLoad !== unifiedLazyLoad ||
       draftCodeModeCoexist !== codeModeCoexist ||
       draftCodeTimeoutSec !== codeModeTimeoutSec ||
+      draftCodeReadOnly !== codeModeReadOnly ||
       draftOutputMaxChars !== outputMaxChars ||
       Number(draftPortStr) !== Number(gw.port ?? 18766) ||
       draftIdleSec !== Number(gw.idleSleepSeconds ?? 900) ||
@@ -1274,6 +1280,7 @@ export function renderGatewayTab(ctx) {
           unifiedLazyLoad: draftUnifiedLazyLoad,
           codeModeCoexist: draftCodeModeCoexist,
           codeModeTimeoutSec: draftCodeTimeoutSec,
+          codeModeReadOnly: draftCodeReadOnly,
           outputMaxChars: draftOutputMaxChars,
           port: parsedPort,
           idleSleepSeconds: draftIdleSec,
@@ -1624,6 +1631,34 @@ export function renderGatewayTab(ctx) {
                         "data-keep-focus": "gateway-code-coexist",
                         onClick: () => {
                           draft.codeModeCoexist = !draftCodeModeCoexist;
+                          render();
+                        },
+                      },
+                      [el("span", { className: "mh-toggle-thumb" })],
+                    ),
+                  ])
+                : null,
+              codeEndpointVisible
+                ? el("div", { className: "mh-gw-coexist-row" }, [
+                    el("div", { className: "mh-gw-coexist-copy" }, [
+                      el("div", { className: "mh-gw-label-with-help" }, [
+                        el("span", { className: "mh-gw-coexist-title", text: t("gatewayCodeReadOnlyLabel") }),
+                        renderGatewayHelpTip(t("gatewayCodeReadOnlyLabel"), t("gatewayCodeReadOnlyTooltip"), "center"),
+                      ]),
+                      el("span", { className: "mh-gw-coexist-hint", text: t("gatewayCodeReadOnlyHint") }),
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        role: "switch",
+                        className: `mh-toggle-btn ${draftCodeReadOnly ? "is-on" : ""}`,
+                        disabled: featureDisabled || configBusy,
+                        "aria-checked": String(draftCodeReadOnly),
+                        "aria-label": t("gatewayCodeReadOnlyLabel"),
+                        "data-keep-focus": "gateway-code-readonly",
+                        onClick: () => {
+                          draft.codeModeReadOnly = !draftCodeReadOnly;
                           render();
                         },
                       },

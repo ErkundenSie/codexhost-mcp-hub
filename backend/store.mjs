@@ -33,6 +33,7 @@ export function createDefaultGateway() {
     codeModeCoexist: false,
     codeModeEndpointName: DEFAULT_GATEWAY_CODE_ENDPOINT_NAME,
     codeModeTimeoutSec: DEFAULT_GATEWAY_CODE_TIMEOUT_SEC,
+    codeModeReadOnly: false,
     outputMaxChars: 0,
     token: "",
     daemonScriptPath: "",
@@ -89,6 +90,7 @@ export function normalizeGatewayConfig(raw) {
     codeModeCoexist: Boolean(raw.codeModeCoexist),
     codeModeEndpointName,
     codeModeTimeoutSec,
+    codeModeReadOnly: Boolean(raw.codeModeReadOnly),
     outputMaxChars,
     token: typeof raw.token === "string" && /^[A-Za-z0-9._~+/-]+=*$/.test(raw.token.trim())
       ? raw.token.trim()

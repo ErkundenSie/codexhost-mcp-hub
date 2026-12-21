@@ -404,3 +404,28 @@ test("UI timeout tracker preserves native handles and does not count HTTP backgr
   clearTimeout(toast);
   assert.equal(timers.size, 0);
 });
+
+test("drawer exposes Code Mode read-only guard switch when Code Mode is active and saves it cleanly", async t => {
+  const h = setup(t);
+  h.overview.gateway.routingMode = "per-server";
+  h.overview.gateway.codeModeCoexist = false;
+  h.overview.gateway.codeModeReadOnly = false;
+
+  // Hidden when neither Code Mode nor Coexist is enabled
+  await h.open();
+  assert.equal(h.render().querySelector('[data-keep-focus="gateway-code-readonly"]'), null);
+
+  // Appears once when Coexist is turned on; toggling read-only marks dirty and saves both flags
+  await h.render().querySelector('[data-keep-focus="gateway-code-coexist"]').fire("click");
+  const roToggles = h.render().querySelectorAll('[data-keep-focus="gateway-code-readonly"]');
+  assert.equal(roToggles.length, 1, "read-only switch must render exactly once");
+  const roToggle = roToggles[0];
+  assert.equal(roToggle.getAttribute("aria-checked"), "false");
+  await roToggle.fire("click");
+  assert.equal(h.render().querySelector('[data-keep-focus="gateway-code-readonly"]').getAttribute("aria-checked"), "true");
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  await h.state._gwQueue;
+  assert.equal(h.calls.at(-1).method, "gateway/set-config");
+  assert.equal(h.calls.at(-1).params.codeModeCoexist, true);
+  assert.equal(h.calls.at(-1).params.codeModeReadOnly, true);
+});

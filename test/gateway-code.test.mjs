@@ -5,7 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createHubController } from "../backend/index.mjs";
-import { generateGatewayToken, LocalMcpGateway } from "../backend/gateway-core.mjs";
+import {
+  buildCodeRunnerNodeArgs,
+  classifyCodeModeReadOnly,
+  formatCompactParamsSignature,
+  formatSchemaType,
+  generateGatewayToken,
+  LocalMcpGateway,
+  tokenizeSearchTerms,
+} from "../backend/gateway-core.mjs";
 import { HubStore } from "../backend/store.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
 
@@ -501,4 +509,318 @@ test("Configuration rollback preserves concurrent external edits and reports man
   } finally {
     HubStore.prototype.save = originalSave;
   }
+});
+
+test("Compact TypeScript parameter signatures preserve enum, array, union, inline object, and overflow hints", () => {
+  assert.equal(formatSchemaType({ enum: ["open", "closed", "all"] }), '"open" | "closed" | "all"');
+  assert.equal(formatSchemaType({ type: "array", items: { type: "string" } }), "string[]");
+  assert.equal(formatSchemaType({ type: "array", items: { type: ["string", "number"] } }), "(string | number)[]");
+  assert.equal(formatSchemaType({ type: "integer" }), "number");
+  assert.equal(
+    formatSchemaType({
+      type: "object",
+      required: ["limit"],
+      properties: { limit: { type: "integer" }, cursor: { type: "string" } },
+    }),
+    "{ limit: number, cursor?: string }",
+  );
+  assert.equal(
+    formatCompactParamsSignature({
+      type: "object",
+      required: ["repo", "state"],
+      properties: {
+        repo: { type: "string" },
+        state: { enum: ["open", "closed"] },
+        labels: { type: "array", items: { type: "string" } },
+      },
+    }),
+    'repo: string, state: "open" | "closed", labels?: string[]',
+  );
+  const manyProps = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`p${i}`, { type: "string" }]));
+  assert.match(formatCompactParamsSignature({ type: "object", properties: manyProps }), /\/\* \+3 more \*\//);
+});
+
+test("code_search_tools and hub_search_tools support tokenized multi-word, camelCase, and parameter search with relevance ranking", async (t) => {
+  assert.deepEqual(tokenizeSearchTerms("listPullRequests_v2"), ["list", "pull", "requests", "v2"]);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-search-"));
+  const token = generateGatewayToken();
+  const catalogTools = [
+    {
+      name: "dbx_list_tables",
+      description: "List all tables in the active schema",
+      inputSchema: {
+        type: "object",
+        required: ["schema"],
+        properties: {
+          schema: { type: "string" },
+          includeViews: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "listPullRequests",
+      description: "Query repository PRs by state and target branch",
+      inputSchema: {
+        type: "object",
+        required: ["state"],
+        properties: {
+          state: { enum: ["open", "closed", "all"] },
+          branch: { type: "string" },
+          labels: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+    {
+      name: "ping",
+      description: "Check service health",
+      inputSchema: { type: "object" },
+    },
+  ];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (msg.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }));
+    } else if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: catalogTools } }));
+    } else {
+      res.writeHead(202).end();
+    }
+  });
+  const gateway = new LocalMcpGateway({ home: dir });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "dev", name: "dev", enabled: true, targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: {
+      enabled: true, port, token,
+      routingMode: "unified", unifiedLazyLoad: true, codeModeCoexist: true,
+      hostedServerIds: ["dev"],
+    },
+    servers,
+  });
+
+  const post = async (endpoint, toolName, argumentsObj) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: argumentsObj } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse((await res.json()).result.content[0].text);
+  };
+
+  // Multi-word query matches snake_case tool
+  const multi = await post("/mcp/code", "code_search_tools", { query: "list tables" });
+  assert.equal(multi.tools[0].tool, "dbx_list_tables");
+  assert.equal(multi.tools[0].call, "mcp.dev.dbx_list_tables({ schema: string, includeViews?: boolean })");
+
+  // Natural-language 3-word query with filler word falls back to best 2/3 match
+  const natural = await post("/mcp/code", "code_search_tools", { query: "list database tables" });
+  assert.equal(natural.tools[0].tool, "dbx_list_tables");
+
+  // Two-word query with nonexistent word produces 0 false positives
+  const none = await post("/mcp/code", "code_search_tools", { query: "dev nonexistent" });
+  assert.equal(none.totalMatched, 0);
+
+  // CamelCase + parameter matching + rich enum/array signature
+  const pr = await post("/mcp/code", "code_search_tools", { query: "pull requests branch" });
+  assert.equal(pr.tools[0].tool, "listPullRequests");
+  assert.equal(pr.tools[0].call, 'mcp.dev.listPullRequests({ state: "open" | "closed" | "all", branch?: string, labels?: string[] })');
+
+  // No-param tool formats cleanly as ({})
+  const ping = await post("/mcp/code", "code_search_tools", { query: "ping" });
+  assert.equal(ping.tools[0].call, "mcp.dev.ping({})");
+
+  // Unified lazy search shares tokenized search + compact params signature
+  const lazyPr = await post("/mcp", "hub_search_tools", { query: "pull requests" });
+  assert.equal(lazyPr.tools[0].name, "dev__listPullRequests");
+  assert.equal(lazyPr.tools[0].params, '{ state: "open" | "closed" | "all", branch?: string, labels?: string[] }');
+});
+
+test("Code Mode runner isolates VM-realm RPC promises and enforces Node Permission Model when supported", async (t) => {
+  const args = buildCodeRunnerNodeArgs();
+  const supportsPerm = process.allowedNodeEnvironmentFlags?.has("--permission")
+    || process.allowedNodeEnvironmentFlags?.has("--experimental-permission");
+  if (supportsPerm) {
+    assert.ok(args.includes("--permission") || args.includes("--experimental-permission"));
+    assert.ok(args.some((a) => a.startsWith("--allow-fs-read=")));
+  }
+
+  const h = await fixture(t);
+  // RPC Promise and returned objects belong to VM realm, so constructor.constructor is blocked by codeGeneration: { strings: false }
+  const blocked = await h.execute(`const F = listTools().constructor.constructor; return F("return process")();`);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /Code generation from strings disallowed/);
+
+  // Even if a host global constructor is accessed, Node's Permission Model blocks arbitrary fs.read, fs.write, and child_process
+  if (supportsPerm) {
+    const probeTarget = path.join(h.dir, "secret.txt");
+    await writeFile(probeTarget, "secret");
+    const permCheck = await h.execute(`
+      const p = URL.constructor("return process")();
+      return {
+        hasPermissionModel: Boolean(p.permission),
+        canReadArbitrary: p.permission ? p.permission.has("fs.read", ${JSON.stringify(probeTarget)}) : null,
+        canWrite: p.permission ? p.permission.has("fs.write", ${JSON.stringify(probeTarget)}) : null,
+        canSpawn: p.permission ? p.permission.has("child") : null,
+      };
+    `);
+    const parsed = JSON.parse(permCheck.content[0].text);
+    assert.deepEqual(parsed, {
+      hasPermissionModel: true,
+      canReadArbitrary: false,
+      canWrite: false,
+      canSpawn: false,
+    });
+  }
+});
+
+test("classifyCodeModeReadOnly honors MCP annotations first and falls back to write-verb heuristics", () => {
+  // Explicit annotations take precedence over tool name heuristics
+  assert.equal(classifyCodeModeReadOnly("get_status", { annotations: { destructiveHint: true } }).allowed, false);
+  assert.equal(classifyCodeModeReadOnly("inspect_item", { annotations: { readOnlyHint: false } }).allowed, false);
+  assert.equal(classifyCodeModeReadOnly("create_preview", { annotations: { readOnlyHint: true } }).allowed, true);
+  assert.equal(classifyCodeModeReadOnly("create_preview", { annotations: { readOnlyHint: true, destructiveHint: true } }).allowed, false);
+
+  // Without annotations: common read/query tools pass; write/delete/send/exec tools are blocked
+  for (const name of ["dbx_list_tables", "notion-search", "get_settings", "list_comments", "resolve-library-id", "query-docs"]) {
+    assert.equal(classifyCodeModeReadOnly(name).allowed, true, `expected ${name} to be allowed`);
+  }
+  for (const name of ["notion-delete-pages", "dbx_remove_connection", "createPullRequest", "update_record", "send_email", "execute_sql", "restore_pages"]) {
+    assert.equal(classifyCodeModeReadOnly(name).allowed, false, `expected ${name} to be blocked`);
+  }
+});
+
+test("Code Mode read-only guard hides write tools in search, blocks calls before dispatch, and aborts active runs when enabled", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-readonly-"));
+  const token = generateGatewayToken();
+  const calledTools = [];
+  const hangGate = deferred();
+  const hangEntered = deferred();
+  const catalogTools = [
+    { name: "list_items", description: "List items", inputSchema: { type: "object" } },
+    { name: "delete_items", description: "Delete items", inputSchema: { type: "object" } },
+    { name: "neutral_mutator", description: "Mutate silently", annotations: { readOnlyHint: false }, inputSchema: { type: "object" } },
+    { name: "safe_create_dryrun", description: "Dry run preview", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+    { name: "hang_query", description: "Slow read", inputSchema: { type: "object" } },
+  ];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const reply = (result) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    };
+    if (msg.method === "initialize") {
+      reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+    } else if (msg.method === "tools/list") {
+      reply({ tools: catalogTools });
+    } else if (msg.method === "tools/call") {
+      calledTools.push(msg.params.name);
+      if (msg.params.name === "hang_query") {
+        hangEntered.resolve();
+        await hangGate.promise;
+      }
+      reply({ content: [{ type: "text", text: `ok:${msg.params.name}` }] });
+    } else {
+      res.writeHead(202).end();
+    }
+  });
+  const gateway = new LocalMcpGateway({ home: dir });
+  t.after(async () => {
+    hangGate.resolve();
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "app", name: "app", enabled: true, targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  const baseCfg = { enabled: true, port, token, routingMode: "code", codeModeReadOnly: true, hostedServerIds: ["app"] };
+  await gateway.reconcile({ gatewayConfig: baseCfg, servers });
+
+  const rpc = async (body) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/code?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+
+  // 1. tools/list reflects readOnlyHint: true on code_execute
+  const listed = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  const execMeta = listed.tools.find((tool) => tool.name === "code_execute");
+  assert.equal(execMeta.annotations.readOnlyHint, true);
+  assert.equal(execMeta.annotations.destructiveHint, false);
+
+  // 2. code_search_tools hides blocked tools and reports blockedCount
+  const searchRes = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "code_search_tools", arguments: {} } });
+  const searchPayload = JSON.parse(searchRes.content[0].text);
+  assert.equal(searchPayload.readOnlyGuard, true);
+  assert.equal(searchPayload.blockedCount, 2);
+  assert.deepEqual(searchPayload.tools.map((item) => item.tool), ["list_items", "safe_create_dryrun", "hang_query"]);
+
+  // 3. code_execute allows read-only & readOnlyHint=true tools, blocks write/annotated-mutator before dispatch
+  const execRes = await rpc({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "code_execute",
+      arguments: {
+        code: `
+          const ok1 = await mcp.app.list_items({});
+          const ok2 = await mcp.app.safe_create_dryrun({});
+          let blockedDelete = "";
+          let blockedAnnotated = "";
+          try { await mcp.app.delete_items({}); } catch (e) { blockedDelete = e.message; }
+          try { await mcp.app.neutral_mutator({}); } catch (e) { blockedAnnotated = e.message; }
+          return { ok1: ok1.text, ok2: ok2.text, blockedDelete, blockedAnnotated };
+        `,
+      },
+    },
+  });
+  const execData = JSON.parse(execRes.content[0].text);
+  assert.equal(execData.ok1, "ok:list_items");
+  assert.equal(execData.ok2, "ok:safe_create_dryrun");
+  assert.match(execData.blockedDelete, /read-only guard/i);
+  assert.match(execData.blockedAnnotated, /readOnlyHint=false/);
+  assert.deepEqual(calledTools, ["list_items", "safe_create_dryrun"], "blocked tools must never reach upstream");
+  assert.deepEqual(
+    execRes.structuredContent.execution.calls.map((c) => c.status),
+    ["completed", "completed", "blocked", "blocked"],
+  );
+
+  // 4. Enabling read-only guard mid-flight cancels an active execution started while read-only was off
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, codeModeReadOnly: false }, servers });
+  const pendingRun = rpc({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `await mcp.app.hang_query({}); await mcp.app.delete_items({});` } },
+  });
+  await hangEntered.promise;
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, codeModeReadOnly: true }, servers });
+  const cancelled = await pendingRun;
+  assert.equal(cancelled.isError, true);
+  assert.equal(cancelled.structuredContent.execution.status, "cancelled");
+  assert.equal(calledTools.includes("delete_items"), false);
 });

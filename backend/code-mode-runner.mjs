@@ -2,10 +2,12 @@
  * Restricted Node child-process runner for MCP Sync Hub Gateway Code Mode.
  *
  * Runs user/AI-provided JavaScript inside a restricted `node:vm` context with
- * `codeGeneration: { strings: false, wasm: false }` and NO `process`, `require`,
- * `fs`, `fetch`, or subprocess bindings. Every MCP tool invocation is bridged
- * over NDJSON stdin/stdout back to the gateway host, which enforces target scope,
- * call quotas, and wall-clock timeouts.
+ * `codeGeneration: { strings: false, wasm: false }`, VM-realm RPC/console wrappers
+ * (so returned Promises and objects never expose host-realm constructors), and
+ * Node.js Permission Model (`--permission`, denying fs read/write, subprocesses,
+ * and worker threads) enforced by the parent gateway on Node 22+.
+ * Every MCP tool invocation is bridged over NDJSON stdin/stdout back to the
+ * gateway host, which enforces target scope, call quotas, and wall-clock timeouts.
  * This is not an OS security sandbox; node:vm is not a security boundary.
  */
 
@@ -26,17 +28,9 @@ function sendHostMessage(msg, onWritten) {
   process.stdout.write(`${JSON.stringify(msg)}\n`, onWritten);
 }
 
-function appendLog(level, args) {
+function appendFormattedLog(level, text) {
   if (logChars >= MAX_LOG_CHARS) { logsTruncated = true; return; }
-  const parts = args.map((v) => {
-    if (typeof v === "string") return v;
-    try {
-      return JSON.stringify(v);
-    } catch {
-      return String(v);
-    }
-  });
-  const line = level === "log" ? parts.join(" ") : `[${level}] ${parts.join(" ")}`;
+  const line = level === "log" ? text : `[${level}] ${text}`;
   const remaining = MAX_LOG_CHARS - logChars;
   const clipped = line.length > remaining ? `${line.slice(0, Math.max(0, remaining - 3))}...` : line;
   if (line.length > remaining) logsTruncated = true;
@@ -66,26 +60,50 @@ function safeSerializeValue(value) {
   return outputTruncated ? `${text.slice(0, MAX_RESULT_CHARS)}...[truncated]` : text;
 }
 
-function toolArguments(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("MCP tool arguments must be an object");
-  }
-  return value;
-}
+const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => {
+  "use strict";
+  const slugs = JSON.parse(slugsJson);
 
-function buildMcpProxy(slugs) {
+  const ensureArgs = (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new TypeError("MCP tool arguments must be an object");
+    }
+    return value;
+  };
+
+  const rpc = (op, payload) =>
+    new Promise((resolve, reject) => {
+      let serialized;
+      try {
+        serialized = JSON.stringify(payload);
+      } catch (err) {
+        reject(new TypeError(err && err.message ? err.message : "Failed to serialize MCP arguments"));
+        return;
+      }
+      hostCall(op, serialized, (ok, data) => {
+        if (ok) {
+          try {
+            resolve(data ? JSON.parse(data) : null);
+          } catch {
+            resolve(data);
+          }
+        } else {
+          reject(new Error(data || "Tool call failed"));
+        }
+      });
+    });
+
   const serverCache = new Map();
   const makeServerProxy = (serverSlug) => {
     if (serverCache.has(serverSlug)) return serverCache.get(serverSlug);
     const proxy = new Proxy(Object.create(null), {
       get(_target, prop) {
         if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
-        return (args = {}) =>
-          hostRequest("callTool", {
-            server: serverSlug,
-            tool: prop,
-            arguments: toolArguments(args),
-          });
+        return (args = {}) => rpc("callTool", {
+          server: serverSlug,
+          tool: prop,
+          arguments: ensureArgs(args),
+        });
       },
       ownKeys() {
         return [];
@@ -117,47 +135,61 @@ function buildMcpProxy(slugs) {
     }
   }
 
-  return new Proxy(base, {
+  const mcp = new Proxy(base, {
     get(target, prop) {
       if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
       if (prop in target) return target[prop];
       return makeServerProxy(prop);
     },
   });
-}
 
-async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
-  const mcp = buildMcpProxy(slugs);
   const callTool = (server, tool, args = {}) =>
-    hostRequest("callTool", {
+    rpc("callTool", {
       server: String(server || ""),
       tool: String(tool || ""),
-      arguments: toolArguments(args),
+      arguments: ensureArgs(args),
     });
+
   const listTools = (server = "", query = "") =>
-    hostRequest("listTools", {
+    rpc("listTools", {
       server: String(server || ""),
       query: String(query || ""),
     });
+
+  const formatLogArgs = (args) =>
+    args.map((v) => {
+      if (typeof v === "string") return v;
+      try {
+        return JSON.stringify(v);
+      } catch {
+        return String(v);
+      }
+    }).join(" ");
+
   const sandboxConsole = Object.freeze({
-    log: (...args) => appendLog("log", args),
-    info: (...args) => appendLog("info", args),
-    warn: (...args) => appendLog("warn", args),
-    error: (...args) => appendLog("error", args),
+    log: (...args) => hostLog("log", formatLogArgs(args)),
+    info: (...args) => hostLog("info", formatLogArgs(args)),
+    warn: (...args) => hostLog("warn", formatLogArgs(args)),
+    error: (...args) => hostLog("error", formatLogArgs(args)),
   });
 
+  globalThis.mcp = mcp;
+  globalThis.callTool = callTool;
+  globalThis.listTools = listTools;
+  globalThis.console = sandboxConsole;
+  globalThis.atob = (s) => hostAt(String(s));
+  globalThis.btoa = (s) => hostBt(String(s));
+  globalThis.structuredClone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+
+  return { mcp, callTool, listTools, console: sandboxConsole };
+})`;
+
+async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
   const sandbox = Object.assign(Object.create(null), {
-    console: sandboxConsole,
-    mcp,
-    callTool,
-    listTools,
     URL,
     URLSearchParams,
     TextEncoder,
     TextDecoder,
-    atob,
-    btoa,
-    structuredClone,
   });
 
   const context = vm.createContext(sandbox, {
@@ -165,10 +197,37 @@ async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
     codeGeneration: { strings: false, wasm: false },
   });
 
+  const hostCall = (op, payloadJson, cb) => {
+    let payload;
+    try {
+      payload = JSON.parse(String(payloadJson || "{}"));
+    } catch {
+      cb(false, "Invalid RPC payload");
+      return;
+    }
+    hostRequest(String(op || ""), payload).then(
+      (res) => {
+        try {
+          cb(true, res === undefined ? "" : JSON.stringify(res));
+        } catch {
+          cb(true, JSON.stringify(String(res)));
+        }
+      },
+      (err) => cb(false, err instanceof Error ? err.message : String(err)),
+    );
+  };
+  const hostLog = (level, text) => appendFormattedLog(String(level || "log"), String(text ?? ""));
+  const hostAt = (s) => atob(String(s));
+  const hostBt = (s) => btoa(String(s));
+
+  const bootstrap = new vm.Script(VM_BOOTSTRAP_SOURCE, { filename: "code-mode-bootstrap.js" })
+    .runInContext(context, { timeout: 2000 });
+  const bindings = bootstrap(hostCall, hostLog, hostAt, hostBt, JSON.stringify(slugs));
+
   const wrapped = `(async (mcp, callTool, listTools, console) => {\n"use strict";\n${String(code || "")}\n})`;
   const script = new vm.Script(wrapped, { filename: "code-mode.js" });
   const fn = script.runInContext(context, { timeout: Math.min(5000, timeoutMs) });
-  const value = await fn(mcp, callTool, listTools, sandboxConsole);
+  const value = await fn(bindings.mcp, bindings.callTool, bindings.listTools, bindings.console);
   return {
     ok: true,
     output: safeSerializeValue(value),

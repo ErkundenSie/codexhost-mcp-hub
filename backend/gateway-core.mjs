@@ -16,7 +16,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +35,250 @@ import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-o
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
 const MAX_CODE_MODE_CALLS = 50;
+
+export function buildCodeRunnerNodeArgs(runnerPath = CODE_MODE_RUNNER_PATH) {
+  const args = ["--max-old-space-size=64"];
+  const allowedFlags = process.allowedNodeEnvironmentFlags;
+  const permFlag = allowedFlags?.has("--permission")
+    ? "--permission"
+    : allowedFlags?.has("--experimental-permission")
+      ? "--experimental-permission"
+      : "";
+  if (permFlag) {
+    args.push(permFlag);
+    const readPaths = new Set([runnerPath]);
+    try {
+      const real = realpathSync(runnerPath);
+      if (real) readPaths.add(real);
+    } catch {
+      // Fall back to runnerPath alone if realpath fails
+    }
+    for (const p of readPaths) {
+      args.push(`--allow-fs-read=${p}`);
+    }
+  }
+  args.push(runnerPath);
+  return args;
+}
+
+export function formatSchemaType(schema, depth = 0) {
+  if (!schema || typeof schema !== "object") return "any";
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const shown = schema.enum.slice(0, 5).map((v) => JSON.stringify(v));
+    if (schema.enum.length > 5) shown.push("...");
+    return shown.join(" | ");
+  }
+  if (Object.hasOwn(schema, "const")) {
+    return JSON.stringify(schema.const);
+  }
+  const branches = Array.isArray(schema.oneOf)
+    ? schema.oneOf
+    : Array.isArray(schema.anyOf)
+      ? schema.anyOf
+      : null;
+  if (branches && branches.length > 0 && depth < 2) {
+    const unique = [];
+    for (const branch of branches) {
+      const t = formatSchemaType(branch, depth + 1);
+      if (!unique.includes(t)) unique.push(t);
+      if (unique.length >= 4) break;
+    }
+    if (unique.length > 0) return unique.join(" | ");
+  }
+  if (Array.isArray(schema.type) && schema.type.length > 0) {
+    const unique = [];
+    for (const entry of schema.type) {
+      const mapped = entry === "integer" ? "number" : String(entry || "any");
+      if (!unique.includes(mapped)) unique.push(mapped);
+    }
+    return unique.join(" | ");
+  }
+  const t = schema.type;
+  if (t === "integer") return "number";
+  if (t === "string" || t === "number" || t === "boolean" || t === "null") return t;
+  if (t === "array") {
+    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items) && depth < 2) {
+      const itemType = formatSchemaType(schema.items, depth + 1);
+      return itemType.includes(" | ") ? `(${itemType})[]` : `${itemType}[]`;
+    }
+    return "any[]";
+  }
+  if (t === "object" || (schema.properties && typeof schema.properties === "object")) {
+    if (depth < 1 && schema.properties && typeof schema.properties === "object") {
+      const entries = Object.entries(schema.properties);
+      if (entries.length > 0 && entries.length <= 4) {
+        const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+        const fields = entries.map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(v, depth + 1)}`);
+        return `{ ${fields.join(", ")} }`;
+      }
+    }
+    if (schema.additionalProperties && typeof schema.additionalProperties === "object" && depth < 2) {
+      return `Record<string, ${formatSchemaType(schema.additionalProperties, depth + 1)}>`;
+    }
+    return "object";
+  }
+  return "any";
+}
+
+export function formatCompactParamsSignature(inputSchema, maxProps = 12) {
+  const props = inputSchema?.properties && typeof inputSchema.properties === "object"
+    ? Object.entries(inputSchema.properties)
+    : [];
+  if (props.length === 0) return "";
+  const reqSet = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
+  const parts = props
+    .slice(0, maxProps)
+    .map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(v, 0)}`);
+  if (props.length > maxProps) {
+    parts.push(`/* +${props.length - maxProps} more */`);
+  }
+  return parts.join(", ");
+}
+
+export function tokenizeSearchTerms(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return [];
+  // Split camelCase boundaries before lowercasing so `listTables` -> `list`, `tables`.
+  const normalized = raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase();
+  const matches = normalized.match(/[a-z0-9]+|[\u4e00-\u9fff]+/g) || [];
+  const seen = new Set();
+  const tokens = [];
+  for (const tok of matches) {
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      tokens.push(tok);
+    }
+  }
+  return tokens;
+}
+
+const CODE_MODE_WRITE_TOKENS = new Set([
+  "create", "add", "insert", "append", "update", "edit", "modify", "patch", "put", "post",
+  "delete", "remove", "del", "drop", "destroy", "purge", "wipe", "clear", "reset", "truncate",
+  "send", "reply", "forward", "publish", "deploy", "write", "save", "set",
+  "exec", "execute", "run", "eval", "close", "merge", "archive", "unarchive", "restore", "trash",
+  "upload", "move", "rename", "copy", "duplicate", "clone",
+  "grant", "revoke", "approve", "reject", "cancel", "trigger", "start", "stop", "restart", "kill",
+  "install", "uninstall", "push", "commit", "apply", "submit", "invite", "share", "unshare",
+  "lock", "unlock", "pin", "unpin", "tag", "untag", "assign", "unassign", "comment", "mark",
+]);
+
+export function classifyCodeModeReadOnly(toolName, toolMeta = null) {
+  const annotations = toolMeta?.annotations && typeof toolMeta.annotations === "object"
+    ? toolMeta.annotations
+    : null;
+  if (annotations?.destructiveHint === true) {
+    return { allowed: false, reason: "destructiveHint" };
+  }
+  if (annotations?.readOnlyHint === false) {
+    return { allowed: false, reason: "readOnlyHint=false" };
+  }
+  if (annotations?.readOnlyHint === true) {
+    return { allowed: true, reason: "readOnlyHint=true" };
+  }
+  const tokens = tokenizeSearchTerms(toolName);
+  for (const token of tokens) {
+    if (CODE_MODE_WRITE_TOKENS.has(token)) {
+      return { allowed: false, reason: `write-verb:${token}` };
+    }
+  }
+  return { allowed: true, reason: "heuristic-read" };
+}
+
+function scoreToolSearchCandidate(queryTerms, rawQueryLower, { slug, serverName, toolName, description, paramNames }) {
+  const slugLower = slug.toLowerCase();
+  const serverNameLower = serverName.toLowerCase();
+  const toolLower = toolName.toLowerCase();
+  const descLower = description.toLowerCase();
+  const paramLower = paramNames.join(" ").toLowerCase();
+
+  const toolTokens = tokenizeSearchTerms(toolName);
+  const slugTokens = tokenizeSearchTerms(`${slug} ${serverName}`);
+  const paramTokens = tokenizeSearchTerms(paramLower);
+
+  let score = 0;
+  if (rawQueryLower) {
+    if (toolLower === rawQueryLower) score += 200;
+    else if (toolLower.includes(rawQueryLower)) score += 100;
+    if (slugLower === rawQueryLower || serverNameLower === rawQueryLower) score += 80;
+    else if (slugLower.includes(rawQueryLower) || serverNameLower.includes(rawQueryLower)) score += 45;
+    if (descLower.includes(rawQueryLower)) score += 30;
+  }
+
+  let matchedTerms = 0;
+  for (const term of queryTerms) {
+    let best = 0;
+    if (toolTokens.includes(term)) best = Math.max(best, 36);
+    else if (toolTokens.some((t) => t.startsWith(term))) best = Math.max(best, 28);
+    else if (toolLower.includes(term)) best = Math.max(best, 20);
+
+    if (slugTokens.includes(term)) best = Math.max(best, 24);
+    else if (slugLower.includes(term) || serverNameLower.includes(term)) best = Math.max(best, 16);
+
+    if (paramTokens.includes(term)) best = Math.max(best, 15);
+    else if (paramLower.includes(term)) best = Math.max(best, 10);
+
+    if (descLower.includes(term)) best = Math.max(best, 12);
+
+    if (best > 0) {
+      matchedTerms++;
+      score += best;
+    }
+  }
+
+  return { score, matchedTerms };
+}
+
+function searchScopedTools(candidates, rawQuery, limit) {
+  const rawQueryLower = String(rawQuery || "").trim().toLowerCase();
+  const queryTerms = tokenizeSearchTerms(rawQuery);
+  if (!rawQueryLower) {
+    return {
+      totalMatched: candidates.length,
+      selected: candidates.slice(0, limit),
+    };
+  }
+  // If rawQuery had only punctuation (no alphanumeric/CJK terms), fall back to literal substring check.
+  if (queryTerms.length === 0) {
+    const literal = candidates.filter((c) =>
+      c.toolName.toLowerCase().includes(rawQueryLower) ||
+      c.description.toLowerCase().includes(rawQueryLower) ||
+      c.slug.toLowerCase().includes(rawQueryLower),
+    );
+    return {
+      totalMatched: literal.length,
+      selected: literal.slice(0, limit),
+    };
+  }
+
+  const fullMatches = [];
+  const partialMatches = [];
+  const minPartialTerms = Math.max(2, Math.ceil(queryTerms.length * 0.6));
+
+  for (let index = 0; index < candidates.length; index++) {
+    const c = candidates[index];
+    const { score, matchedTerms } = scoreToolSearchCandidate(queryTerms, rawQueryLower, c);
+    if (matchedTerms === queryTerms.length) {
+      fullMatches.push({ c, score, matchedTerms, index });
+    } else if (queryTerms.length >= 3 && matchedTerms >= minPartialTerms) {
+      partialMatches.push({ c, score, matchedTerms, index });
+    }
+  }
+
+  const ranked = fullMatches.length > 0 ? fullMatches : partialMatches;
+  ranked.sort((a, b) =>
+    (b.matchedTerms - a.matchedTerms) ||
+    (b.score - a.score) ||
+    (a.index - b.index),
+  );
+  return {
+    totalMatched: ranked.length,
+    selected: ranked.slice(0, limit).map((item) => item.c),
+  };
+}
 const MAX_HTTP_UPSTREAM_BYTES = 8 * 1024 * 1024;
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -1212,6 +1456,7 @@ export class LocalMcpGateway {
       codeModeCoexist: false,
       codeModeEndpointName: "mcp-code",
       codeModeTimeoutSec: 30,
+      codeModeReadOnly: false,
       outputMaxChars: 0,
       token: "",
       hostedServerIds: [],
@@ -1343,6 +1588,7 @@ export class LocalMcpGateway {
     const prevIdle = this.config.idleSleepSeconds;
     const prevToken = this.config.token;
     const prevCodeModeEnabled = this.isCodeModeEnabled();
+    const prevCodeModeReadOnly = Boolean(this.config.codeModeReadOnly);
     const prevUnifiedLazy = Boolean(this.config.unifiedLazyLoad);
     const prevOverflowReader = this.#isOverflowReaderEnabled();
     const nextConfig = { ...this.config, ...(gatewayConfig || {}) };
@@ -1362,10 +1608,14 @@ export class LocalMcpGateway {
     if (
       prevToken !== this.config.token ||
       prevCodeModeEnabled !== this.isCodeModeEnabled() ||
+      prevCodeModeReadOnly !== Boolean(this.config.codeModeReadOnly) ||
       prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
       prevOverflowReader !== this.#isOverflowReaderEnabled()
     ) {
       this.#clearSessions();
+      if (!prevCodeModeReadOnly && Boolean(this.config.codeModeReadOnly)) {
+        for (const controller of [...this.codeRunControllers]) controller.abort();
+      }
     }
     await this.#rebuildRoutingTables(servers, this.config.hostedServerIds);
 
@@ -1741,12 +1991,14 @@ export class LocalMcpGateway {
   #buildCodeModeToolDefinitions(scopeServers) {
     const slugs = scopeServers.map((s) => this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id));
     const serverHint = slugs.length > 0 ? slugs.join(", ") : "(none)";
+    const readOnly = Boolean(this.config.codeModeReadOnly);
     return [
       {
         name: "code_search_tools",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         description:
           `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. ` +
+          (readOnly ? "Read-only guard is enabled: write/destructive tools are hidden and blocked. " : "") +
           "Returns each tool's JS invocation path `mcp[\"<server>\"][\"<tool>\"](args)` and compact parameter signatures.",
         inputSchema: {
           type: "object",
@@ -1760,10 +2012,13 @@ export class LocalMcpGateway {
       },
       {
         name: "code_execute",
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+        annotations: readOnly
+          ? { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+          : { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
         description:
           "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
           "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. " +
+          (readOnly ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. " : "") +
           "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
           "Check isError, await every call, and return only a concise summary. Approval covers the entire code block, not each nested tool. " +
           "Execution diagnostics are returned in structuredContent.execution. Cancellation is best effort; never replay writes with unknown outcomes automatically.",
@@ -1789,19 +2044,13 @@ export class LocalMcpGateway {
   }
 
   #formatToolSummaryForCodeMode(server, slug, tool, includeSchema) {
-    const props = tool?.inputSchema?.properties && typeof tool.inputSchema.properties === "object"
-      ? Object.entries(tool.inputSchema.properties)
-      : [];
-    const reqSet = new Set(Array.isArray(tool?.inputSchema?.required) ? tool.inputSchema.required : []);
-    const paramsSig = props
-      .slice(0, 12)
-      .map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${v?.type || "any"}`)
-      .join(", ");
+    const paramsSig = formatCompactParamsSignature(tool?.inputSchema, 12);
     const safeProp = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+    const argsExpr = paramsSig ? `{ ${paramsSig} }` : "{}";
     const callExpr =
       safeProp.test(slug) && safeProp.test(tool.name)
-        ? `mcp.${slug}.${tool.name}({ ${paramsSig} })`
-        : `mcp[${JSON.stringify(slug)}][${JSON.stringify(tool.name)}]({ ${paramsSig} })`;
+        ? `mcp.${slug}.${tool.name}(${argsExpr})`
+        : `mcp[${JSON.stringify(slug)}][${JSON.stringify(tool.name)}](${argsExpr})`;
     return {
       server: slug,
       serverName: server.name,
@@ -1816,13 +2065,14 @@ export class LocalMcpGateway {
   async #handleCodeSearchTools(scopeServers, args = {}, signal = null) {
     await this.#ensureCatalogForServers(scopeServers, signal);
     const serverFilter = String(args?.server || "").trim().toLowerCase();
-    const query = String(args?.query || "").trim().toLowerCase();
+    const rawQuery = String(args?.query || "").trim();
     const includeSchema = Boolean(args?.includeSchema);
     const limit = Math.max(1, Math.min(200, Number(args?.limit) || 40));
 
+    const readOnly = Boolean(this.config.codeModeReadOnly);
     const serversSummary = [];
-    const matches = [];
-    let totalMatched = 0;
+    const candidates = [];
+    let blockedCount = 0;
 
     for (const s of scopeServers) {
       const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
@@ -1830,28 +2080,42 @@ export class LocalMcpGateway {
       const tools = cached?.transportSig === transportSignature(s.transport) && Array.isArray(cached.tools)
         ? cached.tools
         : [];
+      const availableTools = readOnly
+        ? tools.filter((tool) => {
+            const ok = classifyCodeModeReadOnly(String(tool?.name || ""), tool).allowed;
+            if (!ok) blockedCount++;
+            return ok;
+          })
+        : tools;
       serversSummary.push({
         slug,
         name: s.name,
         transport: s.transport?.type || "stdio",
-        toolCount: tools.length,
+        toolCount: availableTools.length,
       });
       if (serverFilter && slug.toLowerCase() !== serverFilter && s.name.toLowerCase() !== serverFilter) {
         continue;
       }
-      for (const tool of tools) {
+      for (const tool of availableTools) {
         const name = String(tool?.name || "").trim();
         if (!name) continue;
-        const desc = String(tool?.description || "");
-        if (query && !name.toLowerCase().includes(query) && !desc.toLowerCase().includes(query) && !slug.toLowerCase().includes(query)) {
-          continue;
-        }
-        totalMatched++;
-        if (matches.length < limit) {
-          matches.push(this.#formatToolSummaryForCodeMode(s, slug, tool, includeSchema));
-        }
+        const paramNames = tool?.inputSchema?.properties && typeof tool.inputSchema.properties === "object"
+          ? Object.keys(tool.inputSchema.properties)
+          : [];
+        candidates.push({
+          server: s,
+          slug,
+          serverName: s.name,
+          tool,
+          toolName: name,
+          description: String(tool?.description || ""),
+          paramNames,
+        });
       }
     }
+
+    const { totalMatched, selected } = searchScopedTools(candidates, rawQuery, limit);
+    const matches = selected.map((c) => this.#formatToolSummaryForCodeMode(c.server, c.slug, c.tool, includeSchema));
 
     return {
       content: [
@@ -1859,6 +2123,7 @@ export class LocalMcpGateway {
           type: "text",
           text: JSON.stringify(
             {
+              ...(readOnly ? { readOnlyGuard: true, blockedCount } : {}),
               servers: serversSummary,
               totalMatched,
               returned: matches.length,
@@ -1961,7 +2226,7 @@ export class LocalMcpGateway {
 
     const child = spawn(
       process.execPath,
-      ["--max-old-space-size=64", CODE_MODE_RUNNER_PATH],
+      buildCodeRunnerNodeArgs(CODE_MODE_RUNNER_PATH),
       {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -2104,6 +2369,27 @@ export class LocalMcpGateway {
             if (!toolName || !msg.arguments || typeof msg.arguments !== "object" || Array.isArray(msg.arguments)) {
               throw new Error("A tool name and object arguments are required");
             }
+            if (this.config.codeModeReadOnly) {
+              await this.#ensureCatalogForServers([targetSrv], runAbort.signal);
+              assertScope(targetSrv);
+              const cached = this.catalog[targetSrv.id];
+              const cachedTools = cached?.transportSig === transportSignature(targetSrv.transport) && Array.isArray(cached.tools)
+                ? cached.tools
+                : [];
+              const toolMeta = cachedTools.find((t) => String(t?.name || "").trim() === toolName) || null;
+              const verdict = classifyCodeModeReadOnly(toolName, toolMeta);
+              if (!verdict.allowed) {
+                call.status = "blocked";
+                call.durationMs = Date.now() - call.startedAt;
+                sendToRunner({
+                  type: "rpc-result",
+                  id: msg.id,
+                  ok: false,
+                  error: `Tool "${targetSrv.name}.${toolName}" is blocked because Code Mode read-only guard is enabled (${verdict.reason}). Use a direct MCP connection or disable read-only guard in Local Gateway settings for write operations.`,
+                });
+                return;
+              }
+            }
             const rawRes = await worker.request(
               "tools/call",
               {
@@ -2112,7 +2398,7 @@ export class LocalMcpGateway {
               },
               {
                 countCall: true,
-                timeoutMs: Math.max(1, Math.min(timeoutMs - (Date.now() - startedAt), DEFAULT_CALL_TIMEOUT_MS)),
+                timeoutMs: Math.min(Math.max(1, timeoutMs - (Date.now() - startedAt)) + 250, DEFAULT_CALL_TIMEOUT_MS),
                 signal: runAbort.signal,
                 beforeDispatch: () => { assertScope(targetSrv); call.dispatched = true; },
               },
@@ -2302,13 +2588,12 @@ export class LocalMcpGateway {
   async #handleUnifiedLazySearch(scopeServers, args = {}) {
     await this.#ensureCatalogForServers(scopeServers);
     const serverFilter = String(args?.server || "").trim().toLowerCase();
-    const query = String(args?.query || "").trim().toLowerCase();
+    const rawQuery = String(args?.query || "").trim();
     const includeSchema = Boolean(args?.includeSchema);
     const limit = Math.max(1, Math.min(100, Number(args?.limit) || 25));
 
     const serversSummary = [];
-    const matches = [];
-    let totalMatched = 0;
+    const candidates = [];
 
     for (const s of scopeServers) {
       const slug = this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id);
@@ -2328,22 +2613,33 @@ export class LocalMcpGateway {
       for (const tool of tools) {
         const name = String(tool?.name || "").trim();
         if (!name) continue;
-        const desc = String(tool?.description || "");
-        if (query && !name.toLowerCase().includes(query) && !desc.toLowerCase().includes(query) && !slug.toLowerCase().includes(query)) {
-          continue;
-        }
-        totalMatched++;
-        if (matches.length < limit) {
-          matches.push({
-            server: slug,
-            name: `${slug}__${name}`,
-            tool: name,
-            description: desc.slice(0, 240),
-            ...(includeSchema ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
-          });
-        }
+        const paramNames = tool?.inputSchema?.properties && typeof tool.inputSchema.properties === "object"
+          ? Object.keys(tool.inputSchema.properties)
+          : [];
+        candidates.push({
+          server: s,
+          slug,
+          serverName: s.name,
+          tool,
+          toolName: name,
+          description: String(tool?.description || ""),
+          paramNames,
+        });
       }
     }
+
+    const { totalMatched, selected } = searchScopedTools(candidates, rawQuery, limit);
+    const matches = selected.map((c) => {
+      const paramsSig = formatCompactParamsSignature(c.tool?.inputSchema, 12);
+      return {
+        server: c.slug,
+        name: `${c.slug}__${c.toolName}`,
+        tool: c.toolName,
+        ...(paramsSig ? { params: `{ ${paramsSig} }` } : {}),
+        description: c.description.slice(0, 240),
+        ...(includeSchema ? { inputSchema: c.tool.inputSchema || { type: "object" } } : {}),
+      };
+    });
 
     return {
       content: [
