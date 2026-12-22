@@ -187,7 +187,7 @@ function truncateHeadTail(text, budget) {
   const approxTokens = Math.max(1, Math.round((str.length - budget) / 4));
   const marker = `\n\n...[truncated ${str.length - budget} chars (~${approxTokens} tokens) by MCP Sync Hub Gateway]...\n\n`;
   if (budget <= marker.length + 32) {
-    return `${str.slice(0, Math.max(0, budget - 3))}...`;
+    return budget <= 3 ? ".".repeat(Math.max(0, budget)) : `${str.slice(0, budget - 3)}...`;
   }
   const usable = budget - marker.length;
   const headLen = Math.floor(usable * 0.65);
@@ -228,7 +228,7 @@ function trimJsonValue(value, { maxArrayItems, maxStringChars, maxDepth, depth =
 
   const keys = Object.keys(value);
   const maxKeys = Math.max(12, maxArrayItems * 3);
-  const out = {};
+  const out = Object.create(null);
   const nextOpts = { maxArrayItems, maxStringChars, maxDepth, depth: depth + 1 };
   const limit = Math.min(keys.length, maxKeys);
   for (let i = 0; i < limit; i++) {
@@ -367,8 +367,20 @@ export function compressToolCallResult(result, maxChars) {
 
       if (collapsedBlocks > 0) {
         const note = `...[${collapsedBlocks} additional text block(s), ${collapsedChars} chars omitted]...`;
-        nextContent.push({ type: "text", text: note });
-        savedChars = Math.max(0, savedChars - note.length);
+        // The omission notice is part of the same budget, not extra output.
+        const noticeBudget = Math.min(note.length, budget);
+        let toReclaim = Math.max(0, noticeBudget - remainingBudget);
+        for (let i = nextContent.length - 1; i >= 0 && toReclaim > 0; i--) {
+          const block = nextContent[i];
+          if (block?.type !== "text" || typeof block.text !== "string") continue;
+          const reclaimed = Math.min(toReclaim, block.text.length);
+          nextContent[i] = { ...block, text: truncateHeadTail(block.text, block.text.length - reclaimed) };
+          toReclaim -= reclaimed;
+          savedChars += reclaimed;
+        }
+        const notice = truncateHeadTail(note, noticeBudget);
+        nextContent.push({ type: "text", text: notice });
+        savedChars = Math.max(0, savedChars - notice.length);
       }
 
       if (compressed) {

@@ -56,12 +56,12 @@ test("routing descriptions match approved copy and preserve the unified descript
   const descriptions = {
     "zh-CN": {
       "per-server": "每个 MCP 使用独立入口，保留原服务名和工具名，沿用原有调用方式，兼容性最好。",
-      code: "仅暴露 search + execute 两个元工具，AI 在隔离沙箱中用短 JS 编排多个 MCP 并在本地过滤结果，大幅节省上下文 Token，如调用不稳定时建议切换「分服务」。",
+      code: "仅暴露 search + execute 两个元工具，AI 在受限 Node 执行器中（非 OS 安全沙箱）用短 JS 编排多个 MCP 并在本地过滤结果，大幅节省上下文 Token，如调用不稳定时建议切换「分服务」。",
       unified: "把多个服务合并成一个 AI 配置项。工具名会加上服务前缀，适合希望减少配置项的用户。",
     },
     en: {
       "per-server": "Each MCP uses a separate endpoint, preserving the original service and tool names and existing calling conventions for the best compatibility.",
-      code: "Expose only search + execute meta-tools. The AI runs short JS in an isolated sandbox to orchestrate multiple MCPs and filter results locally, greatly reducing context tokens. If calls are unreliable, switch to Per-server.",
+      code: "Expose only search + execute meta-tools. The AI runs short JS in a restricted Node runner (not an OS security sandbox) to orchestrate multiple MCPs and filter results locally, greatly reducing context tokens. If calls are unreliable, switch to Per-server.",
       unified: "Combine hosted services into one AI configuration entry. Tool names gain a service prefix.",
     },
   };

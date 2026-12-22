@@ -1168,6 +1168,7 @@ test("packed dist zip passes CodexHost ZIP structure and CRC verification", asyn
     const raw = method === 0 ? comp : inflateRawSync(comp);
     assert.equal(raw.length, uncompSize);
     assert.equal(crc32(raw) >>> 0, crc);
+    assert.deepEqual(raw, await readFile(path.join(rootDir, name)), `${name} must match the current source bytes`);
     cur += 46 + nameLen + u16(cur + 30) + u16(cur + 32);
   }
 

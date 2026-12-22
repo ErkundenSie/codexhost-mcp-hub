@@ -96,3 +96,29 @@ test("compression does not advertise a result whose metadata could not be saved"
   assert.equal(result.overflowId, null);
   assert.deepEqual((await readdir(dir)).filter(name => name !== INDEX), []);
 });
+
+test("compression preserves own prototype-named JSON fields", async () => {
+  const { compressTextPayload } = await import("../backend/gateway-output.mjs");
+  const raw = JSON.stringify({ ...JSON.parse('{"__proto__":{"keep":true},"constructor":"keep","toString":"keep"}'), message: "x".repeat(3000) });
+  const out = JSON.parse(compressTextPayload(raw, 600).text);
+  assert.equal(Object.hasOwn(out, "__proto__"), true);
+  assert.deepEqual(out.__proto__, { keep: true });
+  assert.equal(out.constructor, "keep");
+  assert.equal(out.toString, "keep");
+});
+
+test("plain-text compression and collapsed notices respect tiny and multi-block budgets", async () => {
+  const { compressTextPayload, compressToolCallResult } = await import("../backend/gateway-output.mjs");
+  for (const budget of [1, 2, 3, 50, 64, 96, 100, 128, 200, 300, 500, 2000]) {
+    assert.ok(compressTextPayload("abcdef".repeat(1000), budget).text.length <= budget);
+    const image = { type: "image", data: "unchanged", mimeType: "image/png" };
+    const raw = { content: [image, ...Array.from({ length: 30 }, () => ({ type: "text", text: "x".repeat(500) }))] };
+    const result = compressToolCallResult(raw, budget);
+    const length = result.result.content.filter(b => b.type === "text").reduce((n, b) => n + b.text.length, 0);
+    assert.ok(length <= budget, `${length} exceeds ${budget}`);
+    assert.equal(result.savedChars, 15000 - length);
+    assert.deepEqual(result.result.content[0], image);
+    assert.equal(raw.content.length, 31);
+    assert.equal(raw.content[1].text.length, 500);
+  }
+});
