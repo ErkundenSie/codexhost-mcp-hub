@@ -79,6 +79,9 @@ export function normalizeGatewayConfig(raw) {
       : 0;
   const routingMode =
     raw.routingMode === "unified" || raw.routingMode === "code" ? raw.routingMode : "per-server";
+  const perServerCodeMode = Boolean(raw.perServerCodeMode);
+  const codeModeCoexist =
+    routingMode === "per-server" && perServerCodeMode ? false : Boolean(raw.codeModeCoexist);
   return {
     enabled: Boolean(raw.enabled),
     featureEnabled: raw.featureEnabled !== false,
@@ -88,8 +91,8 @@ export function normalizeGatewayConfig(raw) {
     routingMode,
     endpointName,
     unifiedLazyLoad: Boolean(raw.unifiedLazyLoad),
-    perServerCodeMode: Boolean(raw.perServerCodeMode),
-    codeModeCoexist: Boolean(raw.codeModeCoexist),
+    perServerCodeMode,
+    codeModeCoexist,
     codeModeEndpointName,
     codeModeTimeoutSec,
     codeModeReadOnly: Boolean(raw.codeModeReadOnly),

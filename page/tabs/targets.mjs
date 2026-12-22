@@ -172,7 +172,7 @@ export function renderTargetsTab(ctx) {
     ns => !ns.isBuiltin && !ns.isHubGateway && !hubNameSet.has(ns.name.toLowerCase()),
   );
   const gw = state.overview?.gateway;
-  const code = gw?.routingMode === "code" || gw?.codeModeCoexist;
+  const code = gw?.routingMode === "code" || (Boolean(gw?.codeModeCoexist) && !(gw?.routingMode === "per-server" && gw?.perServerCodeMode));
   const aggregated = gw?.enabled && state.overview.features?.gatewayEnabled && (code || gw.routingMode === "unified")
     ? state.overview.servers.filter((s) => s.isGatewayHosted && s.targetStatuses?.[tg.id] === "synced").length
     : 0;

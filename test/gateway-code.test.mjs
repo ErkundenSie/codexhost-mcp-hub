@@ -1131,12 +1131,14 @@ test("Per-Server Code Mode applies tiered wrapping, inline signatures, flat tool
     return { status: res.status, json: text ? JSON.parse(text) : null };
   };
 
-  // 1. /mcp/code stays closed (404) when only perServerCodeMode is ON
+  // 1. /mcp/code stays closed (404) when perServerCodeMode is ON (even if codeModeCoexist is also passed)
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, codeModeCoexist: true }, servers });
   const codeEndpointRes = await post("/mcp/code", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   assert.equal(codeEndpointRes.status, 404);
   assert.equal(gateway.isSharedCodeEndpointEnabled(), false);
   assert.equal(gateway.isPerServerCodeModeActive(), true);
   assert.equal(gateway.isCodeModeEnabled(), true);
+  await gateway.reconcile({ gatewayConfig: baseCfg, servers });
 
   // 2. Small tier (two, 2 tools, like context7): wraps in Code Mode with inline signatures for 0-round chaining
   const twoToolsRes = await post("/mcp/two", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });

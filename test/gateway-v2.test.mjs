@@ -739,11 +739,15 @@ test("drawer exposes per-server Code Mode switch only under per-server mode, unl
   h.overview.gateway.codeModeCoexist = false;
   h.overview.gateway.codeModeReadOnly = false;
 
-  // Per-server mode shows switch defaulting OFF, without read-only switch or /mcp/code URL
+  // Per-server mode with both OFF shows BOTH switches, without read-only switch or /mcp/code URL
   await h.open();
   const toggle = h.render().querySelector('[data-keep-focus="gateway-per-server-code"]');
   assert.ok(toggle, "per-server Code Mode switch must render under per-server mode");
   assert.equal(toggle.getAttribute("aria-checked"), "false");
+  assert.ok(
+    h.render().querySelector('[data-keep-focus="gateway-code-coexist"]'),
+    "coexist switch must also render when both are OFF",
+  );
   assert.equal(h.render().querySelector('[data-keep-focus="gateway-code-readonly"]'), null);
   assert.equal(
     h.render().querySelectorAll(".mh-gw-script-summary").some((el) => el.textContent.includes("/mcp/code")),
@@ -757,10 +761,11 @@ test("drawer exposes per-server Code Mode switch only under per-server mode, unl
   await h.render().querySelector('[data-keep-focus="gateway-routing-code"]').fire("click");
   assert.equal(h.render().querySelector('[data-keep-focus="gateway-per-server-code"]'), null);
 
-  // Back to per-server -> enable perServerCodeMode -> shows single read-only switch and unlocks timeout without showing /mcp/code URL
+  // Back to per-server -> mutual exclusion between perServerCodeMode and codeModeCoexist
   await h.render().querySelector('[data-keep-focus="gateway-routing-per-server"]').fire("click");
   await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
-  const drawer = h.render().querySelector(".mh-gw-drawer");
+  let drawer = h.render().querySelector(".mh-gw-drawer");
+  assert.equal(drawer.querySelector('[data-keep-focus="gateway-code-coexist"]'), null, "coexist must hide when per-server Code Mode is ON");
   assert.equal(drawer.querySelectorAll('[data-keep-focus="gateway-code-readonly"]').length, 1);
   assert.equal(drawer.querySelector('[data-keep-focus="gateway-code-timeout"]').disabled, false);
   assert.equal(
@@ -769,11 +774,39 @@ test("drawer exposes per-server Code Mode switch only under per-server mode, unl
     "shared /mcp/code endpoint preview must stay hidden when only perServerCodeMode is enabled",
   );
 
+  // Turn perServerCodeMode back OFF -> coexist reappears
+  await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
+  assert.ok(h.render().querySelector('[data-keep-focus="gateway-code-coexist"]'));
+
+  // Turn coexist ON -> perServerCodeMode hides and /mcp/code preview appears
+  await h.render().querySelector('[data-keep-focus="gateway-code-coexist"]').fire("click");
+  drawer = h.render().querySelector(".mh-gw-drawer");
+  assert.equal(drawer.querySelector('[data-keep-focus="gateway-per-server-code"]'), null, "per-server Code Mode must hide when coexist is ON");
+  assert.equal(
+    drawer.querySelectorAll(".mh-gw-script-summary").some((el) => el.textContent.includes("/mcp/code")),
+    true,
+    "shared /mcp/code endpoint preview must appear when coexist is enabled",
+  );
+
+  // Turn coexist OFF -> perServerCodeMode reappears; turn it back ON and save
+  await h.render().querySelector('[data-keep-focus="gateway-code-coexist"]').fire("click");
+  assert.ok(h.render().querySelector('[data-keep-focus="gateway-per-server-code"]'));
+  await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
+  drawer = h.render().querySelector(".mh-gw-drawer");
+
   await drawer.querySelector(".mh-gw-save-config-btn").fire("click");
   await h.state._gwQueue;
   assert.equal(h.calls.at(-1).method, "gateway/set-config");
   assert.equal(h.calls.at(-1).params.routingMode, "per-server");
   assert.equal(h.calls.at(-1).params.perServerCodeMode, true);
+  assert.equal(h.calls.at(-1).params.codeModeCoexist, false);
+
+  // Config normalization enforces mutual exclusion only under per-server mode
+  const normPerServer = normalizeGatewayConfig({ routingMode: "per-server", perServerCodeMode: true, codeModeCoexist: true });
+  assert.equal(normPerServer.perServerCodeMode, true);
+  assert.equal(normPerServer.codeModeCoexist, false);
+  const normUnified = normalizeGatewayConfig({ routingMode: "unified", perServerCodeMode: true, codeModeCoexist: true });
+  assert.equal(normUnified.codeModeCoexist, true);
 
   // Telemetry shows "Per-server · Code" / "分服务 · Code" when active
   h.state.overview.gateway.perServerCodeMode = true;

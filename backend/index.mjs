@@ -3751,9 +3751,15 @@ export function createHubController({
         }
       }
       const prev = normalizeGatewayConfig(state.gateway);
+      const normalizedPatch = { ...(patch ?? {}) };
+      if (normalizedPatch.codeModeCoexist === true && normalizedPatch.perServerCodeMode !== true) {
+        normalizedPatch.perServerCodeMode = false;
+      } else if (normalizedPatch.perServerCodeMode === true && normalizedPatch.codeModeCoexist !== true) {
+        normalizedPatch.codeModeCoexist = false;
+      }
       const merged = normalizeGatewayConfig({
         ...prev,
-        ...(patch ?? {}),
+        ...normalizedPatch,
         featureEnabled: gatewayEnabled,
       });
       if (merged.enabled && !merged.token) {

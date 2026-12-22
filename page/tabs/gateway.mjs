@@ -1402,7 +1402,8 @@ export function renderGatewayTab(ctx) {
     const draftRoutingMode = draft.routingMode === "unified" ? "unified" : draft.routingMode === "code" ? "code" : "per-server";
     const draftUnifiedLazyLoad = Boolean(draft.unifiedLazyLoad);
     const draftPerServerCodeMode = Boolean(draft.perServerCodeMode);
-    const draftCodeModeCoexist = Boolean(draft.codeModeCoexist);
+    const draftCodeModeCoexist =
+      Boolean(draft.codeModeCoexist) && !(draftRoutingMode === "per-server" && draftPerServerCodeMode);
     const draftCodeTimeoutSec = Number(draft.codeModeTimeoutSec ?? codeModeTimeoutSec) || 30;
     const draftCodeReadOnly = Boolean(draft.codeModeReadOnly);
     const draftOutputMaxChars = Number(draft.outputMaxChars ?? outputMaxChars) || 0;
@@ -1716,6 +1717,9 @@ export function renderGatewayTab(ctx) {
                     "data-keep-focus": "gateway-routing-per-server",
                     onClick: () => {
                       draft.routingMode = "per-server";
+                      if (draft.perServerCodeMode && draft.codeModeCoexist) {
+                        draft.codeModeCoexist = false;
+                      }
                       render();
                     },
                   },
@@ -1747,7 +1751,7 @@ export function renderGatewayTab(ctx) {
                       : "gatewayModePerServerDesc",
                 ),
               }),
-              draftRoutingMode === "per-server"
+              draftRoutingMode === "per-server" && !draftCodeModeCoexist
                 ? el("div", { className: "mh-gw-coexist-row" }, [
                     el("div", { className: "mh-gw-coexist-copy" }, [
                       el("span", { className: "mh-gw-coexist-title", text: t("gatewayPerServerCodeLabel") }),
@@ -1764,7 +1768,9 @@ export function renderGatewayTab(ctx) {
                         "aria-label": t("gatewayPerServerCodeLabel"),
                         "data-keep-focus": "gateway-per-server-code",
                         onClick: () => {
-                          draft.perServerCodeMode = !draftPerServerCodeMode;
+                          const next = !draftPerServerCodeMode;
+                          draft.perServerCodeMode = next;
+                          if (next) draft.codeModeCoexist = false;
                           render();
                         },
                       },
@@ -1797,7 +1803,7 @@ export function renderGatewayTab(ctx) {
                     ),
                   ])
                 : null,
-              draftRoutingMode !== "code"
+              draftRoutingMode !== "code" && !(draftRoutingMode === "per-server" && draftPerServerCodeMode)
                 ? el("div", { className: "mh-gw-coexist-row" }, [
                     el("div", { className: "mh-gw-coexist-copy" }, [
                       el("div", { className: "mh-gw-label-with-help" }, [
@@ -1817,7 +1823,9 @@ export function renderGatewayTab(ctx) {
                         "aria-label": t("gatewayCodeCoexistLabel"),
                         "data-keep-focus": "gateway-code-coexist",
                         onClick: () => {
-                          draft.codeModeCoexist = !draftCodeModeCoexist;
+                          const next = !draftCodeModeCoexist;
+                          draft.codeModeCoexist = next;
+                          if (next) draft.perServerCodeMode = false;
                           render();
                         },
                       },

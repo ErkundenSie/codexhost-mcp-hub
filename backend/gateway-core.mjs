@@ -1563,7 +1563,10 @@ export class LocalMcpGateway {
   }
 
   isSharedCodeEndpointEnabled() {
-    return this.config.routingMode === "code" || Boolean(this.config.codeModeCoexist);
+    return (
+      this.config.routingMode === "code" ||
+      (Boolean(this.config.codeModeCoexist) && !this.isPerServerCodeModeActive())
+    );
   }
 
   isPerServerCodeModeActive() {
