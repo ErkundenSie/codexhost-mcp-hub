@@ -1,5 +1,5 @@
 /** Compact MCP table, responsive cards, real connection state and account hierarchy. */
-import { acceptOverview, el, formatTransportPreview, icon } from "../dom.mjs";
+import { acceptOverview, el, formatTransportPreview, icon, selectDropdown } from "../dom.mjs";
 
 export function computeServerCardChanges(server, managed) {
   const result = { synced: [], adds: [], overwrites: [], removes: [] };
@@ -44,24 +44,18 @@ export function connectionState(server, probe, oauthEnabled, gatewayCtx = null) 
     const up = gatewayCtx.upstreamsById?.get(server.id);
     if (!up) return { key: "statusGatewayOffline", tone: "warn" };
     if (up.status === "error") return { key: "statusFailed", tone: "danger" };
-    if (up.status === "ready") return { key: "statusGatewayProxy", tone: "ok" };
     if (up.status === "running") return { key: "statusGatewayRunning", tone: "ok" };
-    if (up.status === "starting") return { key: "gatewayStateStarting", tone: "warn" };
-    return { key: "statusGatewayReady", tone: "ok" };
+    if (up.status === "starting") return { key: "statusTesting", tone: "info" };
+    return { key: "statusReady", tone: "ready" };
   }
   if (probe?.viaGateway) probe = null;
   if (probe?.needsAuth) return { key: "statusLogin", tone: "warn" };
   if (probe?.ok) {
-    return {
-      key: server.transport?.type === "stdio"
-          ? "statusPathOk"
-          : "statusConnected",
-      tone: "ok",
-    };
+    return { key: "statusReady", tone: "ready" };
   }
   if (probe && !probe.ok) return { key: "statusFailed", tone: "danger" };
   if (server.oauth?.authenticated && !server.oauth?.expired) {
-    return { key: server.transport?.type === "stdio" ? "statusPathOk" : "statusConnected", tone: "ok" };
+    return { key: "statusReady", tone: "ready" };
   }
   if (server.oauth?.expired) return { key: "statusLogin", tone: "warn" };
   if (oauthEnabled && !hasManualAuth(server) && server.oauthAuthHint?.needsAuth) {
@@ -100,6 +94,27 @@ export function renderServersTab(ctx) {
     (state.statusFilter !== "attention" || needsAttention(s))));
   const filtered = visible.flat();
   const count = state.overview?.summary?.newImportableCount ?? 0;
+  async function copyPathText(value, copiedId) {
+    try {
+      await navigator.clipboard.writeText(value);
+      if (api?.signal?.aborted || state._gwDisposed) return;
+      showToast(t("btnCopied"));
+      if (copiedId) {
+        if (state._copiedPathTimer) clearTimeout(state._copiedPathTimer);
+        state.copiedPathId = copiedId;
+        render();
+        state._copiedPathTimer = setTimeout(() => {
+          state._copiedPathTimer = null;
+          if (state.copiedPathId === copiedId) {
+            state.copiedPathId = null;
+            render();
+          }
+        }, 1800);
+      }
+    } catch {
+      showToast(t("gatewayCopyFailed"), true);
+    }
+  }
   const toggleIds = (servers, on) => { for (const s of servers) on ? state.selectedServerIds.add(s.id) : state.selectedServerIds.delete(s.id); render(); };
   const checkbox = (servers, label) => {
     const selected = servers.filter(s => state.selectedServerIds.has(s.id)).length;
@@ -126,12 +141,23 @@ export function renderServersTab(ctx) {
           onCompositionstart: () => { state.searchComposing = true; },
           onCompositionend: e => { state.searchComposing = false; state.search = e.target.value; render(); },
           onInput: e => { state.search = e.target.value; if (!state.searchComposing) render(); } })]),
-      el("div", { className: "mh-type-filter-wrap" }, [
-        el("select", { className: "mh-select mh-type-filter", "aria-label": t("filterType"), "data-keep-focus": "transport-filter", value: state.transportFilter,
-          onChange: e => { state.transportFilter = e.target.value; render(); } },
-          Object.entries(transportLabels).map(([value, text]) => el("option", { value, text }))),
-        el("span", { className: "mh-type-filter-label", "aria-hidden": "true" }, [el("span", { text: transportLabels[state.transportFilter] }), icon("chevronDown", 12)]),
-      ]),
+      selectDropdown({
+        id: "servers-transport-filter",
+        state,
+        render,
+        value: state.transportFilter,
+        options: Object.entries(transportLabels).map(([value, label]) => ({ value, label })),
+        ariaLabel: t("filterType"),
+        keepFocus: "transport-filter",
+        wrapClassName: "mh-type-filter-wrap",
+        triggerClassName: "mh-type-filter",
+        align: "right",
+        minMenuWidth: 132,
+        onChange: (nextVal) => {
+          state.transportFilter = nextVal;
+          render();
+        },
+      }),
     ]),
   ]);
   const selected = all.filter(s => state.selectedServerIds.has(s.id));
@@ -233,7 +259,10 @@ export function renderServersTab(ctx) {
         ? "stdio"
         : s.transport?.type?.toUpperCase() || "HTTP";
     const transportPreview = grouped ? "" : formatTransportPreview(s.transport);
-    const description = grouped ? t("groupDescription") : s.description || transportPreview;
+    const customDesc = String(s.description || "").trim();
+    const description = grouped ? t("groupDescription") : customDesc || transportPreview;
+    const canCopyPath = Boolean(!grouped && transportPreview && !customDesc);
+    const isPathCopied = state.copiedPathId === s.id;
     const descriptionTip = transportPreview && transportPreview !== description ? `${description}\n${transportPreview}` : description;
     const isChecked = grouped ? variants.every(v => state.selectedServerIds.has(v.id)) : state.selectedServerIds.has(s.id);
     return el("div", { className: `mh-server-row ${child ? "is-child" : ""} ${isLastChild ? "is-child-last" : ""} ${grouped ? "is-group" : ""} ${isChecked ? "is-checked" : ""}`, role: "row" }, [
@@ -243,10 +272,26 @@ export function renderServersTab(ctx) {
         el("div", { className: "mh-service-title" }, [
           el("strong", { className: "mh-service-name", text: name, title: name }),
           el("div", { className: "mh-service-meta" }, [
-            el("span", { className: "mh-service-desc", title: descriptionTip }, [
-              !grouped ? el("span", { className: "mh-service-proto", text: `${transportLabel} · ` }) : null,
-              description,
-            ]),
+            canCopyPath
+              ? el("button", {
+                  type: "button",
+                  className: `mh-service-desc mh-copy-path-btn ${isPathCopied ? "is-copied" : ""}`,
+                  title: `${t("clickToCopyTip")}\n${transportPreview}`,
+                  "aria-label": `${t("clickToCopyTip")} · ${name}`,
+                  onClick: () => void copyPathText(transportPreview, s.id),
+                }, [
+                  el("span", { className: "mh-copy-path-text" }, [
+                    el("span", { className: "mh-service-proto", text: `${transportLabel} · ` }),
+                    description,
+                  ]),
+                  el("span", { className: "mh-copy-path-icon", "aria-hidden": "true" }, [
+                    icon(isPathCopied ? "check" : "copy", 11),
+                  ]),
+                ])
+              : el("span", { className: "mh-service-desc", title: descriptionTip }, [
+                  !grouped ? el("span", { className: "mh-service-proto", text: `${transportLabel} · ` }) : null,
+                  description,
+                ]),
             grouped ? el("button", { className: "mh-variant-expand", "aria-expanded": String(expanded),
               onClick: () => { expanded ? state.expandedGroups.delete(s.name) : state.expandedGroups.add(s.name); render(); } },
               [el("span", { text: t("variantConfigCountBadge", { count: variants.length }) }), icon("chevronDown", 12)]) : null,

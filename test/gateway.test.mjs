@@ -10,7 +10,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHubController } from "../backend/index.mjs";
+import { createHubController as createRealHubController } from "../backend/index.mjs";
 import { buildDaemonLaunchCommand, resolveDaemonScriptPath } from "../backend/gateway-client.mjs";
 import { generateGatewayToken, LocalMcpGateway } from "../backend/gateway-core.mjs";
 import { compressTextPayload, compressToolCallResult, compressToolCallResultWithSpill } from "../backend/gateway-output.mjs";
@@ -22,6 +22,13 @@ import { renderTargetsTab } from "../page/tabs/targets.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
 import { installFixtureDom } from "./dom-fixture.mjs";
+
+// Isolate gateway tests from host env vars (e.g. WORKBUDDY_CONFIG_DIR) so applySync
+// never reads or overwrites the developer's real AI config files.
+const createHubController = (options) => createRealHubController({
+  environment: {},
+  ...options,
+});
 
 async function listenOnGatewayPort(listener) {
   for (let i = 0; i < 100; i++) {
@@ -700,8 +707,8 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   assert.equal(rowActionBtns[1].disabled, false);
   assert.equal(node.querySelector(".mh-gw-tfoot"), null, "Redundant card table footer is removed");
   assert.ok(text.includes("内置自动 · 15 分钟休眠"));
-  assert.ok(text.includes("统一托管本地 stdio 与远程 HTTP/SSE MCP，支持多 AI 复用进程、大结果压缩及 Code 模式编排"));
-  assert.equal(text.includes("Code 模式编排。"), false, "Hero description must not end with trailing period");
+  assert.equal(node.querySelector(".mh-gw-hero-desc").textContent, "为多个 AI 提供统一的 MCP 入口，共用本地服务进程，减少重复启动和工具调用的上下文占用");
+  assert.doesNotMatch(node.querySelector(".mh-gw-hero-desc").textContent, /[。.]$/, "Hero description must not end with trailing period");
   assert.ok(text.includes("服务托管"));
   assert.ok(text.includes("全部休眠"));
   assert.ok(text.includes("运行配置"));
@@ -743,7 +750,7 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   assert.ok(drawerText.includes("独立命令行进程"));
   assert.ok(drawerText.includes("分服务"));
   assert.ok(drawerText.includes("统一入口"));
-  assert.ok(drawerText.includes("Code 模式"));
+  assert.ok(drawerText.includes("Code Mode"));
   assert.ok(drawerText.includes("大结果自动压缩"));
   assert.ok(drawerText.includes("推荐"));
   assert.ok(drawerText.includes("取消"));
@@ -757,7 +764,7 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   assert.ok(renderTab().querySelector(".mh-gw-daemon-box"), "Daemon CLI preview updates live in draft");
 
   // Rotate button inside drawer opens inline confirmation with 确认 without invoking backend yet
-  const rotate = drawer.querySelector('[aria-expanded="false"]');
+  const rotate = drawer.querySelector(".mh-gw-token-row").querySelector('[aria-expanded="false"]');
   assert.ok(rotate);
   await rotate.fire("click");
   const confirmBar = renderTab().querySelector(".mh-gw-token-confirm");
@@ -777,7 +784,10 @@ test("Gateway tab renders status, routing options, hosted stdio rows, and dispat
   await openConfigBtn.fire("click");
   const drawer2 = renderTab().querySelector(".mh-gw-drawer");
   const segButtons2 = drawer2.querySelectorAll(".mh-gw-seg-item");
-  await segButtons2[3].fire("click"); // select 统一单入口
+  assert.equal(segButtons2[2]?.getAttribute("data-keep-focus"), "gateway-routing-code", "Code Mode must be the first routing option");
+  assert.ok(segButtons2[2]?.querySelector(".mh-gw-rec-pill"), "Code Mode must carry the 推荐 badge");
+  assert.equal(segButtons2[3]?.querySelector(".mh-gw-rec-pill"), null, "Per-server should no longer carry the 推荐 badge");
+  await segButtons2[4].fire("click"); // select 统一入口
   const saveBtn = renderTab().querySelector(".mh-gw-save-config-btn");
   assert.ok(saveBtn);
   await saveBtn.fire("click");
@@ -991,7 +1001,7 @@ test("Servers and AI Targets tabs display linked Gateway badges, transport, and 
   });
   const srvText = serversNode.textContent;
   assert.ok(srvText.includes("网关 (HTTP)"));
-  assert.ok(srvText.includes("网关休眠"));
+  assert.ok(srvText.includes("已就绪"));
   assert.equal(serversNode.querySelector(".mh-gw-link-tag"), null);
 
   const targetsNode = renderTargetsTab({
@@ -1272,8 +1282,10 @@ test("Smart output compression trims oversized JSON and text while keeping valid
       await new Promise((r) => setTimeout(r, 15));
     }
     await new Promise((r) => setTimeout(r, 40));
-    const remaining = (await readdir(spillDir)).filter((f) => f.startsWith("msh-"));
-    assert.ok(remaining.length <= 3, `Expected auto-prune <= 3 files, got ${remaining.length}`);
+    const remaining = (await readdir(spillDir)).filter((f) => f.startsWith("msh-") && f !== "msh-index.json");
+    assert.equal(remaining.length, 3, "Retention budget counts result files only");
+    const index = JSON.parse(await readFile(path.join(spillDir, "msh-index.json"), "utf8"));
+    assert.deepEqual(Object.keys(index).sort(), remaining.sort(), "Every retained result stays indexed");
   } finally {
     await rm(spillDir, { recursive: true, force: true });
   }
@@ -1685,24 +1697,38 @@ test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, 
   const text = node.textContent;
   assert.ok(text.includes("notion-remote"), "HTTP MCP server is listed in Gateway Services table");
   assert.ok(text.includes("HTTP"), "Protocol tag renders for HTTP server");
-  assert.ok(text.includes("代理就绪"), "Hosted HTTP server shows 代理就绪");
-  assert.ok(text.includes("已压缩节省 ~24K 字符"), "Saved chars telemetry displays when > 0");
+  assert.ok(text.includes("已就绪"), "Hosted HTTP server and sleeping stdio show 已就绪");
+  assert.equal(node.querySelector('[data-keep-focus="gateway-filter-running"]').textContent, "运行中0", "No active stdio process means 运行中 0");
+  assert.equal(node.querySelector('[data-keep-focus="gateway-filter-ready"]').textContent, "已就绪2", "Sleeping stdio and ready HTTP both count under 已就绪");
+  assert.ok(text.includes("当前模式与入口"), "Mode & Endpoint metric renders");
+  assert.ok(text.includes("累计节省 Token"), "Saved Tokens metric renders");
+  assert.ok(text.includes("复用与调用"), "AI Reuse & Calls metric renders");
+  assert.ok(text.includes("进程与策略"), "Processes & Policy metric renders");
+  assert.ok(text.includes("已压缩节省 ~24K 字符（~6K tokens）"), "Saved chars telemetry displays when > 0");
+  const runtime = overview.gateway.runtime;
+  Object.assign(runtime, { upstreamCharsTotal: 8000, codeSavedCharsTotal: 6000 });
+  const splitText = renderTab().textContent;
+  assert.ok(splitText.includes("~8Ktokens"), "Total saved tokens sums Code Mode filter + compression");
+  assert.ok(splitText.includes("过滤 ~2K · 压缩 ~6K"), "Saved metric splits Code filter and compression tokens");
+  runtime.listening = false;
+  assert.ok(renderTab().textContent.includes("0tokens"), "Offline gateway reports 0 tokens saved");
+  Object.assign(runtime, { listening: true, upstreamCharsTotal: 0, codeSavedCharsTotal: 0 });
   assert.equal(node.querySelectorAll(".mh-gw-tr").length, 2);
 
-  // Remote row disables 休眠 and enables 探测
+  // Remote row disables 休眠 and enables 探测 (keeps 2-button action column aligned)
   const remoteRowBtns = node.querySelectorAll(".mh-gw-tr")[1].querySelector(".mh-gw-row-actions").querySelectorAll("button");
   assert.equal(remoteRowBtns[0].disabled, true, "Remote proxy keeps 休眠 disabled");
   assert.equal(remoteRowBtns[1].disabled, false, "Remote proxy keeps 探测 enabled");
 
   // Protocol filter & search input narrow the gateway service list cleanly
-  const protoSelect = node.querySelector('[data-keep-focus="gateway-protocol-filter"]');
-  assert.ok(protoSelect, "Protocol filter select renders in gateway toolbar");
-  protoSelect.value = "http";
-  await protoSelect.fire("change");
+  const protoTrigger = node.querySelector('[data-keep-focus="gateway-protocol-filter"]');
+  assert.ok(protoTrigger, "Protocol filter dropdown renders in gateway toolbar");
+  await protoTrigger.fire("click");
+  await renderTab().querySelector(".mh-gw-proto-filter").querySelector(".mh-dd-menu").querySelector('[data-value="http"]').fire("click");
   assert.equal(renderTab().querySelectorAll(".mh-gw-tr").length, 1);
   assert.ok(renderTab().textContent.includes("notion-remote"));
-  protoSelect.value = "all";
-  await protoSelect.fire("change");
+  await renderTab().querySelector('[data-keep-focus="gateway-protocol-filter"]').fire("click");
+  await renderTab().querySelector(".mh-gw-proto-filter").querySelector(".mh-dd-menu").querySelector('[data-value="all"]').fire("click");
   const searchInput = renderTab().querySelector('[data-keep-focus="gateway-search"]');
   assert.ok(searchInput, "Search input renders in gateway toolbar");
   searchInput.value = "local";
@@ -1734,13 +1760,22 @@ test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, 
   await coexistToggle.fire("click");
   const drawerAfterCoexist = renderTab().querySelector(".mh-gw-drawer");
   assert.ok(drawerAfterCoexist.textContent.includes("/mcp/code"), "Code endpoint URL appears when coexist is enabled");
+  assert.ok(
+    drawerAfterCoexist.textContent.includes("readOverflow"),
+    "Code Mode recommends enabling output compression when outputMaxChars is 0",
+  );
   const outputSelect = drawerAfterCoexist.querySelector('[data-keep-focus="gateway-output-limit"]');
-  outputSelect.value = "16000";
-  await outputSelect.fire("change");
+  await outputSelect.fire("click");
+  await renderTab().querySelector(".mh-gw-drawer").querySelector(".mh-dd-menu").querySelector('[data-value="16000"]').fire("click");
+  assert.equal(
+    renderTab().querySelector(".mh-gw-drawer").textContent.includes("readOverflow"),
+    false,
+    "Recommendation hint clears once output compression is enabled",
+  );
   const timeoutSelect = renderTab().querySelector('[data-keep-focus="gateway-code-timeout"]');
   assert.equal(timeoutSelect.disabled, false, "Code timeout selector unlocks when coexist is enabled");
-  timeoutSelect.value = "60";
-  await timeoutSelect.fire("change");
+  await timeoutSelect.fire("click");
+  await renderTab().querySelector(".mh-gw-drawer").querySelector(".mh-dd-menu").querySelector('[data-value="60"]').fire("click");
   await renderTab().querySelector(".mh-gw-save-config-btn").fire("click");
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls[0]?.method, "gateway/set-config");
@@ -2306,9 +2341,416 @@ test("Hardening regressions: Code Mode alias collision safety, Streamable SSE ea
     api: { backend: { invoke: async (method, params) => { calls.push({ method, params }); return overview; } } },
   });
   assert.ok(node.textContent.includes("异常"), "Error filter pill appears when an upstream has error status");
+  assert.ok(node.textContent.includes("批量托管"), "Toolbar renders 批量托管 label");
+  assert.ok(node.textContent.includes("批量直连"), "Toolbar renders 批量直连 label");
   const directBtn = node.querySelector(".mh-gw-sec-actions").querySelectorAll("button")[1];
   await directBtn.fire("click");
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls[0]?.method, "gateway/set-config");
-  assert.deepEqual(calls[0]?.params?.hostedServerIds, ["s-stdio"], "Filtered '全部直连' must only unhost filtered HTTP rows, preserving stdio");
+  assert.deepEqual(calls[0]?.params?.hostedServerIds, ["s-stdio"], "Filtered '批量直连' must only unhost filtered HTTP rows, preserving stdio");
+
+  // Checkbox selection: check 1 row out of 2 -> indeterminate select-all, badge renders, 批量直连 affects only checked row
+  calls.length = 0;
+  state.gatewayProtocolFilter = "all";
+  const renderAll = () => renderGatewayTab({
+    state,
+    t: tr,
+    render: () => {},
+    showToast: () => {},
+    api: { backend: { invoke: async (method, params) => { calls.push({ method, params }); return overview; } } },
+  });
+  const allNode = renderAll();
+  const rowCheckbox = allNode.querySelector('[data-keep-focus="gateway-select-s-stdio"]');
+  assert.ok(rowCheckbox, "Row checkbox renders for each service");
+  rowCheckbox.checked = true;
+  await rowCheckbox.fire("change");
+  const afterOne = renderAll();
+  const headerCheckbox = afterOne.querySelector('[data-keep-focus="gateway-select-all"]');
+  assert.equal(headerCheckbox.indeterminate, true, "Header checkbox becomes indeterminate when partially selected");
+  assert.ok(afterOne.textContent.includes("已选 1 项"), "Selected count badge renders");
+  const batchDirectBtn = afterOne.querySelector(".mh-gw-sec-actions").querySelectorAll("button")[1];
+  await batchDirectBtn.fire("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls[0]?.params?.hostedServerIds, ["s-http"], "Batch direct with checked rows only unhosts checked row");
+  assert.equal(state.gatewaySelectedIds.size, 0, "Selection clears after batch action");
+
+  // Select-all header checkbox checks all visible rows, then clear button resets selection
+  const beforeSelectAll = renderAll();
+  const selectAllBox = beforeSelectAll.querySelector('[data-keep-focus="gateway-select-all"]');
+  selectAllBox.checked = true;
+  await selectAllBox.fire("change");
+  const afterSelectAll = renderAll();
+  assert.equal(afterSelectAll.querySelector('[data-keep-focus="gateway-select-all"]').checked, true);
+  assert.ok(afterSelectAll.textContent.includes("已选 2 项"));
+  await afterSelectAll.querySelector(".mh-gw-sel-clear").fire("click");
+  assert.equal(state.gatewaySelectedIds.size, 0);
+});
+
+test("Gateway translations have matching keys and savings placeholders", async () => {
+  const { MESSAGES } = await import("../shared/i18n.mjs");
+  const keys = dict => Object.keys(dict).filter(k => k.startsWith("gateway")).sort();
+  assert.deepEqual(keys(MESSAGES.en), keys(MESSAGES["zh-CN"]));
+  for (const key of ["gatewayMetricSavedSplit", "gatewayMetricSavedCode", "gatewayMetricSavedSub", "gatewayMetricReuseSubTools", "gatewayMetricResourceVal"]) {
+    const vars = dict => dict[key].match(/{\w+}/g).sort();
+    assert.deepEqual(vars(MESSAGES.en), vars(MESSAGES["zh-CN"]));
+  }
+});
+
+test("Catalog auto-refresh covers 24h TTL SWR, stdio file mtime updates, call-error auto-heal, and probeServer force sync", async (t) => {
+  const { utimes } = await import("node:fs/promises");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-gw-autorefresh-"));
+  const home = path.join(dir, "home");
+  const dataDir = path.join(dir, "data");
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  // 1. Dynamic HTTP upstream that changes its advertised tools on demand
+  let httpTools = [{ name: "tool_v1", description: "v1", inputSchema: { type: "object" } }];
+  let httpListCalls = 0;
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json", "MCP-Session-Id": "s1" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "dyn" } } }));
+      return;
+    }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      httpListCalls++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: httpTools } }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      const exists = httpTools.some((tool) => tool.name === body.params?.name);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (!exists) {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: `Unknown tool: ${body.params?.name}` } }));
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } }));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  const upstreamPort = await listenOnGatewayPort(upstream);
+  t.after(async () => { await new Promise((r) => upstream.close(r)); });
+
+  // 2. Dynamic stdio script whose file mtime will be bumped to simulate an in-place upgrade
+  const stdioScript = path.join(dir, "mock-stdio-upgrade.mjs");
+  const writeStdioScript = (toolName) => writeFile(
+    stdioScript,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "s" } } }) + "\\n");
+  else if (msg.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: ${JSON.stringify(toolName)}, inputSchema: { type: "object" } }] } }) + "\\n");
+});\n`,
+    "utf8",
+  );
+  await writeStdioScript("stdio_v1");
+
+  const store = new HubStore(dataDir);
+  const gw = new LocalMcpGateway({
+    home,
+    loadCatalog: () => store.loadGatewayCatalog(),
+    saveCatalog: (c) => store.saveGatewayCatalog(c),
+    catalogTtlMs: 5000,
+    catalogErrorRefreshCooldownMs: 60_000,
+  });
+  t.after(async () => { await gw.dispose(); });
+
+  const gwPort = await getFreePort();
+  const token = generateGatewayToken();
+  const servers = [
+    { id: "srv-http", name: "dyn-http", enabled: true, transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` } },
+    { id: "srv-stdio", name: "dyn-stdio", enabled: true, transport: { type: "stdio", command: process.execPath, args: [stdioScript] } },
+  ];
+  await gw.reconcile({
+    gatewayConfig: { enabled: true, port: gwPort, token, routingMode: "per-server", hostedServerIds: ["srv-http", "srv-stdio"] },
+    servers,
+  });
+
+  const rpc = async (slug, body) => {
+    const res = await fetch(`http://127.0.0.1:${gwPort}/mcp/${slug}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  };
+
+  // Seed both caches via initial tools/list
+  const initHttp = await rpc("dyn-http", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.deepEqual(initHttp.result.tools.map((x) => x.name), ["tool_v1"]);
+  const initStdio = await rpc("dyn-stdio", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  assert.deepEqual(initStdio.result.tools.map((x) => x.name), ["stdio_v1"]);
+  await gw.sleepAll();
+
+  // (a) TTL Stale-While-Revalidate: backdate probedAt past TTL -> returns v1 immediately, refreshes to v2 in background
+  httpTools = [
+    { name: "tool_v1", description: "v1", inputSchema: { type: "object" } },
+    { name: "tool_v2", description: "v2", inputSchema: { type: "object" } },
+  ];
+  gw.catalog["srv-http"].probedAt = new Date(Date.now() - 60_000).toISOString();
+  const swrFirst = await rpc("dyn-http", { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} });
+  assert.deepEqual(swrFirst.result.tools.map((x) => x.name), ["tool_v1"], "SWR returns stale cache immediately without blocking");
+  for (let i = 0; i < 40 && gw.catalog["srv-http"].tools.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(gw.catalog["srv-http"].tools.map((x) => x.name), ["tool_v1", "tool_v2"], "Background SWR refresh updates catalog");
+
+  // (b) Stdio file mtime newer than probedAt -> synchronous refresh picks up stdio_v2 immediately
+  await writeStdioScript("stdio_v2");
+  const future = new Date(Date.now() + 5000);
+  await utimes(stdioScript, future, future);
+  const afterUpgrade = await rpc("dyn-stdio", { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
+  assert.deepEqual(afterUpgrade.result.tools.map((x) => x.name), ["stdio_v2"], "Newer stdio script mtime triggers immediate catalog refresh");
+
+  // (c) Call-error auto-heal with cooldown: upstream removes tool_v1 and adds tool_v3 -> -32601 triggers background heal once
+  httpTools = [{ name: "tool_v3", description: "v3", inputSchema: { type: "object" } }];
+  const listCallsBeforeHeal = httpListCalls;
+  const errCall = await rpc("dyn-http", { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "tool_v1", arguments: {} } });
+  assert.equal(errCall.error?.code, -32601);
+  for (let i = 0; i < 40 && !gw.catalog["srv-http"].tools.some((x) => x.name === "tool_v3"); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.deepEqual(gw.catalog["srv-http"].tools.map((x) => x.name), ["tool_v3"], "Unknown tool error auto-heals catalog");
+  assert.equal(httpListCalls, listCallsBeforeHeal + 1);
+  // Repeating the error within cooldown must NOT trigger another probe
+  await rpc("dyn-http", { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "tool_v1", arguments: {} } });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(httpListCalls, listCallsBeforeHeal + 1, "Auto-heal respects per-server cooldown");
+
+  // (d) Hub controller.probeServer force-refreshes gateway cache on hosted servers
+  const ctrl = createHubController({
+    dataDir: path.join(dir, "hub-data"),
+    home,
+    readSettings: async () => ({ enableLocalGateway: true, enableAutoSync: false, autoBackup: false }),
+    detectInstallation: (target) => ({ installed: target.id === "codex", source: "test" }),
+  });
+  t.after(async () => { ctrl.dispose(); });
+  const saved = await ctrl.saveServer({
+    name: "dyn-http",
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+    targets: ["codex"],
+    enabled: true,
+  });
+  const sid = saved.servers[0].id;
+  const ctrlPort = await getFreePort();
+  await ctrl.setGatewayConfig({ enabled: true, port: ctrlPort, routingMode: "code", hostedServerIds: [sid], applyImmediately: true });
+  const firstProbe = await ctrl.probeServer({ id: sid });
+  assert.equal(firstProbe.ok, true);
+  assert.equal(firstProbe.viaGateway, true);
+  assert.equal(firstProbe.toolCount, 1);
+
+  httpTools = [
+    { name: "tool_v3", description: "v3", inputSchema: { type: "object" } },
+    { name: "tool_v4", description: "v4", inputSchema: { type: "object" } },
+  ];
+  const secondProbe = await ctrl.probeServer({ id: sid });
+  assert.equal(secondProbe.ok, true);
+  assert.equal(secondProbe.toolCount, 2, "probeServer must force-refresh upstream instead of returning stale gateway cache");
+  const rtAfter = await ctrl.gatewayRuntime();
+  assert.equal(rtAfter.upstreams.find((u) => u.serverId === sid)?.cachedToolCount, 2, "Gateway runtime cache reflects forced probe");
+});
+
+test("Hosted add, edit drawer rename, JSON import and opt-in deletion reconcile AI files and catalog", async (t) => {
+  installFixtureDom(t);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-linked-"));
+  const home = path.join(dir, "home");
+  const dataDir = path.join(dir, "data");
+  const hub = createHubController({
+    home, dataDir, environment: {},
+    readSettings: async () => ({ enableLocalGateway: true, autoBackup: true }),
+    detectInstallation: (target) => ({ installed: target.id === "antigravity", source: "test" }),
+  });
+  const targets = ["antigravity"];
+  const native = async () => JSON.parse(await readFile(path.join(home, ".gemini/config/mcp_config.json"), "utf8")).mcpServers;
+  try {
+    await hub.setGatewayConfig({ enabled: true, port: await getFreePort(), routingMode: "per-server" });
+    const overview = await hub.saveServer({ name: "first", targets, hostInGateway: true,
+      transport: { type: "http", url: "https://example.org/mcp" } });
+    const id = overview.servers[0].id;
+    assert.deepEqual(overview.gateway.hostedServerIds, [id]);
+    const state = { overview: (await hub.applySingleServer({ id })).overview,
+      modal: { type: "edit-server", id, name: "second", alias: "", description: "", transportType: "http",
+        url: "https://example.org/mcp", headersText: "", bearerTokenEnvVar: "", targets: new Set(targets), envText: "", argsText: "" } };
+    assert.match((await native()).first.serverUrl, /\/mcp\/first/);
+    const calls = [];
+    const ctx = { state, t: createTranslator("zh-CN"), render() {}, showToast() {},
+      managedTargets: () => state.overview.targets.filter((tg) => targets.includes(tg.id)),
+      api: { backend: { invoke(method, params) {
+        calls.push(method);
+        return method === "servers/save" ? hub.saveServer(params) : hub.applySingleServer(params);
+      } } } };
+    await renderModal(ctx).querySelector(".mh-btn-primary").fire("click");
+    assert.deepEqual(calls, ["servers/save", "servers/apply-single"]);
+    assert.equal((await native()).first, undefined);
+    assert.match((await native()).second.serverUrl, /\/mcp\/second/);
+    const catalog = path.join(dataDir, "gateway-catalog.json");
+    await writeFile(catalog, JSON.stringify({ [id]: {}, keep: {} }));
+    await hub.deleteServer({ id, removeFromTargets: true });
+    assert.deepEqual(JSON.parse(await readFile(catalog, "utf8")), { keep: {} });
+    assert.equal((await native()).second, undefined);
+    await hub.setGatewayConfig({ routingMode: "code" });
+    const result = await hub.importJson({ hostInGateway: true, targets,
+      jsonText: JSON.stringify({ mcpServers: { alpha: { command: "node" }, beta: { command: "node" } } }) });
+    assert.deepEqual(result.overview.gateway.hostedServerIds, result.affectedIds);
+    for (const id of result.affectedIds) await hub.applySingleServer({ id });
+    assert.deepEqual(Object.keys(await native()), ["mcp-code"]);
+    await hub.deleteServer({ id: result.affectedIds[0], removeFromTargets: true });
+    assert.ok((await native())["mcp-code"]);
+    await hub.deleteServer({ id: result.affectedIds[1], removeFromTargets: true });
+    assert.equal((await native())["mcp-code"], undefined);
+  } finally {
+    await hub.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("Gateway options default on for aggregate modes, and AI summary opens gateway", async (t) => {
+  installFixtureDom(t);
+  const tg = { id: "codex", enabled: true, name: "Codex", nativeServers: [] };
+  const server = { id: "s", name: "alpha", enabled: true, isGatewayHosted: true, targets: ["codex"],
+    targetStatuses: { codex: "synced" }, transport: { type: "stdio", command: "node" } };
+  const gateway = { enabled: true, routingMode: "code", hostedServerIds: [] };
+  const state = { overview: { features: { gatewayEnabled: true }, gateway, targets: [tg], servers: [server] } };
+  const ctx = { state, t: createTranslator("zh-CN"), render() {}, managedTargets: () => [tg], sortedTargets: () => [tg] };
+  for (const mode of ["json", "form"]) {
+    state.modal = { type: "add-unified", mode, jsonText: "", formTargets: new Set(), jsonTargets: new Set(), transportType: "stdio" };
+    assert.ok(renderModal(ctx).textContent.includes(ctx.t("hostInGateway")));
+    assert.equal(state.modal.hostInGateway, true);
+  }
+  state.modal = { type: "confirm-delete", server };
+  renderModal(ctx);
+  assert.equal(state.modal.removeFromTargets, true);
+  state.modal = null;
+  const summary = renderTargetsTab(ctx).querySelector(".mh-target-aggregate");
+  assert.match(summary.textContent, /mcp-code.*1/);
+  await summary.querySelector("button").fire("click");
+  assert.equal(state.tab, "gateway");
+  gateway.routingMode = "per-server";
+  assert.equal(renderTargetsTab(ctx).querySelector(".mh-target-aggregate"), null);
+});
+
+test("Clicking command or URL path copies full value in both Gateway and Servers tabs", async (t) => {
+  installFixtureDom(t);
+  const copied = [];
+  const toasts = [];
+  const origNav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { writeText: async (text) => { copied.push(text); } } },
+  });
+  t.after(() => {
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+  });
+
+  const servers = [
+    {
+      id: "s-stdio",
+      name: "figma-console",
+      enabled: true,
+      isGatewayHosted: true,
+      targets: ["codex"],
+      targetStatuses: { codex: "synced" },
+      transport: { type: "stdio", command: "node", args: ["C:\\mcp\\figma.js", "--port", "9222"] },
+    },
+    {
+      id: "s-desc",
+      name: "context7",
+      description: "测试",
+      enabled: true,
+      isGatewayHosted: true,
+      targets: ["codex"],
+      targetStatuses: { codex: "synced" },
+      transport: { type: "http", url: "https://mcp.context7.com/mcp" },
+    },
+  ];
+  const overview = {
+    features: { gatewayEnabled: true },
+    summary: {},
+    targets: [{ id: "codex", enabled: true, name: "Codex", nativeServers: [] }],
+    servers,
+    gateway: {
+      enabled: true,
+      featureEnabled: true,
+      port: 18766,
+      routingMode: "code",
+      hostedServerIds: ["s-stdio", "s-desc"],
+      runtime: {
+        listening: true,
+        port: 18766,
+        upstreams: [
+          { serverId: "s-stdio", slug: "figma-console", transportType: "stdio", isRemote: false, status: "sleeping", cachedToolCount: 10 },
+          { serverId: "s-desc", slug: "context7", transportType: "http", isRemote: true, status: "ready", cachedToolCount: 2 },
+        ],
+      },
+    },
+  };
+  const state = {
+    overview,
+    probes: {},
+    selectedServerIds: new Set(),
+    expandedGroups: new Set(),
+    probingIds: new Set(),
+    applyingServerIds: new Set(),
+    oauthPendingById: {},
+    search: "",
+    statusFilter: "all",
+    transportFilter: "all",
+  };
+  const tr = createTranslator("zh-CN");
+  t.after(() => {
+    if (state._gwCopiedTimer) clearTimeout(state._gwCopiedTimer);
+    if (state._copiedPathTimer) clearTimeout(state._copiedPathTimer);
+  });
+
+  // 1. Gateway tab (Code Mode): clicking command or URL path copies full value
+  const gwNode = renderGatewayTab({
+    state,
+    t: tr,
+    render: () => {},
+    showToast: (msg) => toasts.push(msg),
+    api: { backend: { invoke: async () => overview } },
+  });
+  const gwCopyBtns = gwNode.querySelectorAll(".mh-copy-path-btn");
+  assert.equal(gwCopyBtns.length, 2, "Hosted aggregate rows with command/URL render copyable path buttons");
+  await gwCopyBtns[0].fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(copied[0], "node C:\\mcp\\figma.js --port 9222");
+  assert.equal(state.gatewayCopiedId, "src:s-stdio");
+
+  // 2. Servers tab: path row copies full command; custom description row stays plain span
+  const srvNode = renderServersTab({
+    state,
+    api: {},
+    t: tr,
+    render: () => {},
+    showToast: (msg) => toasts.push(msg),
+    managedTargets: () => overview.targets,
+    openUnifiedAddModal: () => {},
+    openServerEditor: () => {},
+    openCloneServerModal: () => {},
+    applySingleServer: () => {},
+    revertSingleServer: () => {},
+    probeServer: () => {},
+    probeSelectedServers: () => {},
+    openOAuthConfirmModal: () => {},
+    cancelOAuthLogin: () => {},
+    refreshOAuthToken: () => {},
+    logoutOAuth: () => {},
+    copyOAuthLink: () => {},
+    copyServerJson: () => {},
+  });
+  const srvCopyBtns = srvNode.querySelectorAll(".mh-copy-path-btn");
+  assert.equal(srvCopyBtns.length, 1, "Only rows displaying path/URL (not custom description) become copyable path buttons");
+  await srvCopyBtns[0].fire("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(copied[1], "node C:\\mcp\\figma.js --port 9222");
+  assert.equal(state.copiedPathId, "s-stdio");
+  assert.ok(toasts.length >= 2 && toasts.every((m) => m === tr("btnCopied")));
 });

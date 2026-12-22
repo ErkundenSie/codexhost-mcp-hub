@@ -4642,7 +4642,7 @@ test("Figma MCP table groups variants, filters real attention states, and opens 
   assert.equal(tree.querySelectorAll('.mh-server-row').length,1);
   assert.ok(findButton(tree,'登录'));
   assert.equal(connectionState({enabled:false},{ok:false},true).key,'statusDisabled');
-  assert.equal(connectionState({enabled:true,transport:{type:'stdio'}},{ok:true},true).key,'statusPathOk');
+  assert.equal(connectionState({enabled:true,transport:{type:'stdio'}},{ok:true},true).key,'statusReady');
   const checkbox=tree.querySelector('.mh-cell-check').querySelector('input');checkbox.checked=true;await checkbox.fire('change');
   await findButton(tree,'批量移除').fire('click');assert.equal(state.modal.step,2);assert.equal(state.modal.mode,'remove');assert.deepEqual(state.modal.ids,['c']);
   state.search='missing';ctx.render();assert.ok(findButton(tree,'清除搜索'));
@@ -4814,7 +4814,8 @@ test("Synced AI shortcut applies additions and removals without touching sibling
   const open=async()=>{
     const group=root.querySelectorAll('.mh-server-row').find(row=>row.textContent.includes('demo'));
     await group.querySelector('.mh-sync-count').fire('click');
-    const select=root.querySelector('[role="dialog"]').querySelector('select');select.value=server.id;await select.fire('change');
+    const ddTrigger=root.querySelector('[role="dialog"]').querySelector('.mh-dd-trigger');await ddTrigger.fire('click');
+    const ddOpt=root.querySelector('[role="dialog"]').querySelector('.mh-dd-menu').querySelector(`[data-value="${server.id}"]`);await ddOpt.fire('click');
   };
   const tile=name=>root.querySelectorAll('.mh-ai-tile').find(node=>node.children[0].textContent===name);
   await open();assert.equal(tile('Codex').getAttribute('aria-pressed'),'true');assert.equal(tile('Pi').getAttribute('aria-pressed'),'false');
@@ -5010,9 +5011,11 @@ test("Transport filter keeps its native select and pending OAuth actions stay wi
   await findButton(cards[0],'复制链接').fire('click');await findButton(cards[0],'取消').fire('click');
   assert.deepEqual(copied,[pending.authUrl]);assert.deepEqual(cancelled,['a']);
   assert.match(cards[0].parentElement.querySelector('.mh-cell-status').textContent,/等待授权/);
-  const select=tree.querySelector('.mh-type-filter');assert.equal(select.tag,'select');assert.equal(select.children.length,4);
-  assert.equal(tree.querySelector('.mh-type-filter-label').textContent,'全部类型');
-  select.value='stdio';await select.fire('change');assert.equal(state.transportFilter,'stdio');assert.equal(tree.querySelector('.mh-type-filter-label').textContent,'stdio');
+  const filterTrigger=tree.querySelector('.mh-type-filter');assert.equal(filterTrigger.getAttribute('role'),'combobox');
+  assert.equal(filterTrigger.querySelector('.mh-dd-value').textContent,'全部类型');
+  await filterTrigger.fire('click');const filterOpts=tree.querySelectorAll('.mh-dd-option');assert.equal(filterOpts.length,4);
+  await filterOpts.find(o=>o.getAttribute('data-value')==='stdio').fire('click');
+  assert.equal(state.transportFilter,'stdio');assert.equal(tree.querySelector('.mh-type-filter').querySelector('.mh-dd-value').textContent,'stdio');
 });
 
 test("OAuth cancellation keeps the pending card on failure and ignores a completion received during cancellation", async (t) => {
@@ -5392,8 +5395,8 @@ test("Manual auth headers or bearerTokenEnvVar allow direct testing instead of f
   assert.equal(connectionState(withEnv, null, true).key, "statusUntested");
   assert.equal(connectionState(noAuth, null, true).key, "statusLogin");
   // Live probe OK always overrides stale URL oauthAuthHint
-  assert.equal(connectionState(withHeader, { ok: true }, true).key, "statusConnected");
-  assert.equal(connectionState(noAuth, { ok: true }, true).key, "statusConnected");
+  assert.equal(connectionState(withHeader, { ok: true }, true).key, "statusReady");
+  assert.equal(connectionState(noAuth, { ok: true }, true).key, "statusReady");
   // Live 401 probe on manual auth transitions accurately to Login
   assert.equal(connectionState(withHeader, { ok: false, needsAuth: true }, true).key, "statusLogin");
 
@@ -5478,7 +5481,7 @@ test("Individual MCP test shows live spinner + Testing status while probing and 
   findButton(row("local-tool"), "测试").fire("click");
   await new Promise((r) => setImmediate(r));
   assert.ok(findButton(row("local-tool"), "测试").querySelector(".mh-spinner"), "button displays spinner while probing");
-  assert.match(row("local-tool").querySelector(".mh-cell-status").textContent, /测试中/);
+  assert.match(row("local-tool").querySelector(".mh-cell-status").textContent, /连接中/);
   resolveProbe({ ok: true, kind: "stdio" });
   await new Promise((r) => setImmediate(r));
   assert.match(root.querySelector(".mh-toast-wrap").textContent, /local-tool 本地路径正常/);

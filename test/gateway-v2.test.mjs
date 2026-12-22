@@ -33,6 +33,135 @@ function setup(t, invoke) {
   return { state, overview, upstream, calls, toasts, ctx, render, open };
 }
 
+test("gateway hero explains shared access without a trailing full stop in either locale", t => {
+  const h = setup(t);
+  const descriptions = {
+    "zh-CN": "为多个 AI 提供统一的 MCP 入口，共用本地服务进程，减少重复启动和工具调用的上下文占用",
+    en: "Provide one MCP entry point for multiple AIs, share local service processes, and reduce duplicate starts and tool-call context usage",
+  };
+  for (const [locale, expected] of Object.entries(descriptions)) {
+    h.ctx.t = createTranslator(locale);
+    const text = h.render().querySelector(".mh-gw-hero-desc").textContent;
+    assert.equal(text, expected);
+    assert.doesNotMatch(text, /[。.]$/);
+  }
+  assert.equal(h.calls.length, 0, "rendering the description must not change gateway state");
+});
+
+test("routing descriptions match approved copy and preserve the unified description in both locales", async t => {
+  const h = setup(t);
+  await h.open();
+  const descriptions = {
+    "zh-CN": {
+      "per-server": "每个 MCP 使用独立入口，保留原服务名和工具名，沿用原有调用方式，兼容性最好。",
+      code: "仅暴露 search + execute 两个元工具，AI 在隔离沙箱中用短 JS 编排多个 MCP 并在本地过滤结果，大幅节省上下文 Token，如调用不稳定时建议切换「分服务」。",
+      unified: "把多个服务合并成一个 AI 配置项。工具名会加上服务前缀，适合希望减少配置项的用户。",
+    },
+    en: {
+      "per-server": "Each MCP uses a separate endpoint, preserving the original service and tool names and existing calling conventions for the best compatibility.",
+      code: "Expose only search + execute meta-tools. The AI runs short JS in an isolated sandbox to orchestrate multiple MCPs and filter results locally, greatly reducing context tokens. If calls are unreliable, switch to Per-server.",
+      unified: "Combine hosted services into one AI configuration entry. Tool names gain a service prefix.",
+    },
+  };
+  for (const [locale, modes] of Object.entries(descriptions)) {
+    h.ctx.t = createTranslator(locale);
+    for (const [mode, expected] of Object.entries(modes)) {
+      await h.render().querySelector(`[data-keep-focus="gateway-routing-${mode}"]`).fire("click");
+      assert.equal(h.state.gatewayDrawerDraft.routingMode, mode);
+      assert.ok(h.render().querySelectorAll(".mh-gw-field-desc").some(node => node.textContent === expected));
+    }
+  }
+  assert.equal(h.calls.length, 0, "previewing copy must not save configuration");
+});
+
+test("config drawer spacing is scoped and preserves the tools drawer rhythm", async t => {
+  const h = setup(t);
+  const config = (await h.open()).querySelector(".mh-gw-config-body");
+  assert.equal(config.getAttribute("data-scroll-region"), "gateway-drawer");
+  assert.equal(config.querySelectorAll(".mh-gw-dr-divider").length, 2);
+  assert.equal(config.querySelectorAll(".mh-gw-form-row-2").length, 2);
+  const pageCss = await readFile(new URL("../page/style.css", import.meta.url), "utf8");
+  const webCss = await readFile(new URL("../web/style.css", import.meta.url), "utf8");
+  assert.equal(webCss, pageCss);
+  assert.match(pageCss, /\.mh-gw-config-body\s*\{\s*gap:16px\s*\}/);
+  assert.match(pageCss, /\.mh-gw-config-body>\.mh-gw-dr-divider\s*\{\s*margin-block:-4px\s*\}/);
+  assert.match(pageCss, /\.mh-gw-config-body \.mh-gw-field\s*\{\s*gap:8px\s*\}/);
+  assert.match(pageCss, /\.mh-gw-config-body \.mh-gw-field-desc\+\.mh-gw-coexist-row\s*\{\s*margin-top:4px\s*\}/);
+  assert.match(pageCss, /\.mh-gw-dr-body\s*\{[^}]*padding:20px 24px;[^}]*gap:20px/);
+  assert.match(pageCss, /\.mh-gw-tools-list\s*\{\s*padding:16px 24px;\s*gap:10px\s*\}/);
+  await findButton(h.render(), "Cancel").fire("click");
+  h.state.gatewayToolsServerId = "s";
+  const tools = h.render().querySelector(".mh-gw-tools-list");
+  assert.ok(tools);
+  assert.equal(tools.className.includes("mh-gw-config-body"), false);
+  assert.equal(h.calls.length, 0);
+});
+
+test("mounted drawers animate on entry but not dropdown, draft or search re-renders", async t => {
+  const h = setup(t);
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "en", signal: abort.signal,
+    onLocaleChange: () => () => {}, onColorSchemeChange: () => () => {},
+    backend: { invoke: async method => method === "gateway/runtime" ? h.overview.gateway.runtime : h.overview },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+  const entering = () => root.querySelector(".mh-gw-drawer-backdrop")?.classList.contains("is-entering");
+  await findButton(root, "Local Gateway").fire("click");
+  await root.querySelector(".mh-gw-open-config-btn").fire("click");
+  assert.equal(entering(), true);
+  const idle = root.querySelector('[id="mh-gw-idle-select"]');
+  idle.focus(); await idle.fire("click");
+  assert.equal(entering(), false);
+  assert.ok(root.querySelector(".mh-dd-menu"));
+  await root.querySelector(".mh-dd-menu").querySelector('[data-value="300"]').fire("click");
+  assert.equal(root.querySelector(".mh-dd-menu"), null);
+  assert.equal(root.querySelector('[id="mh-gw-idle-select"]').getAttribute("data-value"), "300");
+  assert.equal(entering(), false);
+  await root.querySelector('[data-keep-focus="gateway-routing-code"]').fire("click");
+  assert.equal(entering(), false);
+  const port = root.querySelector('[id="mh-gw-port-input"]');
+  port.value = "19000"; await port.fire("input");
+  assert.equal(entering(), false);
+  await findButton(root, "Cancel").fire("click");
+  assert.equal(entering(), undefined);
+  await root.querySelector(".mh-gw-open-config-btn").fire("click");
+  assert.equal(entering(), true, "reopening should retain the entrance animation");
+  await findButton(root, "Cancel").fire("click");
+  await root.querySelector(".mh-gw-tools-btn").fire("click");
+  assert.equal(entering(), true);
+  const search = root.querySelector(".mh-gw-tools-search-input");
+  search.value = "Echo"; await search.fire("input");
+  assert.equal(entering(), false, "tool searches must not replay drawer entry either");
+  const css = await readFile(new URL("../page/style.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css.match(/\.mh-gw-scrim\s*\{[^}]*\}/)[0], /animation:/);
+  assert.doesNotMatch(css.match(/\.mh-gw-drawer\s*\{[^}]*\}/)[0], /animation:/);
+  assert.match(css, /\.mh-gw-drawer-backdrop\.is-entering>\.mh-gw-scrim\s*\{\s*animation:mh-gw-fade/);
+  assert.match(css, /\.mh-gw-drawer-backdrop\.is-entering>\.mh-gw-drawer\s*\{\s*animation:mh-gw-slide/);
+});
+
+test("header and gateway badge labels use full text metrics without shifting their containers", async t => {
+  const h = setup(t);
+  for (const locale of ["zh-CN", "en"]) {
+    h.ctx.t = createTranslator(locale);
+    const view = h.render();
+    for (const pill of view.querySelectorAll(".mh-gw-status-pill")) {
+      assert.ok(pill.querySelector(".mh-gw-status-label")?.textContent);
+      assert.ok(pill.querySelector(".mh-gw-dot"));
+    }
+    const proto = view.querySelector(".mh-gw-proto-tag");
+    assert.equal(proto.querySelector(".mh-gw-proto-label").textContent, "stdio");
+    assert.equal(proto.textContent, "stdio");
+  }
+  const css = await readFile(new URL("../page/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.mh-header-actions \.mh-btn>span\s*\{\s*line-height:1\.4;\s*text-box:trim-both text\s*\}/);
+  assert.match(css, /\.mh-gw-status-label,\.mh-gw-proto-label\s*\{\s*line-height:1\.4;\s*text-box:trim-both text\s*\}/);
+  assert.match(css, /\.mh-gw-status-pill\s*\{[^}]*height:22px/);
+  assert.match(css, /\.mh-gw-proto-tag\s*\{[^}]*height:18px/);
+  assert.equal(await readFile(new URL("../web/style.css", import.meta.url), "utf8"), css);
+});
+
 test("idle policy defaults to 900 and preserves disabled, historical and custom policies", () => {
   assert.equal(createDefaultGateway().idleSleepSeconds, 900);
   for (const value of [undefined, null, "", -1, NaN, Infinity, 86401])
@@ -43,8 +172,10 @@ test("idle policy defaults to 900 and preserves disabled, historical and custom 
 for (const seconds of [60, 900, 3600, 120]) test(`drawer retains idle policy ${seconds} on save`, async t => {
   const h = setup(t); h.overview.gateway.idleSleepSeconds = seconds;
   await h.open(); const select = h.render().querySelector('[id="mh-gw-idle-select"]');
-  assert.equal(select.value, String(seconds));
-  assert.ok(select.children.some(n => n.value === String(seconds)));
+  assert.equal(select.getAttribute("data-value"), String(seconds));
+  await select.fire("click");
+  assert.ok(h.render().querySelectorAll(".mh-dd-option").some(n => n.getAttribute("data-value") === String(seconds)));
+  h.state.openDropdownId = null;
   const port = h.render().querySelector('[id="mh-gw-port-input"]'); port.value = "19000"; await port.fire("input");
   await h.render().querySelector(".mh-gw-save-config-btn").fire("click"); await h.state._gwQueue;
   assert.equal(h.calls[0].params.idleSleepSeconds, seconds);
@@ -67,7 +198,7 @@ test("invalid ports never write; cancel discards drafts; failed save retains dra
 });
 test("token rotation blocks save and scrim dismissal until response settles", async t => {
   let resolve; const h = setup(t, () => new Promise(r => { resolve = r; })); await h.open();
-  await h.render().querySelector('[aria-expanded="false"]').fire("click");
+  await h.render().querySelector(".mh-gw-token-row").querySelector('[aria-expanded="false"]').fire("click");
   assert.equal(h.calls.length, 0);
   const confirm = h.render().querySelector(".mh-gw-token-confirm");
   await confirm.querySelector(".mh-gw-btn-danger-solid").fire("click");
@@ -428,4 +559,69 @@ test("drawer exposes Code Mode read-only guard switch when Code Mode is active a
   assert.equal(h.calls.at(-1).method, "gateway/set-config");
   assert.equal(h.calls.at(-1).params.codeModeCoexist, true);
   assert.equal(h.calls.at(-1).params.codeModeReadOnly, true);
+});
+
+test("mounted custom dropdown stays open through focus restoration and selects options cleanly", async t => {
+  installFixtureDom(t);
+  const overview = {
+    revision: 1,
+    revisionEpoch: "test",
+    platform: "win32",
+    features: { gatewayEnabled: true },
+    targets: [],
+    servers: [
+      { id: "s1", name: "alpha", enabled: true, transport: { type: "stdio", command: "node" } },
+      { id: "s2", name: "beta", enabled: true, transport: { type: "http", url: "https://beta.example/mcp" } },
+    ],
+    gateway: {
+      ...createDefaultGateway(),
+      enabled: true,
+      hostedServerIds: ["s1", "s2"],
+      runtime: {
+        listening: true,
+        port: 18766,
+        upstreams: [
+          { serverId: "s1", slug: "alpha", transportType: "stdio", isRemote: false, status: "sleeping", cachedToolCount: 1 },
+          { serverId: "s2", slug: "beta", transportType: "http", isRemote: true, status: "ready", cachedToolCount: 1 },
+        ],
+      },
+    },
+  };
+  const root = new FixtureElement("root");
+  const abort = new AbortController();
+  const unmount = await mount(root, {
+    locale: "zh-CN",
+    signal: abort.signal,
+    onLocaleChange: () => () => {},
+    onColorSchemeChange: () => () => {},
+    backend: {
+      invoke: async (method) => (method === "gateway/runtime" ? overview.gateway.runtime : overview),
+    },
+  });
+  t.after(() => { abort.abort(); unmount(); });
+
+  // 1. Servers tab dropdown stays open even when trigger holds focus during render()
+  const srvTrigger = root.querySelector('[data-keep-focus="transport-filter"]');
+  assert.ok(srvTrigger);
+  srvTrigger.focus();
+  await srvTrigger.fire("click");
+  const srvMenu = root.querySelector(".mh-dd-menu");
+  assert.ok(srvMenu, "Servers type dropdown must stay open after focus restoration");
+  await srvMenu.querySelector('[data-value="http"]').fire("click");
+  assert.equal(root.querySelector(".mh-dd-menu"), null);
+  assert.equal(root.querySelector('[data-keep-focus="transport-filter"]').querySelector(".mh-dd-value").textContent, "HTTP");
+
+  // 2. Gateway tab dropdown stays open and filters rows
+  const gwTabBtn = findButton(root, "本地网关");
+  await gwTabBtn.fire("click");
+  const gwTrigger = root.querySelector('[data-keep-focus="gateway-protocol-filter"]');
+  assert.ok(gwTrigger);
+  gwTrigger.focus();
+  await gwTrigger.fire("click");
+  const gwMenu = root.querySelector(".mh-dd-menu");
+  assert.ok(gwMenu, "Gateway protocol dropdown must stay open after focus restoration");
+  await gwMenu.querySelector('[data-value="stdio"]').fire("click");
+  assert.equal(root.querySelector(".mh-dd-menu"), null);
+  assert.equal(root.querySelectorAll(".mh-gw-tr").length, 1);
+  assert.ok(root.querySelector(".mh-gw-tr").textContent.includes("alpha"));
 });

@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readdir, lstat, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { atomicWriteText } from "./file-io.mjs";
 
 const MAX_OVERFLOW_FILES = 20;
 const OVERFLOW_TTL_MS = 24 * 60 * 60 * 1000;
@@ -22,6 +23,21 @@ const MAX_SPILL_CHARS = 10 * 1024 * 1024;
 const PRETTY_JSON_LIMIT_CHARS = 2 * 1024 * 1024;
 const VALID_OVERFLOW_ID_RE = /^msh-[A-Za-z0-9_-]{4,120}\.(?:json|txt)$/;
 const OVERFLOW_INDEX_FILE = "msh-index.json";
+const overflowWrites = new Map();
+
+// Serialize each directory's read/modify/write and pruning operations. Different
+// directories remain independent, and rejected operations never poison the queue.
+function serializeOverflowWrite(overflowDir, operation) {
+  const resolved = path.resolve(overflowDir);
+  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const previous = overflowWrites.get(key) || Promise.resolve();
+  const result = previous.then(operation);
+  const settled = result.catch(() => {}).finally(() => {
+    if (overflowWrites.get(key) === settled) overflowWrites.delete(key);
+  });
+  overflowWrites.set(key, settled);
+  return result;
+}
 
 async function loadOverflowIndex(overflowDir) {
   try {
@@ -34,15 +50,7 @@ async function loadOverflowIndex(overflowDir) {
 }
 
 async function saveOverflowIndex(overflowDir, index) {
-  try {
-    const idxPath = path.join(overflowDir, OVERFLOW_INDEX_FILE);
-    await writeFile(idxPath, JSON.stringify(index, null, 2), { encoding: "utf8", mode: 0o600 });
-    if (process.platform !== "win32") {
-      await chmod(idxPath, 0o600).catch(() => {});
-    }
-  } catch {
-    // Non-fatal metadata update
-  }
+  await atomicWriteText(path.join(overflowDir, OVERFLOW_INDEX_FILE), JSON.stringify(index, null, 2), { mode: 0o600 });
 }
 
 function safeFileSegment(value, fallback = "mcp") {
@@ -62,8 +70,12 @@ function formatStamp(date = new Date()) {
   );
 }
 
-export async function pruneOverflowDir(overflowDir, { maxFiles = MAX_OVERFLOW_FILES, ttlMs = OVERFLOW_TTL_MS } = {}) {
+export async function pruneOverflowDir(overflowDir, options = {}) {
   if (!overflowDir) return;
+  return serializeOverflowWrite(overflowDir, () => pruneOverflowDirUnlocked(overflowDir, options));
+}
+
+async function pruneOverflowDirUnlocked(overflowDir, { maxFiles = MAX_OVERFLOW_FILES, ttlMs = OVERFLOW_TTL_MS } = {}) {
   let entries;
   try {
     entries = await readdir(overflowDir);
@@ -73,7 +85,7 @@ export async function pruneOverflowDir(overflowDir, { maxFiles = MAX_OVERFLOW_FI
   const now = Date.now();
   const managed = [];
   for (const name of entries) {
-    if (!name.startsWith("msh-") || (!name.endsWith(".json") && !name.endsWith(".txt"))) continue;
+    if (name === OVERFLOW_INDEX_FILE || !VALID_OVERFLOW_ID_RE.test(name)) continue;
     const fullPath = path.join(overflowDir, name);
     try {
       const info = await stat(fullPath);
@@ -108,7 +120,12 @@ export async function pruneOverflowDir(overflowDir, { maxFiles = MAX_OVERFLOW_FI
   }
 }
 
-export async function spillFullOutputToFile(
+export async function spillFullOutputToFile(overflowDir, rawText, options = {}) {
+  if (!overflowDir) return null;
+  return serializeOverflowWrite(overflowDir, () => spillFullOutputToFileUnlocked(overflowDir, rawText, options));
+}
+
+async function spillFullOutputToFileUnlocked(
   overflowDir,
   rawText,
   { serverSlug = "mcp", toolName = "tool", targetId = "", maxFiles = MAX_OVERFLOW_FILES, ttlMs = OVERFLOW_TTL_MS } = {},
@@ -153,8 +170,14 @@ export async function spillFullOutputToFile(
     toolName: String(toolName || ""),
     createdAt: Date.now(),
   };
-  await saveOverflowIndex(overflowDir, index);
-  void pruneOverflowDir(overflowDir, { maxFiles, ttlMs }).catch(() => {});
+  try {
+    await saveOverflowIndex(overflowDir, index);
+  } catch (err) {
+    // Do not advertise a file that the scoped reader will be unable to resolve.
+    await unlink(filePath).catch(() => {});
+    throw err;
+  }
+  await pruneOverflowDirUnlocked(overflowDir, { maxFiles, ttlMs }).catch(() => {});
   return filePath;
 }
 
@@ -474,7 +497,7 @@ export async function compressToolCallResultWithSpill(
  */
 export async function readOverflowOutput(
   overflowDir,
-  { id = "", query = "", offset = 0, limit = 8000, requestTargetId = "" } = {},
+  { id = "", query = "", offset = 0, limit = 8000, requestTargetId = "", strictScope = false } = {},
 ) {
   if (!overflowDir) {
     return {
@@ -483,17 +506,23 @@ export async function readOverflowOutput(
     };
   }
   const cleanId = String(id ?? "").trim();
-  if (!VALID_OVERFLOW_ID_RE.test(cleanId)) {
+  if (cleanId === OVERFLOW_INDEX_FILE || !VALID_OVERFLOW_ID_RE.test(cleanId)) {
     return {
       isError: true,
       content: [{ type: "text", text: "Invalid overflow ID. Pass the exact `msh-*.json` or `msh-*.txt` ID from the gateway notice." }],
     };
   }
   const reqTarget = String(requestTargetId ?? "").trim();
-  if (reqTarget) {
+  if (strictScope || reqTarget) {
     const index = await loadOverflowIndex(overflowDir);
     const meta = index[cleanId];
-    if (meta?.targetId && meta.targetId !== reqTarget) {
+    if (strictScope && !meta) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Overflow file "${cleanId}" is not indexed or has expired.` }],
+      };
+    }
+    if ((strictScope || meta?.targetId) && meta?.targetId !== reqTarget) {
       return {
         isError: true,
         content: [{ type: "text", text: `Access denied: overflow "${cleanId}" belongs to a different AI target scope.` }],

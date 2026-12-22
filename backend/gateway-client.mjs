@@ -264,6 +264,8 @@ export class GatewayDaemonClient {
       hostedCount: upstreams.length,
       hostedStdioCount,
       hostedRemoteCount,
+      codeSavedCharsTotal: 0,
+      upstreamCharsTotal: 0,
       savedCharsTotal: 0,
       compressedCallCount: 0,
       codeExecutionsCount: 0,

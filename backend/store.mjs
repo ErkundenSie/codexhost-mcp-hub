@@ -3,9 +3,9 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { atomicWriteText } from "./adapters.mjs";
+import { atomicWriteText } from "./file-io.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
 import { BACKUPS_PER_CONFIG_FILE } from "../shared/backup-policy.mjs";
 

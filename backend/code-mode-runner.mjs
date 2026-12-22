@@ -173,6 +173,24 @@ const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => 
     error: (...args) => hostLog("error", formatLogArgs(args)),
   });
 
+  globalThis.readOverflow = (fileId, { query, offset, limit } = {}) =>
+    rpc("readOverflow", { fileId, query, offset, limit });
+  globalThis.mapLimit = async (items, concurrency, fn) => {
+    if (!Array.isArray(items) || !Number.isSafeInteger(concurrency) || concurrency < 1 || typeof fn !== "function")
+      throw new TypeError("Expected array, positive integer concurrency and function");
+    const size = items.length;
+    const results = new Array(size);
+    let next = 0;
+    async function worker() {
+      while (next < size) {
+        const i = next++;
+        try { results[i] = await fn(items[i], i); }
+        catch (err) { next = size; throw err; }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(size, concurrency, 64) }, worker));
+    return results;
+  };
   globalThis.mcp = mcp;
   globalThis.callTool = callTool;
   globalThis.listTools = listTools;

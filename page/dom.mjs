@@ -218,3 +218,141 @@ export function codeEditor(attrs = {}) {
   });
   return el("div", { className: "mh-code-editor" }, [gutter, input]);
 }
+
+/** Custom dropdown menu replacing native OS select popups with consistent light/dark UI. */
+export function selectDropdown({
+  id,
+  state,
+  render,
+  value,
+  options,
+  onChange,
+  disabled = false,
+  ariaLabel,
+  keepFocus,
+  triggerId,
+  wrapClassName = "",
+  triggerClassName = "",
+  align = "left",
+  minMenuWidth = 0,
+}) {
+  const strVal = String(value ?? "");
+  const isOpen = !disabled && state.openDropdownId === id;
+  const activeOption = options.find((opt) => String(opt.value) === strVal) || options[0] || { value: "", label: "" };
+  const close = () => {
+    if (state.openDropdownId === id) {
+      state.openDropdownId = null;
+      render();
+    }
+  };
+  const selectValue = (nextVal) => {
+    state.openDropdownId = null;
+    if (String(nextVal) !== strVal) {
+      onChange?.(nextVal);
+    } else {
+      render();
+    }
+  };
+
+  const trigger = el(
+    "button",
+    {
+      type: "button",
+      id: triggerId || undefined,
+      className: `mh-dd-trigger ${triggerClassName} ${isOpen ? "is-open" : ""}`.trim(),
+      role: "combobox",
+      "aria-haspopup": "listbox",
+      "aria-expanded": String(isOpen),
+      "aria-label": ariaLabel || undefined,
+      "data-value": strVal,
+      "data-keep-focus": keepFocus || undefined,
+      disabled,
+      onClick: (e) => {
+        e.stopPropagation();
+        if (disabled) return;
+        state.openMoreId = null;
+        state.openDropdownId = isOpen ? null : id;
+        render();
+      },
+      onKeydown: (e) => {
+        if (disabled) return;
+        if (e.key === "Escape" && isOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          close();
+          return;
+        }
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          if (!isOpen) {
+            state.openMoreId = null;
+            state.openDropdownId = id;
+            render();
+            return;
+          }
+          const idx = options.findIndex((opt) => String(opt.value) === strVal);
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          const nextIdx = (idx + delta + options.length) % options.length;
+          if (options[nextIdx]) onChange?.(options[nextIdx].value);
+        }
+      },
+    },
+    [
+      el("span", { className: "mh-dd-value", text: activeOption.label }),
+      el("span", { className: "mh-dd-chevron", "aria-hidden": "true" }, [icon("chevronDown", 12)]),
+    ],
+  );
+
+  const menu = isOpen
+    ? el(
+        "div",
+        {
+          className: `mh-dd-menu ${align === "right" ? "is-right" : ""}`.trim(),
+          role: "listbox",
+          "aria-label": ariaLabel || undefined,
+          style: minMenuWidth ? `min-width:max(100%,${minMenuWidth}px)` : undefined,
+          onClick: (e) => e.stopPropagation(),
+        },
+        options.map((opt) => {
+          const selected = String(opt.value) === strVal;
+          return el(
+            "button",
+            {
+              type: "button",
+              className: `mh-dd-option ${selected ? "is-selected" : ""}`.trim(),
+              role: "option",
+              "aria-selected": String(selected),
+              "data-value": String(opt.value),
+              onClick: () => selectValue(opt.value),
+            },
+            [
+              el("span", { className: "mh-dd-option-label", text: opt.label }),
+              selected
+                ? el("span", { className: "mh-dd-option-check", "aria-hidden": "true" }, [icon("check", 13)])
+                : null,
+            ],
+          );
+        }),
+      )
+    : null;
+
+  if (menu && typeof window !== "undefined") {
+    window.requestAnimationFrame?.(() => {
+      if (!menu.isConnected || !trigger.isConnected) return;
+      const rect = trigger.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const scrollHost = trigger.closest?.(".mh-gw-dr-body, .mh-modal-body");
+      const bounds = scrollHost ? scrollHost.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+      const spaceBelow = Math.min(window.innerHeight, bounds.bottom) - rect.bottom - 10;
+      const spaceAbove = rect.top - Math.max(0, bounds.top) - 10;
+      const menuHeight = Math.min(menuRect.height || 180, 260);
+      if (spaceBelow < menuHeight && spaceAbove > spaceBelow) {
+        menu.classList.add("is-up");
+      } else {
+        menu.classList.remove("is-up");
+      }
+    });
+  }
+
+  return el("div", { className: `mh-dd-wrap ${wrapClassName} ${isOpen ? "is-open" : ""}`.trim() }, [trigger, menu]);
+}

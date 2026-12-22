@@ -1240,6 +1240,15 @@ export function createHubController({
     };
   }
 
+  async function hostNewServers(state, ids) {
+    if (!state.gateway.enabled || !(await readFeatureFlags()).gatewayEnabled) return;
+    const hosted = new Set(state.gateway.hostedServerIds);
+    for (const server of state.servers) {
+      if (ids.has(server.id) && isGatewayHostableServer(server, state.gateway)) hosted.add(server.id);
+    }
+    state.gateway.hostedServerIds = [...hosted];
+  }
+
   async function saveServer(input) {
     return serialize(async () => {
       const state = await store.load();
@@ -1305,17 +1314,31 @@ export function createHubController({
         });
       }
 
+      if (input.hostInGateway === true && existingIdx < 0) {
+        await hostNewServers(state, new Set([state.servers.at(-1).id]));
+      }
       await saveState(state);
       return buildOverview({ locked: true });
     });
   }
 
-  async function deleteServer({ id }) {
+  async function deleteServer({ id, removeFromTargets = false }) {
     return serialize(async () => {
       const state = await store.load();
       const target = state.servers.find((s) => s.id === id);
       if (!target) {
         throw new Error("Server not found");
+      }
+      if (removeFromTargets === true) {
+        const targetIds = new Set(target.targets);
+        for (const [tid, owners] of Object.entries(state.managedOwnersByTarget ?? {})) {
+          if (Object.values(owners).includes(id)) targetIds.add(tid);
+        }
+        for (const [tid, members] of Object.entries(state.gatewayMembersByTarget ?? {})) {
+          if (members.includes(id)) targetIds.add(tid);
+        }
+        target.targets = [];
+        await applySingleLocked({ id, targetIds: [...targetIds] }, state);
       }
       state.servers = state.servers.filter((s) => s.id !== id);
       state.gateway.hostedServerIds = state.gateway.hostedServerIds.filter((serverId) => serverId !== id);
@@ -1326,6 +1349,8 @@ export function createHubController({
       }
       normalizeSingleVariantAlias(state, target.name);
       await saveState(state);
+      await syncGatewayRuntime(state, (await readFeatureFlags()).gatewayEnabled);
+      await builtinGateway.removeCatalogEntry(id);
       oauth.cancelLogin(id);
       await oauth.deleteCardToken(id);
       return buildOverview({ locked: true });
@@ -1366,86 +1391,82 @@ export function createHubController({
     });
   }
 
-  async function applySingleServer({ id, targetIds } = {}) {
-    return serialize(async () => {
-      const { gatewayEnabled, settings } = await readFeatureFlags();
-      const state = await store.load();
-      const server = state.servers.find((s) => s.id === id);
-      if (!server) throw new Error("Server not found");
-      const targetIdSet = Array.isArray(targetIds)
-        ? new Set(targetIds.map((x) => String(x).trim()).filter(Boolean))
-        : null;
-      const autoBackup = settings.autoBackup !== false;
-      const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
-        state,
-        gatewayEnabled,
-      );
-      const isHostedInGateway = Boolean(
-        isGatewayActive &&
-          (hostedSlugById.has(server.id) || (gwCfg.hostedServerIds ?? []).includes(server.id)),
-      );
-      const targets = await resolveTargets(state);
-      const scanned = await scanTargets(state);
-      const scanById = new Map(scanned.map((s) => [s.id, s]));
+  async function applySingleServer(params = {}) {
+    return serialize(() => applySingleLocked(params));
+  }
 
-      const results = [];
-      let updatedCount = 0;
-      const checkGatewayWrites = createGatewayWriteGuard(gwCfg);
+  async function applySingleLocked({ id, targetIds }, deletingState) {
+    const { gatewayEnabled, settings } = await readFeatureFlags();
+    const state = deletingState ?? await store.load();
+    const server = state.servers.find((s) => s.id === id);
+    if (!server) throw new Error("Server not found");
+    const targetIdSet = Array.isArray(targetIds)
+      ? new Set(targetIds.map((x) => String(x).trim()).filter(Boolean))
+      : null;
+    const autoBackup = settings.autoBackup !== false;
+    const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
+      state,
+      gatewayEnabled,
+    );
+    const isHostedInGateway = Boolean(
+      isGatewayActive &&
+        (hostedSlugById.has(server.id) || (gwCfg.hostedServerIds ?? []).includes(server.id)),
+    );
+    const targets = await resolveTargets(state);
+    const scanned = await scanTargets(state);
+    const scanById = new Map(scanned.map((s) => [s.id, s]));
 
-      // In unified/code gateway mode (or when codeModeCoexist adds a shared code entry),
-      // reconcile affected targets using computeTargetDiff directly.
-      const usesSharedGatewayEntry =
-        gwCfg.routingMode === "unified" || gwCfg.routingMode === "code" || gwCfg.codeModeCoexist;
-      if (isHostedInGateway && usesSharedGatewayEntry) {
-        for (const target of targets) {
-          if (targetIdSet && !targetIdSet.has(target.id)) continue;
-          const targetScan = scanById.get(target.id);
-          if (!targetScan || !targetScan.enabled) continue;
-          if (targetScan.error) {
-            results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
-            continue;
-          }
-          const diff = scopedGatewayDiff(state, targetScan, [server], gatewayEnabled);
-          if (diff.error) {
-            results.push({ targetId: target.id, targetName: target.name, status: "error", error: diff.error });
-            continue;
-          }
-          const upserts = Object.create(null);
-          for (const name of [...diff.adds, ...diff.updates]) upserts[name] = diff.desired[name];
-          try {
-            if (diff.hasChanges) {
-              await checkGatewayWrites(upserts);
-              if (diff.adds.length || diff.updates.length || diff.removes.length) {
-                if (targetScan.exists) await backupTargetIfNeeded(target, autoBackup);
-                await writeTargetSafe(target, upserts, diff.removes);
-              }
-              for (const name of diff.removes) clearManagedOwner(state, target.id, name);
-              updatedCount++;
-              results.push({ targetId: target.id, targetName: target.name, status: "updated", action: "update" });
-            }
-            for (const [name, srv] of Object.entries(diff.desired)) {
-              await confirmTargetOwner(state, targetScan, name, srv, Object.hasOwn(upserts, name));
-            }
-          } catch (err) {
-            results.push({
-              targetId: target.id,
-              targetName: target.name,
-              status: "error",
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+    const results = [];
+    let updatedCount = 0;
+    const checkGatewayWrites = createGatewayWriteGuard(gwCfg);
+
+    // In unified/code gateway mode (or when codeModeCoexist adds a shared code entry),
+    // reconcile affected targets using computeTargetDiff directly.
+    const usesSharedGatewayEntry =
+      gwCfg.routingMode === "unified" || gwCfg.routingMode === "code" || gwCfg.codeModeCoexist;
+    const renamed = targets.some((target) => Object.entries(state.managedOwnersByTarget?.[target.id] ?? {})
+      .some(([key, owner]) => owner === id && key !== resolveTargetServerName(server.name, target) && key !== server.name));
+    const shared = isHostedInGateway && usesSharedGatewayEntry;
+    if (shared || renamed) {
+      for (const target of targets) {
+        if (targetIdSet && !targetIdSet.has(target.id)) continue;
+        const targetScan = scanById.get(target.id);
+        if (!targetScan || !targetScan.enabled) continue;
+        if (targetScan.error) {
+          results.push({ targetId: target.id, targetName: target.name, status: "error", error: targetScan.error });
+          continue;
         }
-        if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
-        await saveState(state);
-        await syncGatewayRuntime(state, gatewayEnabled);
-        return {
-          updatedCount,
-          errorCount: results.filter((r) => r.status === "error").length,
-          results,
-          overview: await buildOverview({ locked: true }),
-        };
+        const diff = scopedGatewayDiff(state, targetScan, [server], gatewayEnabled, shared);
+        if (diff.error) {
+          results.push({ targetId: target.id, targetName: target.name, status: "error", error: diff.error });
+          continue;
+        }
+        const upserts = Object.create(null);
+        for (const name of [...diff.adds, ...diff.updates]) upserts[name] = diff.desired[name];
+        try {
+          if (diff.hasChanges) {
+            await checkGatewayWrites(upserts);
+            if (diff.adds.length || diff.updates.length || diff.removes.length) {
+              if (targetScan.exists) await backupTargetIfNeeded(target, autoBackup);
+              await writeTargetSafe(target, upserts, diff.removes);
+            }
+            for (const name of diff.removes) clearManagedOwner(state, target.id, name);
+            updatedCount++;
+            results.push({ targetId: target.id, targetName: target.name, status: "updated", action: "update" });
+          }
+          for (const [name, srv] of Object.entries(diff.desired)) {
+            await confirmTargetOwner(state, targetScan, name, srv, Object.hasOwn(upserts, name));
+          }
+        } catch (err) {
+          results.push({
+            targetId: target.id,
+            targetName: target.name,
+            status: "error",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-
+    } else {
       for (const target of targets) {
         if (targetIdSet && !targetIdSet.has(target.id)) continue;
         const targetScan = scanById.get(target.id);
@@ -1548,16 +1569,22 @@ export function createHubController({
         }
       }
 
-      if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
-      await saveState(state);
-      if (isGatewayActive) await syncGatewayRuntime(state, gatewayEnabled);
-      return {
-        updatedCount,
-        errorCount: results.filter((r) => r.status === "error").length,
-        results,
-        overview: await buildOverview({ locked: true }),
-      };
-    });
+    }
+
+    if (updatedCount > 0) state.lastSyncedAt = new Date().toISOString();
+    if (deletingState) {
+      const failure = results.find((r) => r.status === "error");
+      if (failure) throw new Error(failure.error);
+      return;
+    }
+    await saveState(state);
+    if (isGatewayActive) await syncGatewayRuntime(state, gatewayEnabled);
+    return {
+      updatedCount,
+      errorCount: results.filter((r) => r.status === "error").length,
+      results,
+      overview: await buildOverview({ locked: true }),
+    };
   }
 
   async function revertSingleServer({ id }) {
@@ -1615,7 +1642,7 @@ export function createHubController({
     });
   }
 
-  function scopedGatewayDiff(state, target, servers, gatewayEnabled) {
+  function scopedGatewayDiff(state, target, servers, gatewayEnabled, shared = true) {
     const cfg = normalizeGatewayConfig(state.gateway);
     const selected = new Set(servers.map((server) => server.id));
     const applied = state.gatewayMembersByTarget[target.id];
@@ -1628,11 +1655,16 @@ export function createHubController({
     }) };
     const diff = computeTargetDiff(scope, target, false, gatewayEnabled);
     if (diff.error) return diff;
-    const names = new Set([
-      resolveTargetServerName(cfg.endpointName || "mcp-sync-hub", target),
-      resolveTargetServerName(cfg.codeModeEndpointName || "mcp-code", target),
-      ...servers.flatMap((server) => [server.name, resolveTargetServerName(server.name, target)]),
-    ]);
+    const names = new Set(servers.flatMap((server) => [server.name, resolveTargetServerName(server.name, target)]));
+    if (shared) {
+      names.add(resolveTargetServerName(cfg.endpointName || "mcp-sync-hub", target));
+      names.add(resolveTargetServerName(cfg.codeModeEndpointName || "mcp-code", target));
+    } else {
+      diff.membershipChanged = false;
+    }
+    for (const [name, owner] of Object.entries(state.managedOwnersByTarget?.[target.id] ?? {})) {
+      if (selected.has(owner) && diff.removes.includes(name)) names.add(name);
+    }
     for (const key of ["adds", "updates", "removes", "unchanged"]) {
       diff[key] = diff[key].filter((name) => names.has(name));
     }
@@ -1925,7 +1957,7 @@ export function createHubController({
     });
   }
 
-  async function importJson({ jsonText, targets, overwrite = false }) {
+  async function importJson({ jsonText, targets, overwrite = false, hostInGateway = false }) {
     return serialize(async () => {
       const state = await store.load();
       const settings = await readSettings();
@@ -1976,6 +2008,7 @@ export function createHubController({
         }
       }
 
+      if (hostInGateway === true) await hostNewServers(state, new Set(affectedIds));
       await saveState(state);
       return { added, updated, affectedIds, overview: await buildOverview({ locked: true }) };
     });
@@ -2475,39 +2508,70 @@ export function createHubController({
     if (!target) throw new Error("Server not found");
     const timeoutMs = settings.httpProbeTimeoutMs ?? 4000;
 
-    // When this stdio server is hosted by the active local gateway, probe it through its
-    // loopback HTTP gateway endpoint so the user sees live gateway connectivity & tools.
+    // When this server is hosted by the active local gateway, force-probe the real
+    // upstream through the gateway so "Test" verifies live connectivity AND refreshes
+    // the gateway's cached tool catalog (returning stdio workers to sleep afterward).
     const { cfg: gwCfg, isActive: isGatewayActive, hostedSlugById } = resolveEffectiveGateway(
       state,
       gatewayEnabled,
     );
     if (isGatewayActive && target.id && hostedSlugById.has(target.id)) {
       const slug = hostedSlugById.get(target.id);
-      const gwUrl = gatewayClient.getGatewayUrl(gwCfg, slug);
-      const gwHeaders = gwCfg.token ? { Authorization: `Bearer ${gwCfg.token}` } : null;
-      const gwProbe = await probeMcpServer(
-        {
-          ...target,
-          transport: {
-            type: "http",
-            url: gwUrl,
-            ...(gwHeaders ? { headers: gwHeaders } : {}),
-          },
-        },
-        Math.max(timeoutMs, 6000),
-      );
-      if (!gwProbe.ok) {
+      const kind = target.transport?.type || "stdio";
+      try {
+        let entryTools = [];
+        let probedAt = null;
+        if (gwCfg.runtimeMode === "builtin" && builtinGateway.listening) {
+          const entry = await builtinGateway.probeUpstreamTools(target.id, {
+            force: true,
+            sleepAfterProbe: true,
+          });
+          entryTools = Array.isArray(entry?.tools) ? entry.tools : [];
+          probedAt = entry?.probedAt || null;
+        } else if (gwCfg.runtimeMode === "daemon") {
+          const res = await gatewayClient.probeUpstream(gwCfg, target.id, {
+            force: true,
+            sleepAfterProbe: true,
+          });
+          entryTools = Array.isArray(res?.tools) ? res.tools : [];
+          probedAt = res?.probedAt || null;
+          if (entryTools.length === 0 && Number(res?.toolCount) > 0 && Array.isArray(res?.runtime?.upstreams)) {
+            const up = res.runtime.upstreams.find((u) => u.serverId === target.id);
+            if (Array.isArray(up?.cachedTools)) entryTools = up.cachedTools;
+          }
+        } else {
+          return {
+            ok: false,
+            kind,
+            viaGateway: true,
+            gatewaySlug: slug,
+            error: `Local gateway (127.0.0.1:${gwCfg.port}) unreachable: daemon offline`,
+          };
+        }
         return {
-          ...gwProbe,
+          ok: true,
+          kind,
           viaGateway: true,
-          error: `Local gateway (127.0.0.1:${gwCfg.port}) unreachable: ${gwProbe.error || "daemon offline"}`,
+          gatewaySlug: slug,
+          toolCount: entryTools.length,
+          tools: entryTools.map((tool) => ({
+            name: String(tool?.name || ""),
+            description: String(tool?.description || ""),
+          })),
+          probedAt,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const needsAuth = /\b(?:401|403|unauthorized)\b/i.test(msg);
+        return {
+          ok: false,
+          kind,
+          viaGateway: true,
+          gatewaySlug: slug,
+          needsAuth,
+          error: msg,
         };
       }
-      return {
-        ...gwProbe,
-        viaGateway: true,
-        gatewaySlug: slug,
-      };
     }
 
     const isUrl = target.transport?.type === "http" || target.transport?.type === "sse";

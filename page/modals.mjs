@@ -8,7 +8,7 @@ import {
   resolveTransportForTarget,
   transportSignature,
 } from "../shared/models.mjs";
-import { acceptOverview, el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor, pathText } from "./dom.mjs";
+import { acceptOverview, el, formatTransportPreview, parseKvLines, svgEl, icon, codeEditor, pathText, selectDropdown } from "./dom.mjs";
 
 function makeWizardBoltIcon() {
   return svgEl(
@@ -159,7 +159,7 @@ function renderTargetDiffBar(managed, selectedTargets, getStatus, t, showWhenCle
   ]);
 }
 
-function renderServerFormFields(ctx, m, targetSetKey) {
+function renderServerFormFields(ctx, m, targetSetKey, hosting = null) {
   const { state, t, render, managedTargets } = ctx;
   const managed = managedTargets();
   const targetsSet = m[targetSetKey];
@@ -187,10 +187,21 @@ function renderServerFormFields(ctx, m, targetSetKey) {
     ]) : null,
     field("name", "fieldName"),
     field("description", "fieldDesc"),
-    el("label", { className: "mh-field" }, [el("span", { text: t("fieldTransport") }),
-      el("select", { className: "mh-select", value: m.transportType,
-        onChange: e => { m.transportType = e.target.value; m.error = null; render(); } },
-        [el("option", { value: "stdio", text: "stdio" }), el("option", { value: "http", text: "HTTP / Streamable HTTP" }), el("option", { value: "sse", text: "SSE" })]),
+    el("div", { className: "mh-field" }, [el("span", { text: t("fieldTransport") }),
+      selectDropdown({
+        id: "modal-transport-type",
+        state,
+        render,
+        value: m.transportType,
+        ariaLabel: t("fieldTransport"),
+        wrapClassName: "mh-dd-field",
+        options: [
+          { value: "stdio", label: "stdio" },
+          { value: "http", label: "HTTP / Streamable HTTP" },
+          { value: "sse", label: "SSE" },
+        ],
+        onChange: (nextVal) => { m.transportType = nextVal; m.error = null; render(); },
+      }),
     ]),
     ...(m.transportType === "stdio" ? [field("command", "fieldCommand"), field("argsText", "fieldArgs", true)] : [field("url", "fieldUrl")]),
     el("section", { className: "mh-advanced", "aria-label": t("advancedAuth") }, [
@@ -208,6 +219,7 @@ function renderServerFormFields(ctx, m, targetSetKey) {
       ]),
       renderAiTargetGrid(managed, targetsSet, render, Boolean(m.busy), getStatus ? { getStatus, t } : null),
       getStatus ? renderTargetDiffBar(managed, targetsSet, getStatus, t, false) : null,
+      hosting,
     ]),
   ]);
 }
@@ -313,6 +325,16 @@ export function renderModal(ctx) {
   const { state, api, t, render, showToast, managedTargets } = ctx;
   const m = state.modal;
   if (!m) return null;
+  const gateway = state.overview?.gateway;
+  function hostingOption() {
+    if (!gateway?.enabled || !state.overview.features?.gatewayEnabled) return null;
+    m.hostInGateway ??= Boolean(gateway.hostedServerIds?.length || ["code", "unified"].includes(gateway.routingMode));
+    return el("label", { className: "mh-switch" }, [
+      el("input", { type: "checkbox", checked: m.hostInGateway, disabled: m.busy,
+        onChange: (e) => { m.hostInGateway = e.target.checked; } }),
+      t("hostInGateway"),
+    ]);
+  }
   const isDrawer = m.type === "edit-server" || m.type === "test-result";
 
   const close = () => {
@@ -366,11 +388,19 @@ export function renderModal(ctx) {
     title = t("manageServerTargets");
     body = [
       el("p", { className: "mh-desc", text: t("serverTargetsHint") }),
-      variants.length > 1 ? el("label", { className: "mh-field" }, [
+      variants.length > 1 ? el("div", { className: "mh-field" }, [
         el("span", { text: t("serverTargetsVariant") }),
-        el("select", { className: "mh-select", value: m.serverId, disabled: m.busy,
-          onChange: e => {
-            m.serverId = e.target.value;
+        selectDropdown({
+          id: "modal-server-variant",
+          state,
+          render,
+          value: m.serverId,
+          disabled: m.busy,
+          ariaLabel: t("serverTargetsVariant"),
+          wrapClassName: "mh-dd-field",
+          options: variants.map((s) => ({ value: s.id, label: `${s.name} · ${s.alias || t("variantDefaultLabel")}` })),
+          onChange: (nextVal) => {
+            m.serverId = nextVal;
             const nextServer = variants.find(s => s.id === m.serverId);
             const managedIds = new Set(managed.map(tg => tg.id));
             m.targets = new Set(
@@ -382,7 +412,7 @@ export function renderModal(ctx) {
             m.results = [];
             render();
           },
-        }, variants.map(s => el("option", { value: s.id, text: `${s.name} · ${s.alias || t("variantDefaultLabel")}` }))),
+        }),
       ]) : el("strong", { text: server?.name || "" }),
       server ? el("p", { className: "mh-desc", text: formatTransportPreview(server.transport) }) : null,
       el("div", { className: "mh-ai-panel-head" }, [
@@ -818,6 +848,7 @@ export function renderModal(ctx) {
               }),
             ),
           ]),
+          hostingOption(),
           el("label", { className: "mh-switch" }, [
             el("input", {
               type: "checkbox",
@@ -847,6 +878,7 @@ export function renderModal(ctx) {
                 jsonText: m.jsonText,
                 targets: targetIds,
                 overwrite: m.jsonOverwrite,
+                ...(m.hostInGateway && { hostInGateway: true }),
               });
               acceptOverview(state, res.overview);
               let syncErrorCount = 0;
@@ -886,7 +918,7 @@ export function renderModal(ctx) {
         }),
       ];
     } else if (m.mode === "form" || m.mode === "http") {
-      body = [renderServerFormFields(ctx, m, "formTargets")];
+      body = [renderServerFormFields(ctx, m, "formTargets", hostingOption())];
       footer = [
         el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
         el("button", {
@@ -913,6 +945,7 @@ export function renderModal(ctx) {
                 transport: buildTransportFromForm(m),
                 targets: targetIds,
                 allowOverwrite: false,
+                ...(m.hostInGateway && { hostInGateway: true }),
               });
               acceptOverview(state, savedOverview);
               const created = (state.overview?.servers ?? []).find((s) => !prevIds.has(s.id));
@@ -1210,7 +1243,26 @@ export function renderModal(ctx) {
             };
             if (m.id) payload.id = m.id;
             else payload.allowOverwrite = false;
+            const previous = state.overview?.servers?.find((s) => s.id === m.id);
             acceptOverview(state, await api.backend.invoke("servers/save", payload));
+            const saved = state.overview?.servers?.find((s) => s.id === m.id);
+            let applied;
+            if (m.id && !m.isClone && saved?.enabled) {
+              const affected = new Set(Object.entries(saved.targetStatuses ?? {})
+                .filter(([, status]) => status.startsWith("pending-")).map(([id]) => id));
+              // After a rename, old native keys are no longer found by the new name.
+              if (previous && previous.name !== saved.name) {
+                for (const id of [...(previous.targets ?? []), ...(saved.targets ?? [])]) affected.add(id);
+              }
+              if (affected.size) {
+                try {
+                  applied = await api.backend.invoke("servers/apply-single", { id: m.id, targetIds: [...affected] });
+                  if (applied?.overview) acceptOverview(state, applied.overview);
+                } catch {
+                  applied = { errorCount: 1 };
+                }
+              }
+            }
             const savedName = m.name.trim();
             let created = null;
             if (m.isClone) {
@@ -1225,7 +1277,8 @@ export function renderModal(ctx) {
             if (isOAuthClone && created) {
               void ctx.startOAuthLogin(created);
             } else {
-              showToast(t("toastSaved", { name: savedName }));
+              if (applied?.errorCount) showToast(t("syncPartialErr", { count: applied.errorCount }), true);
+              else showToast(t(applied?.updatedCount ? "toastSavedSynced" : "toastSaved", { name: savedName }));
               void ctx.maybeProbeUncheckedAuthHints?.(state.overview);
             }
           } catch (err) {
@@ -1246,7 +1299,7 @@ export function renderModal(ctx) {
     body = [el("p", { className: "mh-desc", text: `${server?.name || ""} / ${server?.transport?.type || ""}` }),
       el("span", {
         className: `mh-status-pill ${probe?.needsAuth ? "is-warn" : probe?.ok ? "is-ok" : "is-danger"}`,
-        text: probe?.needsAuth ? t("statusLogin") : probe?.ok ? t("statusConnected") : t("statusFailed"),
+        text: probe?.needsAuth ? t("statusLogin") : probe?.ok ? t("statusReady") : t("statusFailed"),
       }),
       el("p", { className: "mh-desc", text: probe?.error || `${probe?.status ? "HTTP " + probe.status + " · " : ""}${t("toolCount", { count: probe?.toolCount ?? probe?.tools?.length ?? 0 })}` }),
       el("h3", { text: t("availableTools") }),
@@ -1397,7 +1450,15 @@ export function renderModal(ctx) {
     ];
   } else if (m.type === "confirm-delete") {
     title = t("btnDelete");
-    body = [el("p", { text: t("confirmDelete", { name: m.server.name }) })];
+    m.removeFromTargets ??= true;
+    body = [
+      el("p", { text: t("confirmDelete", { name: m.server.name }) }),
+      el("label", { className: "mh-switch" }, [
+        el("input", { type: "checkbox", checked: m.removeFromTargets, disabled: m.busy,
+          onChange: (e) => { m.removeFromTargets = e.target.checked; } }),
+        t("removeFromTargets"),
+      ]),
+    ];
     footer = [
       el("button", { className: "mh-btn", text: t("btnCancel"), disabled: m.busy, onClick: close }),
       el("button", {
@@ -1410,7 +1471,7 @@ export function renderModal(ctx) {
           m.busy = true;
           render();
           try {
-            acceptOverview(state, await api.backend.invoke("servers/delete", { id: m.server.id }));
+            acceptOverview(state, await api.backend.invoke("servers/delete", { id: m.server.id, removeFromTargets: m.removeFromTargets }));
             showToast(t("toastDeleted", { name: m.server.name }));
             if (state.modal === m) state.modal = null;
           } catch (err) {

@@ -14,9 +14,11 @@
  *  - `POST /admin/probe`                  (Bearer-authenticated upstream tool catalog probe)
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +37,9 @@ import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-o
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
 const MAX_CODE_MODE_CALLS = 50;
+const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CATALOG_ERROR_COOLDOWN_MS = 60 * 1000;
+const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param|invalid argument|unknown method)\b/i;
 
 export function buildCodeRunnerNodeArgs(runnerPath = CODE_MODE_RUNNER_PATH) {
   const args = ["--max-old-space-size=64"];
@@ -61,11 +66,24 @@ export function buildCodeRunnerNodeArgs(runnerPath = CODE_MODE_RUNNER_PATH) {
   return args;
 }
 
-export function formatSchemaType(schema, depth = 0) {
+function fieldName(key) {
+  return /^[a-zA-Z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
+}
+
+export function formatSchemaType(schema, depth = 0, budget = { nodes: 80 }) {
+  if (depth > 5 || --budget.nodes < 0) return "unknown";
+  const type = renderType(schema, depth, budget);
+  return type && type.length <= 320 ? type : "unknown";
+}
+
+function renderType(schema, depth, budget) {
   if (!schema || typeof schema !== "object") return "any";
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    if (schema.enum.length > 5) {
+      const types = new Set(schema.enum.slice(0, 64).map(v => v === null ? "null" : typeof v));
+      return schema.enum.length > 64 ? "unknown" : [...types].join(" | ");
+    }
     const shown = schema.enum.slice(0, 5).map((v) => JSON.stringify(v));
-    if (schema.enum.length > 5) shown.push("...");
     return shown.join(" | ");
   }
   if (Object.hasOwn(schema, "const")) {
@@ -76,19 +94,20 @@ export function formatSchemaType(schema, depth = 0) {
     : Array.isArray(schema.anyOf)
       ? schema.anyOf
       : null;
-  if (branches && branches.length > 0 && depth < 2) {
+  if (branches && branches.length > 0) {
     const unique = [];
+    if (branches.length > 6) return "unknown";
     for (const branch of branches) {
-      const t = formatSchemaType(branch, depth + 1);
+      const t = formatSchemaType(branch, depth + 1, budget);
       if (!unique.includes(t)) unique.push(t);
-      if (unique.length >= 4) break;
     }
     if (unique.length > 0) return unique.join(" | ");
   }
   if (Array.isArray(schema.type) && schema.type.length > 0) {
     const unique = [];
+    if (schema.type.length > 8) return "unknown";
     for (const entry of schema.type) {
-      const mapped = entry === "integer" ? "number" : String(entry || "any");
+      const mapped = typeof entry === "string" ? formatSchemaType({ ...schema, type: entry }, depth + 1, budget) : "any";
       if (!unique.includes(mapped)) unique.push(mapped);
     }
     return unique.join(" | ");
@@ -97,23 +116,23 @@ export function formatSchemaType(schema, depth = 0) {
   if (t === "integer") return "number";
   if (t === "string" || t === "number" || t === "boolean" || t === "null") return t;
   if (t === "array") {
-    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items) && depth < 2) {
-      const itemType = formatSchemaType(schema.items, depth + 1);
+    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items) && depth < 5) {
+      const itemType = formatSchemaType(schema.items, depth + 1, budget);
       return itemType.includes(" | ") ? `(${itemType})[]` : `${itemType}[]`;
     }
     return "any[]";
   }
   if (t === "object" || (schema.properties && typeof schema.properties === "object")) {
-    if (depth < 1 && schema.properties && typeof schema.properties === "object") {
+    if (depth <= 4 && schema.properties && typeof schema.properties === "object") {
       const entries = Object.entries(schema.properties);
-      if (entries.length > 0 && entries.length <= 4) {
+      if (entries.length > 0 && entries.length <= 8) {
         const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
-        const fields = entries.map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(v, depth + 1)}`);
+        const fields = entries.map(([k, v]) => `${fieldName(k)}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(v, depth + 1, budget)}`);
         return `{ ${fields.join(", ")} }`;
       }
     }
-    if (schema.additionalProperties && typeof schema.additionalProperties === "object" && depth < 2) {
-      return `Record<string, ${formatSchemaType(schema.additionalProperties, depth + 1)}>`;
+    if (schema.additionalProperties && typeof schema.additionalProperties === "object" && depth < 5) {
+      return `Record<string, ${formatSchemaType(schema.additionalProperties, depth + 1, budget)}>`;
     }
     return "object";
   }
@@ -126,12 +145,17 @@ export function formatCompactParamsSignature(inputSchema, maxProps = 12) {
     : [];
   if (props.length === 0) return "";
   const reqSet = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
-  const parts = props
-    .slice(0, maxProps)
-    .map(([k, v]) => `${k}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(v, 0)}`);
-  if (props.length > maxProps) {
-    parts.push(`/* +${props.length - maxProps} more */`);
+  const parts = [];
+  let used = 0;
+  for (const [key, value] of props.slice(0, maxProps)) {
+    const prefix = fieldName(key) + (reqSet.has(key) ? ": " : "?: ");
+    let part = prefix + formatSchemaType(value);
+    if (used + part.length > 480) part = prefix + "unknown";
+    if (used + part.length > 480) break;
+    parts.push(part);
+    used += part.length + 2;
   }
+  if (props.length > parts.length) parts.push(`/* +${props.length - parts.length} more */`);
   return parts.join(", ");
 }
 
@@ -1432,6 +1456,8 @@ export class LocalMcpGateway {
     onReloadRequest,
     onChange,
     runtimeKind = "builtin",
+    catalogTtlMs = DEFAULT_CATALOG_TTL_MS,
+    catalogErrorRefreshCooldownMs = DEFAULT_CATALOG_ERROR_COOLDOWN_MS,
   } = {}) {
     this.home = home;
     this.loadCatalog = loadCatalog || (async () => ({}));
@@ -1441,6 +1467,11 @@ export class LocalMcpGateway {
     this.onReloadRequest = onReloadRequest || null;
     this.onChange = onChange;
     this.runtimeKind = runtimeKind;
+    this.catalogTtlMs = Number.isFinite(catalogTtlMs) && catalogTtlMs > 0 ? catalogTtlMs : DEFAULT_CATALOG_TTL_MS;
+    this.catalogErrorRefreshCooldownMs =
+      Number.isFinite(catalogErrorRefreshCooldownMs) && catalogErrorRefreshCooldownMs >= 0
+        ? catalogErrorRefreshCooldownMs
+        : DEFAULT_CATALOG_ERROR_COOLDOWN_MS;
 
     this.server = null;
     this.listening = false;
@@ -1470,12 +1501,18 @@ export class LocalMcpGateway {
     this.catalogLoad = null;
     this.catalogWrites = Promise.resolve();
     this.probeInFlight = new Map();
+    this.catalogErrorRefreshAt = new Map();
     this.sessions = new Map();
     this.sseStreams = new Set();
     this.activeCodeRunners = new Set();
     this.codeRunControllers = new Set();
     this.codeRequests = new Map();
     this.lastCodeExecution = null;
+    this.warmRunner = null;
+    this.warmRunnerIdleTimer = null;
+    this.warmRunnerIdleMs = null;
+    this.codeSavedCharsTotal = 0;
+    this.upstreamCharsTotal = 0;
     this.savedCharsTotal = 0;
     this.compressedCallCount = 0;
     this.codeExecutionsCount = 0;
@@ -1493,6 +1530,17 @@ export class LocalMcpGateway {
       this.catalogLoaded = true;
     })();
     await this.catalogLoad;
+  }
+
+  async removeCatalogEntry(serverId) {
+    await this.catalogWrites;
+    delete this.catalog[serverId];
+    this.catalogErrorRefreshAt.delete(serverId);
+    const disk = await this.loadCatalog();
+    if (disk && Object.hasOwn(disk, serverId)) {
+      delete disk[serverId];
+      await this.saveCatalog(disk);
+    }
   }
 
   async #persistCatalog() {
@@ -1603,6 +1651,10 @@ export class LocalMcpGateway {
         throw error;
       }
     }
+    // An idle-only update should reschedule the existing unused runner.
+    const idleOnly = shouldListen && nextConfig.token && prevIdle !== nextConfig.idleSleepSeconds &&
+      isDeepStrictEqual({ ...nextConfig, idleSleepSeconds: prevIdle }, this.config);
+    const retiringRunner = idleOnly ? null : this.#dropWarmRunner();
     this.config = nextConfig;
 
     if (
@@ -1617,8 +1669,15 @@ export class LocalMcpGateway {
         for (const controller of [...this.codeRunControllers]) controller.abort();
       }
     }
+    // A separate daemon can keep its catalog loaded across Hub deletions.
+    // Drop removed IDs before any later probe persists another snapshot.
+    const liveIds = new Set((servers ?? []).map((s) => s.id));
+    for (const id of Object.keys(this.catalog)) {
+      if (!liveIds.has(id)) delete this.catalog[id];
+    }
     await this.#rebuildRoutingTables(servers, this.config.hostedServerIds);
 
+    await retiringRunner;
     if (!shouldListen || !this.config.token) {
       await this.stopListening();
       await this.sleepAll();
@@ -1637,6 +1696,7 @@ export class LocalMcpGateway {
     }
     if (prevIdle !== this.config.idleSleepSeconds) {
       for (const worker of this.workers.values()) worker.resetIdleTimer();
+      this.#resetWarmRunnerIdleTimer();
     }
   }
 
@@ -1701,6 +1761,7 @@ export class LocalMcpGateway {
     this.server = null;
     this.listening = false;
     this.boundPort = null;
+    await this.#dropWarmRunner();
     if (!srv) return;
     await new Promise((resolve) => {
       try {
@@ -1720,7 +1781,10 @@ export class LocalMcpGateway {
   }
 
   async sleepAll() {
-    await Promise.all([...this.workers.values()].map((w) => w.sleep().catch(() => {})));
+    await Promise.all([
+      ...[...this.workers.values()].map((w) => w.sleep().catch(() => {})),
+      this.#dropWarmRunner().catch(() => {}),
+    ]);
   }
 
   async probeUpstreamTools(serverId, { force = false, sleepAfterProbe = false } = {}) {
@@ -1772,6 +1836,7 @@ export class LocalMcpGateway {
         }
       }
 
+      const prevTools = Array.isArray(this.catalog[serverId]?.tools) ? this.catalog[serverId].tools : null;
       const entry = {
         transportSig: sig,
         tools: allTools,
@@ -1780,8 +1845,12 @@ export class LocalMcpGateway {
       if (this.disposed || !this.listening || this.workers.get(serverId) !== worker || worker.transportSig !== sig) {
         throw new Error("Upstream configuration changed during probe");
       }
+      if (!this.hostedServers.some((s) => s.id === serverId)) return entry;
       this.catalog = { ...this.catalog, [serverId]: entry };
       await this.#persistCatalog();
+      if (prevTools && !isDeepStrictEqual(prevTools, allTools)) {
+        this.#notifyToolsListChanged();
+      }
       this.onChange?.();
       return entry;
     })().finally(() => {
@@ -1854,6 +1923,8 @@ export class LocalMcpGateway {
       hostedCount: upstreams.length,
       hostedStdioCount,
       hostedRemoteCount,
+      codeSavedCharsTotal: this.codeSavedCharsTotal,
+      upstreamCharsTotal: this.upstreamCharsTotal,
       savedCharsTotal: this.savedCharsTotal,
       compressedCallCount: this.compressedCallCount,
       codeExecutionsCount: this.codeExecutionsCount,
@@ -1963,22 +2034,113 @@ export class LocalMcpGateway {
     return out.result;
   }
 
+  #notifyToolsListChanged() {
+    if (this.disposed || this.sseStreams.size === 0) return;
+    const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`;
+    for (const res of [...this.sseStreams]) {
+      try {
+        if (!res.destroyed && !res.writableEnded) res.write(payload);
+      } catch { /* ignore closed streams */ }
+    }
+  }
+
+  #isCatalogEntryExpired(cached) {
+    const probedMs = Date.parse(cached?.probedAt || "");
+    if (!Number.isFinite(probedMs)) return true;
+    return Date.now() - probedMs >= this.catalogTtlMs;
+  }
+
+  async #detectStdioFileMtimeNewer(transport, probedAt) {
+    if (transport?.type !== "stdio") return false;
+    const probedMs = Date.parse(probedAt || "");
+    if (!Number.isFinite(probedMs) || probedMs <= 0) return false;
+    const candidates = [];
+    const cmd = typeof transport.command === "string" ? expandVscodeUserHome(transport.command.trim(), this.home) : "";
+    if (cmd && path.isAbsolute(cmd)) candidates.push(cmd);
+    if (Array.isArray(transport.args)) {
+      for (const rawArg of transport.args.slice(0, 6)) {
+        if (typeof rawArg !== "string") continue;
+        const arg = expandVscodeUserHome(rawArg.trim(), this.home);
+        if (!arg || arg.startsWith("-") || !path.isAbsolute(arg)) continue;
+        if (!candidates.includes(arg)) candidates.push(arg);
+        if (candidates.length >= 2) break;
+      }
+    }
+    for (const filePath of candidates) {
+      try {
+        const info = await stat(filePath);
+        if (info.isFile() && info.mtimeMs > probedMs + 500) return true;
+      } catch { /* ignore missing/inaccessible paths */ }
+    }
+    return false;
+  }
+
+  #scheduleBackgroundCatalogRefresh(serverId, { sleepAfterProbe = true } = {}) {
+    if (this.disposed || !this.listening || !this.workers.has(serverId)) return;
+    if (this.probeInFlight.has(serverId)) return;
+    void this.probeUpstreamTools(serverId, { force: true, sleepAfterProbe }).catch(() => {});
+  }
+
+  #maybeAutoHealCatalogFromCallError(serverId, errOrResult) {
+    if (!serverId || this.disposed || !this.listening || !this.workers.has(serverId)) return false;
+    let shouldHeal = false;
+    if (errOrResult && typeof errOrResult === "object") {
+      const rpcCode = errOrResult.rpcError?.code ?? errOrResult.code;
+      if (rpcCode === -32601 || rpcCode === -32602) {
+        shouldHeal = true;
+      } else if (errOrResult.isError === true) {
+        const text = Array.isArray(errOrResult.content)
+          ? errOrResult.content.map((b) => (b?.type === "text" ? String(b.text || "") : "")).join("\n")
+          : "";
+        if (CATALOG_HEAL_ERR_RE.test(text)) shouldHeal = true;
+      } else {
+        const msg = String(errOrResult.rpcError?.message || errOrResult.message || "");
+        if (CATALOG_HEAL_ERR_RE.test(msg)) shouldHeal = true;
+      }
+    }
+    if (!shouldHeal) return false;
+    const now = Date.now();
+    const lastAt = this.catalogErrorRefreshAt.get(serverId) || 0;
+    if (this.catalogErrorRefreshCooldownMs > 0 && now - lastAt < this.catalogErrorRefreshCooldownMs) {
+      return false;
+    }
+    this.catalogErrorRefreshAt.set(serverId, now);
+    this.#scheduleBackgroundCatalogRefresh(serverId, { sleepAfterProbe: false });
+    return true;
+  }
+
   async #ensureCatalogForServers(scopeServers, signal = null) {
     if (signal?.aborted) throw requestCancelledError();
-    const missing = scopeServers.filter((s) => {
+    const syncRefresh = [];
+    const backgroundRefresh = [];
+    for (const s of scopeServers) {
       const sig = transportSignature(s.transport);
       const cached = this.catalog[s.id];
-      return !cached || cached.transportSig !== sig || !Array.isArray(cached.tools);
-    });
-    if (missing.length === 0) return;
+      const hasValidCache = Boolean(cached && cached.transportSig === sig && Array.isArray(cached.tools));
+      if (!hasValidCache) {
+        syncRefresh.push({ server: s, force: false, sleepAfterProbe: false });
+        continue;
+      }
+      if (await this.#detectStdioFileMtimeNewer(s.transport, cached.probedAt)) {
+        syncRefresh.push({ server: s, force: true, sleepAfterProbe: true });
+        continue;
+      }
+      if (this.#isCatalogEntryExpired(cached)) {
+        backgroundRefresh.push(s.id);
+      }
+    }
+    for (const serverId of backgroundRefresh) {
+      this.#scheduleBackgroundCatalogRefresh(serverId, { sleepAfterProbe: true });
+    }
+    if (syncRefresh.length === 0) return;
     let cursor = 0;
-    const concurrency = Math.min(MAX_CONCURRENT_PROBES, missing.length);
+    const concurrency = Math.min(MAX_CONCURRENT_PROBES, syncRefresh.length);
     await Promise.all(
       Array.from({ length: concurrency }, async () => {
-        while (!signal?.aborted && cursor < missing.length) {
-          const s = missing[cursor++];
+        while (!signal?.aborted && cursor < syncRefresh.length) {
+          const { server: s, force, sleepAfterProbe } = syncRefresh[cursor++];
           try {
-            await waitWithSignal(this.probeUpstreamTools(s.id, { force: false, sleepAfterProbe: false }), signal);
+            await waitWithSignal(this.probeUpstreamTools(s.id, { force, sleepAfterProbe }), signal);
           } catch {
             // Keep listing healthy upstreams
           }
@@ -2020,6 +2182,10 @@ export class LocalMcpGateway {
           "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. " +
           (readOnly ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. " : "") +
           "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
+          "Filter and aggregate first; return only needed fields. Use await mapLimit(items, concurrency, fn) for independent reads. " +
+          (this.#isOverflowReaderEnabled()
+            ? "Reuse saved output via await readOverflow(id, {query, offset, limit}); check .isError and read .json.content (slice) or .json.matches (search) instead of raw .text. "
+            : "") +
           "Check isError, await every call, and return only a concise summary. Approval covers the entire code block, not each nested tool. " +
           "Execution diagnostics are returned in structuredContent.execution. Cancellation is best effort; never replay writes with unknown outcomes automatically.",
         inputSchema: {
@@ -2165,6 +2331,103 @@ export class LocalMcpGateway {
     };
   }
 
+  #spawnRunner() {
+    const minimalEnv = {};
+    for (const key of ["SystemRoot", "PATH", "Path", "TEMP", "TMP", "LANG", "LC_ALL"]) {
+      if (process.env[key] !== undefined) minimalEnv[key] = process.env[key];
+    }
+
+    const child = spawn(
+      process.execPath,
+      buildCodeRunnerNodeArgs(CODE_MODE_RUNNER_PATH),
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        detached: process.platform !== "win32",
+        env: minimalEnv,
+      },
+    );
+    child.stdin.on("error", () => {}); // EPIPE on cancellation
+    return child;
+  }
+
+  #clearWarmRunnerIdleTimer() {
+    if (this.warmRunnerIdleTimer) {
+      clearTimeout(this.warmRunnerIdleTimer);
+      this.warmRunnerIdleTimer = null;
+    }
+  }
+
+  #getWarmRunnerIdleMs() {
+    if (Number.isFinite(this.warmRunnerIdleMs) && this.warmRunnerIdleMs > 0) {
+      return Math.max(50, Math.round(this.warmRunnerIdleMs));
+    }
+    const idleSec = Number(this.config.idleSleepSeconds);
+    if (Number.isFinite(idleSec) && idleSec > 0) {
+      return Math.min(Math.max(10_000, idleSec * 1000), 120_000);
+    }
+    return 120_000;
+  }
+
+  #resetWarmRunnerIdleTimer() {
+    this.#clearWarmRunnerIdleTimer();
+    if (!this.warmRunner) return;
+    const child = this.warmRunner;
+    this.warmRunnerIdleTimer = setTimeout(() => {
+      if (this.warmRunner === child) {
+        void this.#dropWarmRunner();
+      }
+    }, this.#getWarmRunnerIdleMs());
+    this.warmRunnerIdleTimer.unref?.();
+  }
+
+  #prewarm() {
+    if (this.warmRunner || this.disposed || !this.listening || !this.isCodeModeEnabled()) return;
+    try {
+      const child = this.#spawnRunner();
+      this.warmRunner = child;
+      const forget = () => {
+        if (this.warmRunner === child) {
+          this.warmRunner = null;
+          this.#clearWarmRunnerIdleTimer();
+        }
+      };
+      child.once("error", forget);
+      child.once("exit", forget);
+      child.unref();
+      for (const pipe of child.stdio) pipe?.unref?.();
+      this.#resetWarmRunnerIdleTimer();
+    } catch { /* Opportunistic only; cold start remains available. */ }
+  }
+
+  async #dropWarmRunner() {
+    this.#clearWarmRunnerIdleTimer();
+    const child = this.warmRunner;
+    this.warmRunner = null;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.ref();
+      child.stdin?.end();
+    } catch { /* ignore */ }
+    await new Promise((resolve) => {
+      let done = false;
+      const settle = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(settle, 1500);
+      fallbackTimer.unref?.();
+      child.once("close", settle);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        settle();
+      }
+    });
+  }
+
   async #runCodeModeScript(scopeServers, args = {}, targetId = "", signal = null) {
     const code = typeof args?.code === "string" ? args.code : "";
     if (!code.trim()) {
@@ -2219,25 +2482,16 @@ export class LocalMcpGateway {
     }
 
     this.codeExecutionsCount++;
-    const minimalEnv = {};
-    for (const key of ["SystemRoot", "PATH", "Path", "TEMP", "TMP", "LANG", "LC_ALL"]) {
-      if (process.env[key] !== undefined) minimalEnv[key] = process.env[key];
-    }
-
-    const child = spawn(
-      process.execPath,
-      buildCodeRunnerNodeArgs(CODE_MODE_RUNNER_PATH),
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        detached: process.platform !== "win32",
-        env: minimalEnv,
-      },
-    );
+    this.#clearWarmRunnerIdleTimer();
+    const child = this.warmRunner || this.#spawnRunner();
+    this.warmRunner = null;
+    child.ref();
+    for (const pipe of child.stdio) pipe?.ref?.();
     this.activeCodeRunners.add(child);
     const runAbort = new AbortController();
     this.codeRunControllers.add(runAbort);
 
+    let upstreamChars = 0;
     let toolCallsUsed = 0;
     const calls = [];
     const stdoutDecoder = new StringDecoder("utf8");
@@ -2281,7 +2535,14 @@ export class LocalMcpGateway {
             content: [...(mcpResult.content || []), { type: "text", text: "Earlier upstream operations may already have taken effect. Check execution diagnostics and the original operation before retrying any write." }],
           };
         }
+        // Measure MCP payloads before Layer 2 compression, excluding diagnostics.
+        const returnedChars = JSON.stringify(mcpResult).length;
+        const codeSavedChars = status === "completed" && !diagnostics.outputTruncated && !diagnostics.logsTruncated
+          ? Math.max(0, upstreamChars - returnedChars) : 0;
+        this.upstreamCharsTotal += upstreamChars;
+        this.codeSavedCharsTotal += codeSavedChars;
         const execution = {
+          upstreamChars, returnedChars, codeSavedChars,
           id: executionId,
           status,
           durationMs: Date.now() - startedAt,
@@ -2293,11 +2554,24 @@ export class LocalMcpGateway {
         this.lastCodeExecution = execution;
         mcpResult = { ...mcpResult, structuredContent: { execution } };
         runAbort.abort();
-        // Keep the global slot occupied until the runner has actually exited.
+        // Keep the global slot occupied until the runner has actually exited,
+        // then prewarm the next pristine runner so idle timeout starts post-run.
         void killProcessTree(child)
-          .finally(() => this.activeCodeRunners.delete(child))
+          .finally(() => {
+            this.activeCodeRunners.delete(child);
+            this.#prewarm();
+          })
           .then(() => this.#applyOutputCompression(mcpResult, { serverSlug: "mcp-code", toolName: "code_execute", targetId }))
-          .then(resolve, () => resolve(mcpResult));
+          .catch(() => mcpResult)
+          .then((result) => {
+            // Track the actual outgoing payload separately from Layer 1.
+            const { structuredContent, ...payload } = result;
+            execution.finalReturnedChars = JSON.stringify(payload).length;
+            if (structuredContent?.execution) {
+              structuredContent.execution.finalReturnedChars = execution.finalReturnedChars;
+            }
+            resolve(result);
+          });
       };
 
       const onRunAbort = () => finish({ isError: true, content: [{ type: "text", text: requestCancelledError().message }] }, "cancelled");
@@ -2329,12 +2603,25 @@ export class LocalMcpGateway {
         let call;
         try {
           assertScope();
-          if (msg.op !== "listTools" && msg.op !== "callTool") throw new Error(`Unsupported op: ${msg.op}`);
+          if (msg.op !== "readOverflow" && msg.op !== "listTools" && msg.op !== "callTool") throw new Error(`Unsupported op: ${msg.op}`);
           if (++toolCallsUsed > MAX_CODE_MODE_CALLS) {
             throw new Error(`Exceeded maximum ${MAX_CODE_MODE_CALLS} MCP calls per code_execute run`);
           }
           call = { id: msg.id, operation: msg.op, server: String(msg.server || ""), tool: String(msg.tool || ""), status: "pending", startedAt: Date.now(), dispatched: false };
           calls.push(call);
+          if (msg.op === "readOverflow") {
+            if (!this.#isOverflowReaderEnabled()) throw new Error("Overflow reader disabled");
+            const raw = await readOverflowOutput(this.overflowDir, {
+              id: msg.fileId, query: msg.query, offset: msg.offset, limit: msg.limit,
+              requestTargetId: targetId, strictScope: true,
+            });
+            assertScope();
+            if (!this.#isOverflowReaderEnabled()) throw new Error("Overflow reader disabled");
+            call.status = raw.isError ? "tool_error" : "completed";
+            call.durationMs = Date.now() - call.startedAt;
+            sendToRunner({ type: "rpc-result", id: msg.id, ok: true, result: this.#normalizeMcpResultForCode(raw) });
+            return;
+          }
           if (msg.op === "listTools") {
             const currentScope = this.#resolveScopeServers("code", targetId).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
             const searchArgs = {
@@ -2390,20 +2677,28 @@ export class LocalMcpGateway {
                 return;
               }
             }
-            const rawRes = await worker.request(
-              "tools/call",
-              {
-                name: toolName,
-                arguments: msg.arguments,
-              },
-              {
-                countCall: true,
-                timeoutMs: Math.min(Math.max(1, timeoutMs - (Date.now() - startedAt)) + 250, DEFAULT_CALL_TIMEOUT_MS),
-                signal: runAbort.signal,
-                beforeDispatch: () => { assertScope(targetSrv); call.dispatched = true; },
-              },
-            );
+            let rawRes;
+            try {
+              rawRes = await worker.request(
+                "tools/call",
+                {
+                  name: toolName,
+                  arguments: msg.arguments,
+                },
+                {
+                  countCall: true,
+                  timeoutMs: Math.min(Math.max(1, timeoutMs - (Date.now() - startedAt)) + 250, DEFAULT_CALL_TIMEOUT_MS),
+                  signal: runAbort.signal,
+                  beforeDispatch: () => { assertScope(targetSrv); call.dispatched = true; },
+                },
+              );
+            } catch (err) {
+              this.#maybeAutoHealCatalogFromCallError(targetSrv.id, err);
+              throw err;
+            }
             if (finished) return;
+            if (rawRes?.isError) this.#maybeAutoHealCatalogFromCallError(targetSrv.id, rawRes);
+            upstreamChars += JSON.stringify(rawRes ?? null).length;
             call.status = rawRes?.isError ? "tool_error" : "completed";
             call.durationMs = Date.now() - call.startedAt;
             sendToRunner({
@@ -2716,11 +3011,18 @@ export class LocalMcpGateway {
       };
     }
     const toolArgs = args?.arguments && typeof args.arguments === "object" ? args.arguments : {};
-    const rawResult = await worker.request(
-      "tools/call",
-      { name: resolved.toolName, arguments: toolArgs },
-      { countCall: true },
-    );
+    let rawResult;
+    try {
+      rawResult = await worker.request(
+        "tools/call",
+        { name: resolved.toolName, arguments: toolArgs },
+        { countCall: true },
+      );
+    } catch (err) {
+      this.#maybeAutoHealCatalogFromCallError(resolved.server.id, err);
+      throw err;
+    }
+    if (rawResult?.isError) this.#maybeAutoHealCatalogFromCallError(resolved.server.id, rawResult);
     return this.#applyOutputCompression(rawResult, {
       serverSlug: resolved.slug,
       toolName: resolved.toolName,
@@ -2991,6 +3293,7 @@ export class LocalMcpGateway {
           },
           { countCall: true },
         );
+        if (rawResult?.isError) this.#maybeAutoHealCatalogFromCallError(targetServerId, rawResult);
         const serverSlug = this.slugByServerId.get(targetServerId) || "mcp";
         const { tools: exposedForReader } = this.#buildExposedToolsForScope(scopeServers, isUnified);
         const readerToolName = exposedForReader.some((t) => t.name === "hub_read_overflow")
@@ -3004,6 +3307,7 @@ export class LocalMcpGateway {
         });
         return { response: isNotification ? null : { jsonrpc: "2.0", id, result } };
       } catch (err) {
+        this.#maybeAutoHealCatalogFromCallError(targetServerId, err);
         if (err?.rpcError) {
           return { response: isNotification ? null : { jsonrpc: "2.0", id, error: err.rpcError } };
         }
@@ -3110,6 +3414,10 @@ export class LocalMcpGateway {
         return sendJson(200, {
           ok: true,
           toolCount: entry.tools.length,
+          tools: entry.tools.map((tool) => ({
+            name: String(tool?.name || ""),
+            description: String(tool?.description || ""),
+          })),
           probedAt: entry.probedAt,
           runtime: await this.getRuntimeSnapshot({ includeMemory: true }),
         });
@@ -3158,6 +3466,8 @@ export class LocalMcpGateway {
           hostedCount: this.hostedServers.length,
           activeProcesses,
           codeModeActive: this.isCodeModeEnabled(),
+          codeSavedCharsTotal: this.codeSavedCharsTotal,
+          upstreamCharsTotal: this.upstreamCharsTotal,
           savedCharsTotal: this.savedCharsTotal,
           compressedCallCount: this.compressedCallCount,
           codeExecutionsCount: this.codeExecutionsCount,

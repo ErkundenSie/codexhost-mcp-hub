@@ -32,6 +32,7 @@ export async function mount(root, api) {
     selectedTargetId: null,
     selectedServerIds: new Set(),
     openMoreId: null,
+    openDropdownId: null,
     showUninstalledTargets: true,
     editingTargetPathId: null,
     editingTargetPathDraft: null,
@@ -77,14 +78,20 @@ export async function mount(root, api) {
   });
   root.replaceChildren(rootEl);
 
-  // Close overflow menu when clicking outside
+  // Close overflow menu or custom dropdown when clicking outside
   rootEl.addEventListener(
     "click",
     (e) => {
+      let changed = false;
       if (state.openMoreId && !e.target.closest?.(".mh-more-wrap")) {
         state.openMoreId = null;
-        render();
+        changed = true;
       }
+      if (state.openDropdownId && !e.target.closest?.(".mh-dd-wrap")) {
+        state.openDropdownId = null;
+        changed = true;
+      }
+      if (changed) render();
     },
     { signal: api.signal },
   );
@@ -106,7 +113,10 @@ export async function mount(root, api) {
         return;
       }
       if (e.isComposing || e.key !== "Escape") return;
-      if (state.modal && !state.syncing && !state.modal.busy) {
+      if (state.openDropdownId) {
+        state.openDropdownId = null;
+        render();
+      } else if (state.modal && !state.syncing && !state.modal.busy) {
         state.modal = null;
         render();
       } else if (state.gatewayConfigOpen && !state.gatewayConfigBusy && !state.gatewayBusy) {
@@ -588,6 +598,15 @@ export async function mount(root, api) {
       pending = Promise.resolve().then(async () => {
         try {
           state.probes[server.id] = await api.backend.invoke("servers/probe", { id: server.id });
+          if (state.probes[server.id]?.viaGateway && !disposed && !api.signal.aborted) {
+            void api.backend.invoke("gateway/runtime", { includeMemory: false })
+              .then((rt) => {
+                if (disposed || api.signal.aborted || !rt) return;
+                state.gatewayRuntime = rt;
+                render();
+              })
+              .catch(() => {});
+          }
         } catch (err) {
           state.probes[server.id] = {
             ok: false,
@@ -1214,6 +1233,12 @@ export async function mount(root, api) {
 
     // A service can disappear in a probe response while its drawer is open.
     if (drawer && !bodyContent.querySelector('[role="dialog"]')) drawer = null;
+    // Re-renders replace the drawer DOM too. Only animate an actual open/switch,
+    // not dropdown, draft, copy-feedback or search updates inside the same drawer.
+    if (drawer && drawer !== prevDrawer) {
+      const layer = bodyContent.querySelector(".mh-gw-drawer-backdrop");
+      if (layer) layer.className += " is-entering";
+    }
     const shell = el("div", { className: "mh-shell" }, [
       renderHeader(),
       renderTabs(),
@@ -1327,6 +1352,10 @@ export async function mount(root, api) {
       clearTimeout(state._gwCopiedTimer);
       state._gwCopiedTimer = null;
     }
+    if (state._copiedPathTimer) {
+      clearTimeout(state._copiedPathTimer);
+      state._copiedPathTimer = null;
+    }
     clearInterval(pollTimer);
   }, { once: true });
 
@@ -1339,6 +1368,10 @@ export async function mount(root, api) {
     if (state._gwCopiedTimer) {
       clearTimeout(state._gwCopiedTimer);
       state._gwCopiedTimer = null;
+    }
+    if (state._copiedPathTimer) {
+      clearTimeout(state._copiedPathTimer);
+      state._copiedPathTimer = null;
     }
     clearInterval(pollTimer);
     clearToastTimers();

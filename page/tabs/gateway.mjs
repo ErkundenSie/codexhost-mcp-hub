@@ -12,7 +12,7 @@
  */
 
 import { buildDaemonLaunchCommand } from "../../shared/gateway-command.mjs";
-import { acceptOverview, el, formatDate, icon } from "../dom.mjs";
+import { acceptOverview, el, formatDate, formatTransportPreview, icon, selectDropdown } from "../dom.mjs";
 import { isGatewayHostableServer, isValidGatewayPort } from "../../shared/models.mjs";
 
 const AVATAR_TONES = ["av-indigo", "av-teal", "av-amber", "av-violet"];
@@ -164,6 +164,8 @@ export function renderGatewayTab(ctx) {
       hostedCount: 0,
       hostedStdioCount: 0,
       hostedRemoteCount: 0,
+      codeSavedCharsTotal: 0,
+      upstreamCharsTotal: 0,
       savedCharsTotal: 0,
       compressedCallCount: 0,
       codeExecutionsCount: 0,
@@ -212,7 +214,7 @@ export function renderGatewayTab(ctx) {
   const applyErrors = gw.connectionErrors || state.gatewayApply?.results?.filter((entry) => entry.status === "error") || [];
   const gatewayConflicts = (state.overview?.diffs || []).filter((diff) => diff.gatewayConflict);
   const probingIds = state.gatewayProbingIds || new Set();
-  const activeFilter = state.gatewayFilter || "all";
+  const activeFilter = state.gatewayFilter === "sleeping" ? "ready" : (state.gatewayFilter || "all");
 
   function openDrawer() {
     state.gatewayToolsServerId = null;
@@ -450,39 +452,25 @@ export function renderGatewayTab(ctx) {
       statusClass = "st-direct";
       statusLabel = t("gatewayStateDirectShort");
     } else if (!isLive) {
-      bucket = "direct";
-      statusClass = hasListenError ? "st-danger" : "st-warn";
-      statusLabel = t(hasListenError ? "gatewayStateError" : "gatewayWaiting");
-    } else if (probing) {
+      bucket = hasListenError ? "error" : "direct";
+      statusClass = hasListenError ? "st-danger" : "st-direct";
+      statusLabel = t(hasListenError ? "gatewayStateError" : "gatewayStateDirectShort");
+    } else if (probing || (!isRemote && rawStatus === "starting")) {
       bucket = "running";
       statusClass = "st-probing";
-      statusLabel = t("gatewayProbing");
-    } else if (isRemote) {
-      if (rawStatus === "error") {
-        bucket = "error";
-        statusClass = "st-danger";
-        statusLabel = t("gatewayStateError");
-      } else {
-        bucket = "running";
-        statusClass = "st-running";
-        statusLabel = t("gatewayStateProxyReady");
-      }
-    } else if (rawStatus === "running") {
-      bucket = "running";
-      statusClass = "st-running";
-      statusLabel = t("gatewayStateRunning");
-    } else if (rawStatus === "starting") {
-      bucket = "running";
-      statusClass = "st-warn";
-      statusLabel = t("gatewayStateStarting");
+      statusLabel = t("gatewayStateConnecting");
     } else if (rawStatus === "error") {
       bucket = "error";
       statusClass = "st-danger";
       statusLabel = t("gatewayStateError");
+    } else if (!isRemote && rawStatus === "running") {
+      bucket = "running";
+      statusClass = "st-running";
+      statusLabel = t("gatewayStateRunning");
     } else {
-      bucket = "sleeping";
-      statusClass = "st-sleeping";
-      statusLabel = t("gatewayStateSleepingShort");
+      bucket = "ready";
+      statusClass = "st-ready";
+      statusLabel = t("gatewayStateReady");
     }
 
     return {
@@ -502,7 +490,7 @@ export function renderGatewayTab(ctx) {
   });
 
   const liveStdioCount = classifiedRows.filter((r) => !r.isRemote && r.bucket === "running").length;
-  const totalSleepingStdioCount = classifiedRows.filter((r) => !r.isRemote && r.bucket === "sleeping").length;
+  const totalSleepingStdioCount = classifiedRows.filter((r) => !r.isRemote && r.bucket === "ready").length;
   const probingCount = classifiedRows.filter((r) => r.probing).length;
   const runningOnlyCount = classifiedRows.filter((r) => !r.isRemote && r.activeHosted && !r.probing && r.rawStatus === "running").length;
 
@@ -520,15 +508,15 @@ export function renderGatewayTab(ctx) {
   });
 
   const liveFilterCount = baseFilteredRows.filter((r) => r.bucket === "running").length;
-  const sleepFilterCount = baseFilteredRows.filter((r) => r.bucket === "sleeping").length;
+  const readyFilterCount = baseFilteredRows.filter((r) => r.bucket === "ready").length;
   const errorFilterCount = baseFilteredRows.filter((r) => r.bucket === "error").length;
   // Unhosted means no effective hosting, not merely an offline/error runtime.
   const unhostedRows = baseFilteredRows.filter((r) => !r.hosted || !gw.enabled || !r.server.enabled);
   const filteredRows =
     activeFilter === "running"
       ? baseFilteredRows.filter((r) => r.bucket === "running")
-      : activeFilter === "sleeping"
-        ? baseFilteredRows.filter((r) => r.bucket === "sleeping")
+      : activeFilter === "ready"
+        ? baseFilteredRows.filter((r) => r.bucket === "ready")
         : activeFilter === "error"
           ? baseFilteredRows.filter((r) => r.bucket === "error")
           : activeFilter === "unhosted"
@@ -588,36 +576,88 @@ export function renderGatewayTab(ctx) {
 
   const activeProcessCount = isLive ? Math.max(runtime.activeProcesses ?? 0, liveStdioCount) : 0;
   const telemetryStdioHostedCount = isLive ? (runtime.hostedStdioCount ?? effectiveHostedStdioCount) : effectiveHostedStdioCount;
-  const telemetryRemoteHostedCount = isLive ? (runtime.hostedRemoteCount ?? effectiveHostedRemoteCount) : effectiveHostedRemoteCount;
-  let activeSubText = t("gatewayInactive");
-  if (!featureDisabled && gw.enabled) {
-    if (!isLive) {
-      activeSubText = t(hasListenError ? "gatewayStateError" : "gatewayWaiting");
-    } else if (probingCount > 0) {
-      activeSubText = t("gatewayMetricActiveSplit", { running: runningOnlyCount, probing: probingCount });
-    } else if (telemetryStdioHostedCount === 0 && telemetryRemoteHostedCount > 0) {
-      activeSubText = t("gatewayMetricRemoteProxies", { n: telemetryRemoteHostedCount });
-    } else if (telemetryStdioHostedCount === 0) {
-      activeSubText = t("gatewayMetricActiveNone");
-    } else if (totalSleepingStdioCount > 0) {
-      activeSubText = t("gatewayMetricActiveRest", { n: totalSleepingStdioCount });
-    } else if (activeProcessCount > 0) {
-      activeSubText = t("gatewayMetricActiveAllLive");
-    } else {
-      activeSubText = t("gatewayMetricActiveNone");
-    }
-    if (isLive && telemetryStdioHostedCount > 0 && telemetryRemoteHostedCount > 0 && probingCount === 0) {
-      activeSubText = `${activeSubText} · ${t("gatewayMetricRemoteProxies", { n: telemetryRemoteHostedCount })}`;
-    }
+
+  // Metric 1: Mode & Endpoint
+  const modeDisplayName = t(
+    routingMode === "code"
+      ? "gatewayModeCodeTitle"
+      : routingMode === "unified"
+        ? "gatewayModeUnifiedTitle"
+        : "gatewayModePerServerTitle",
+  );
+  const endpointShortDisplay =
+    routingMode === "code"
+      ? `127.0.0.1:${port}/mcp/code`
+      : routingMode === "unified"
+        ? `127.0.0.1:${port}/mcp`
+        : `127.0.0.1:${port}/mcp/*`;
+  const addrCopyValue = routingMode === "code" ? codeUrl : routingMode === "unified" ? unifiedUrl : `http://127.0.0.1:${port}`;
+  const addrCopied = state.gatewayCopiedId === "__addr__";
+
+  // Metric 2: Saved Tokens (Layer 1 Code Mode filter + Layer 2 output compression)
+  const codeUpstreamChars = isLive ? (Number(runtime.upstreamCharsTotal ?? 0) || 0) : 0;
+  const codeSavedChars = isLive ? (Number(runtime.codeSavedCharsTotal ?? 0) || 0) : 0;
+  const compressedSavedChars = isLive ? (Number(runtime.savedCharsTotal ?? 0) || 0) : 0;
+  const totalSavedChars = codeSavedChars + compressedSavedChars;
+  const codeSavedTokens = codeSavedChars > 0 ? Math.max(1, Math.round(codeSavedChars / 4)) : 0;
+  const compressedSavedTokens = compressedSavedChars > 0 ? Math.max(1, Math.round(compressedSavedChars / 4)) : 0;
+  const totalSavedTokens = totalSavedChars > 0 ? Math.max(1, Math.round(totalSavedChars / 4)) : 0;
+  const codeSavedPct = codeUpstreamChars > 0 ? Math.min(100, Math.round((codeSavedChars / codeUpstreamChars) * 100)) : 0;
+  const savedNumText = totalSavedTokens > 0 ? `~${formatCompactChars(totalSavedTokens)}` : "0";
+  let savedSubText;
+  const showCompressHintLink = totalSavedTokens === 0 && (Number(gw.outputMaxChars) || 0) === 0;
+  if (codeSavedTokens > 0 && compressedSavedTokens > 0) {
+    savedSubText = t("gatewayMetricSavedSplit", {
+      code: formatCompactChars(codeSavedTokens),
+      compress: formatCompactChars(compressedSavedTokens),
+    });
+  } else if (codeSavedTokens > 0) {
+    savedSubText = t("gatewayMetricSavedCode", {
+      chars: formatCompactChars(codeSavedChars),
+      pct: codeSavedPct,
+    });
+  } else if (compressedSavedChars > 0) {
+    savedSubText = t("gatewayMetricSavedSub", {
+      chars: formatCompactChars(compressedSavedChars),
+      tokens: formatCompactChars(compressedSavedTokens),
+    });
+  } else if ((Number(gw.outputMaxChars) || 0) > 0) {
+    savedSubText = t("gatewayMetricCompressOn", {
+      limit: `${Math.round(Number(gw.outputMaxChars) / 1000)}K`,
+    });
+  } else {
+    savedSubText = t("gatewayMetricCompressOff");
   }
 
-  const savedCharsTotal = Number(runtime.savedCharsTotal ?? 0) || 0;
-  const memSubText =
-    isLive && savedCharsTotal > 0
-      ? t("gatewayMetricSavedSub", { chars: formatCompactChars(savedCharsTotal) })
-      : t("gatewayMetricMemSub");
-  const addrCopyValue = routingMode === "code" ? codeUrl : routingMode === "unified" ? unifiedUrl : `127.0.0.1:${port}`;
-  const addrCopied = state.gatewayCopiedId === "__addr__";
+  // Metric 3: Connected AIs & Call Activity
+  const managedTargets = (state.overview?.targets ?? []).filter((tg) => tg.enabled);
+  const hostedActiveServers = hostableServers.filter((s) => hostedSet.has(s.id) && s.enabled);
+  const connectedAiCount =
+    gw.enabled && hostedActiveServers.length > 0
+      ? managedTargets.filter((tg) =>
+          hostedActiveServers.some((s) => s.targetStatuses?.[tg.id] === "synced" || (s.targets ?? []).includes(tg.id)),
+        ).length
+      : 0;
+  const totalCallCount = isLive
+    ? (runtime.upstreams ?? []).reduce((sum, u) => sum + (Number(u?.callCount) || 0), 0)
+    : 0;
+  const totalCachedTools = hostableServers.reduce((sum, s) => {
+    if (!hostedSet.has(s.id) || !s.enabled) return sum;
+    const count = runtimeById.get(s.id)?.cachedToolCount;
+    return sum + (typeof count === "number" && count > 0 ? count : 0);
+  }, 0);
+  const reuseMainText = t("gatewayMetricReuseVal", { count: connectedAiCount });
+  const reuseSubText = totalCachedTools > 0
+    ? t("gatewayMetricReuseSubTools", { calls: totalCallCount, tools: totalCachedTools })
+    : t("gatewayMetricReuseSub", { calls: totalCallCount });
+
+  // Metric 4: Processes, Memory & Policy
+  const memText = formatMb(isLive ? (runtime.upstreamsMemoryBytes ?? 0) : 0);
+  const resourceMainText = t("gatewayMetricResourceVal", {
+    active: activeProcessCount,
+    total: telemetryStdioHostedCount,
+    mem: memText,
+  });
   const policyText = `${t(activeRuntimeKind === "daemon" ? "gatewayPolicyDaemonShort" : "gatewayPolicyBuiltinShort")} · ${formatPolicySleepShort(gw.idleSleepSeconds ?? 900, t)}`;
 
   const heroCard = el("section", { className: "mh-as-card mh-gw-hero-card" }, [
@@ -631,7 +671,7 @@ export function renderGatewayTab(ctx) {
             el("h3", { className: "mh-gw-hero-title", text: t("gatewayTitle") }),
             el("span", { className: `mh-gw-status-pill ${heroStatusClass}`, title: heroTitle }, [
               el("span", { className: "mh-gw-dot", "aria-hidden": "true" }),
-              el("span", { text: heroStatusText }),
+              el("span", { className: "mh-gw-status-label", text: heroStatusText }),
             ]),
           ]),
           el("p", { className: "mh-gw-hero-desc", text: t("gatewayHeroDesc") }),
@@ -689,36 +729,11 @@ export function renderGatewayTab(ctx) {
       el("div", { className: "mh-gw-metric" }, [
         el("div", { className: "mh-gw-metric-left" }, [
           el("span", { className: "mh-gw-metric-label" }, [
-            icon("cpu", 14),
-            el("span", { text: t("gatewayMetricActiveLabel") }),
-          ]),
-          el("div", { className: "mh-gw-metric-val-row" }, [
-            el("span", { className: "mh-gw-metric-val", text: `${activeProcessCount} / ${telemetryStdioHostedCount}` }),
-            el("span", { className: "mh-gw-metric-sub", text: activeSubText }),
-          ]),
-        ]),
-      ]),
-      el("div", { className: "mh-gw-metric" }, [
-        el("div", { className: "mh-gw-metric-left" }, [
-          el("span", { className: "mh-gw-metric-label" }, [
-            icon("gauge", 14),
-            el("span", { text: t("gatewayMetricMemLabel") }),
-          ]),
-          el("div", { className: "mh-gw-metric-val-row" }, [
-            el("span", { className: "mh-gw-metric-val", text: formatMb(isLive ? (runtime.upstreamsMemoryBytes ?? 0) : 0) }),
-            el("span", { className: "mh-gw-metric-sub", text: memSubText }),
-          ]),
-        ]),
-      ]),
-      el("div", { className: "mh-gw-metric" }, [
-        el("div", { className: "mh-gw-metric-left" }, [
-          el("span", { className: "mh-gw-metric-label" }, [
             icon("radio", 14),
-            el("span", { text: t("gatewayMetricAddrLabel") }),
+            el("span", { text: t("gatewayMetricModeLabel") }),
           ]),
-          el("div", { className: "mh-gw-metric-val-row" }, [
-            el("span", { className: "mh-gw-metric-val is-mono", title: addrCopyValue, text: `127.0.0.1:${port}` }),
-          ]),
+          el("span", { className: "mh-gw-metric-val", text: modeDisplayName }),
+          el("span", { className: "mh-gw-metric-sub is-mono", title: addrCopyValue, text: endpointShortDisplay }),
         ]),
         el(
           "button",
@@ -735,22 +750,50 @@ export function renderGatewayTab(ctx) {
       el("div", { className: "mh-gw-metric" }, [
         el("div", { className: "mh-gw-metric-left" }, [
           el("span", { className: "mh-gw-metric-label" }, [
-            icon("sliders", 14),
-            el("span", { text: t("gatewayMetricPolicyLabel") }),
+            icon("gauge", 14),
+            el("span", { text: t("gatewayMetricSavedLabel") }),
+            renderGatewayHelpTip(t("gatewayMetricSavedLabel"), t("gatewayMetricSavedTooltip"), "left"),
           ]),
-          el("div", { className: "mh-gw-metric-val-row" }, [
-            el("span", { className: "mh-gw-metric-val", text: policyText }),
+          el("span", { className: "mh-gw-metric-val-inline" }, [
+            el("span", {
+              className: `mh-gw-metric-val ${totalSavedTokens > 0 ? "is-accent-ok" : "is-zero"}`,
+              text: savedNumText,
+            }),
+            el("span", { className: "mh-gw-metric-unit", text: "tokens" }),
           ]),
+          showCompressHintLink
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-metric-sub is-warn-link",
+                  title: savedSubText,
+                  onClick: openDrawer,
+                },
+                [el("span", { text: savedSubText })],
+              )
+            : el("span", { className: "mh-gw-metric-sub", title: savedSubText, text: savedSubText }),
         ]),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mh-gw-link-btn",
-            onClick: openDrawer,
-          },
-          [el("span", { text: t("gatewayConfigLink") }), icon("chevron", 13)],
-        ),
+      ]),
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("server", 14),
+            el("span", { text: t("gatewayMetricReuseLabel") }),
+          ]),
+          el("span", { className: "mh-gw-metric-val", text: reuseMainText }),
+          el("span", { className: "mh-gw-metric-sub", title: reuseSubText, text: reuseSubText }),
+        ]),
+      ]),
+      el("div", { className: "mh-gw-metric" }, [
+        el("div", { className: "mh-gw-metric-left" }, [
+          el("span", { className: "mh-gw-metric-label" }, [
+            icon("cpu", 14),
+            el("span", { text: t("gatewayMetricResourceLabel") }),
+          ]),
+          el("span", { className: "mh-gw-metric-val", text: resourceMainText }),
+          el("span", { className: "mh-gw-metric-sub", title: policyText, text: policyText }),
+        ]),
       ]),
     ]),
   ]);
@@ -798,6 +841,14 @@ export function renderGatewayTab(ctx) {
   // =========================================================================
   // ZONE 2: Focused Hosted stdio Services Table
   // =========================================================================
+  if (!(state.gatewaySelectedIds instanceof Set)) {
+    state.gatewaySelectedIds = new Set();
+  }
+  const hostableIdSet = new Set(hostableServers.map((s) => s.id));
+  for (const id of [...state.gatewaySelectedIds]) {
+    if (!hostableIdSet.has(id)) state.gatewaySelectedIds.delete(id);
+  }
+
   const toggleHosted = (serverId) => {
     const next = new Set(gw.enabled ? hostedSet : []);
     if (gw.enabled && next.has(serverId)) next.delete(serverId);
@@ -805,24 +856,49 @@ export function renderGatewayTab(ctx) {
     void patchGateway({ enabled: true, hostedServerIds: [...next] });
   };
 
-  const hasRowFilter = activeProtocol !== "all" || Boolean(searchNeedle);
-  const batchScopeServers = hasRowFilter ? baseFilteredRows.map((r) => r.server) : hostableServers;
+  const selectedServers = hostableServers.filter((s) => state.gatewaySelectedIds.has(s.id));
+  const hasSelection = selectedServers.length > 0;
+  const visibleRowIds = filteredRows.map((r) => r.server.id);
+  const visibleSelectedCount = visibleRowIds.filter((id) => state.gatewaySelectedIds.has(id)).length;
+  const allVisibleSelected = visibleRowIds.length > 0 && visibleSelectedCount === visibleRowIds.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+  const toggleSelectAllVisible = (checked) => {
+    for (const id of visibleRowIds) {
+      if (checked) state.gatewaySelectedIds.add(id);
+      else state.gatewaySelectedIds.delete(id);
+    }
+    render();
+  };
+  const toggleSelectRow = (serverId, checked) => {
+    if (checked) state.gatewaySelectedIds.add(serverId);
+    else state.gatewaySelectedIds.delete(serverId);
+    render();
+  };
+
+  const hasRowFilter = activeProtocol !== "all" || Boolean(searchNeedle) || activeFilter !== "all";
+  const batchScopeServers = hasSelection
+    ? selectedServers
+    : hasRowFilter
+      ? filteredRows.map((r) => r.server)
+      : hostableServers;
   const batchHostedCount = batchScopeServers.filter((s) => hostedSet.has(s.id)).length;
   const selectAllHostable = () => {
     const next = new Set(gw.enabled ? hostedSet : []);
     for (const s of batchScopeServers) next.add(s.id);
+    if (hasSelection) state.gatewaySelectedIds.clear();
     void patchGateway({ enabled: true, hostedServerIds: [...next] });
   };
   const clearAllHostable = () => {
     const scopeIds = new Set(batchScopeServers.map((s) => s.id));
     const next = [...hostedSet].filter((id) => !scopeIds.has(id));
+    if (hasSelection) state.gatewaySelectedIds.clear();
     void patchGateway({ hostedServerIds: next });
   };
 
   const filterDefs = [
     ["all", t("gatewayFilterAll"), baseFilteredRows.length],
     ["running", t("gatewayFilterRunning"), liveFilterCount],
-    ["sleeping", t("gatewayFilterSleeping"), sleepFilterCount],
+    ["ready", t("gatewayFilterReady"), readyFilterCount],
     ...(errorFilterCount > 0 || activeFilter === "error" ? [["error", t("gatewayFilterError"), errorFilterCount]] : []),
     ["unhosted", t("gatewayFilterUnhosted"), unhostedRows.length],
   ];
@@ -860,53 +936,44 @@ export function renderGatewayTab(ctx) {
               const isError = rawStatus === "error";
               const slug = rt?.slug || s.gatewaySlug || s.name;
               const isCopied = state.gatewayCopiedId === s.id;
-              const endpointLabel =
-                routingMode === "per-server"
-                  ? `/mcp/${slug}`
-                  : routingMode === "code"
-                    ? `/mcp/code (mcp.${slug}.*)`
-                    : `/mcp (${slug}__*)`;
-              const endpointCopyUrl =
-                routingMode === "per-server"
-                  ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}`
-                  : routingMode === "code"
-                    ? codeUrl
-                    : unifiedUrl;
+              const endpointLabel = `/mcp/${slug}`;
+              const endpointCopyUrl = `http://127.0.0.1:${port}/mcp/${encodeURIComponent(slug)}`;
+              const sourcePreview = formatTransportPreview(s.transport);
 
-              // Memory & idle subtext
-              let memVal = "—";
+              // Single-line resource & policy summary (strategy text first · numeric stat second)
+              let memLabel = isRemote ? t("gatewayMemRemoteDirectSub") : t("gatewayMemDirectSub");
+              let memStat = "";
               let memLive = false;
-              let memSub = isRemote ? t("gatewayMemRemoteDirectSub") : t("gatewayMemDirectSub");
               if (!s.enabled) {
-                memVal = "—";
-                memSub = t("gatewayMemDisabledSub");
+                memLabel = "—";
+                memStat = "";
               } else if (!hosted || !gw.enabled) {
-                memVal = "—";
-                memSub = isRemote ? t("gatewayMemRemoteDirectSub") : t("gatewayMemDirectSub");
+                memLabel = isRemote ? t("gatewayMemRemoteDirectSub") : t("gatewayMemDirectSub");
+                memStat = "";
               } else if (!isLive) {
-                memVal = "—";
-                memSub = t(daemonOffline ? "gatewayDaemonWaitNote" : "gatewayWaiting");
+                memLabel = t(daemonOffline ? "gatewayDaemonWaitNote" : "gatewayWaiting");
+                memStat = "";
               } else if (probing) {
-                memVal = !isRemote && (rt?.memoryBytes ?? 0) > 0 ? formatMb(rt.memoryBytes) : "—";
+                memLabel = t("gatewayMemProbingSub");
+                memStat = !isRemote && (rt?.memoryBytes ?? 0) > 0 ? formatMb(rt.memoryBytes) : "";
                 memLive = !isRemote && (rt?.memoryBytes ?? 0) > 0;
-                memSub = t("gatewayMemProbingSub");
               } else if (isRemote) {
-                memVal = "—";
-                memSub = isError ? t("gatewayStateError") : t("gatewayMemRemoteSub");
+                memLabel = isError ? t("gatewayStateError") : t("gatewayMemRemoteVal");
+                memStat = isError ? "" : t("gatewayMemRemoteSub");
               } else if (isRunning) {
-                memVal = formatMb(rt?.memoryBytes ?? 0);
+                memLabel = formatIdleCountdownFull(rt?.idleRemainingSec, t) || t("gatewayMemRunningSub");
+                memStat = formatMb(rt?.memoryBytes ?? 0);
                 memLive = true;
-                memSub = formatIdleCountdownFull(rt?.idleRemainingSec, t) || t("gatewayMemRunningSub");
               } else if (rawStatus === "starting") {
-                memVal = formatMb(rt?.memoryBytes ?? 0);
+                memLabel = t("gatewayStateStarting");
+                memStat = formatMb(rt?.memoryBytes ?? 0);
                 memLive = true;
-                memSub = t("gatewayStateStarting");
               } else if (isError) {
-                memVal = "0 MB";
-                memSub = t("gatewayStateError");
+                memLabel = t("gatewayStateError");
+                memStat = "0 MB";
               } else {
-                memVal = "0 MB";
-                memSub = t("gatewayMemWakeOnDemand");
+                memLabel = t("gatewayMemWakeOnDemand");
+                memStat = "0 MB";
               }
 
               const isManagedByGateway = Boolean(hosted && gw.enabled && s.enabled);
@@ -931,7 +998,7 @@ export function renderGatewayTab(ctx) {
                   title: rt.lastError,
                   text: rt.lastError,
                 });
-              } else if (activeHosted) {
+              } else if (activeHosted && routingMode === "per-server") {
                 routeNode = el(
                   "button",
                   {
@@ -949,6 +1016,30 @@ export function renderGatewayTab(ctx) {
                     isCopied ? el("span", { className: "mh-gw-copied-tag", text: t("gatewayCopiedShort") }) : null,
                   ],
                 );
+              } else if (activeHosted) {
+                const isSourceCopied = state.gatewayCopiedId === `src:${s.id}`;
+                routeNode = sourcePreview
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: `mh-gw-direct-note mh-copy-path-btn ${isSourceCopied ? "is-copied" : ""}`,
+                        title: `${t("clickToCopyTip")}\n${sourcePreview}`,
+                        "aria-label": `${t("clickToCopyTip")} · ${s.name}`,
+                        onClick: () => void copyText(sourcePreview, `src:${s.id}`),
+                      },
+                      [
+                        el("span", { className: "mh-copy-path-text", text: sourcePreview }),
+                        el("span", { className: "mh-copy-path-icon", "aria-hidden": "true" }, [
+                          icon(isSourceCopied ? "check" : "copy", 11),
+                        ]),
+                      ],
+                    )
+                  : el("span", {
+                      className: "mh-gw-direct-note",
+                      title: endpointLabel,
+                      text: endpointLabel,
+                    });
               } else if (!s.enabled) {
                 routeNode = el("span", { className: "mh-gw-direct-note", text: t("gatewayDisabledNote") });
               } else if (!gw.enabled && hosted) {
@@ -964,13 +1055,24 @@ export function renderGatewayTab(ctx) {
 
               const canSleepOne = Boolean(!isRemote && activeHosted && isRunning && !probing && !busy && !configBusy);
               const canProbeOne = Boolean(activeHosted && !busy && !configBusy && !state.gatewayBusy);
+              const isSelected = state.gatewaySelectedIds.has(s.id);
 
               return el(
                 "div",
                 {
-                  className: `mh-gw-tr ${!hosted || !gw.enabled ? "is-direct" : ""} ${probing ? "is-probing-row" : ""}`,
+                  className: `mh-gw-tr ${!hosted || !gw.enabled ? "is-direct" : ""} ${probing ? "is-probing-row" : ""} ${isSelected ? "is-selected" : ""}`,
                 },
                 [
+                  el("div", { className: "mh-gw-td mh-gw-col-check" }, [
+                    el("input", {
+                      type: "checkbox",
+                      "data-keep-focus": `gateway-select-${s.id}`,
+                      "aria-label": `${t("gatewaySelectServer")} ${s.name}`,
+                      checked: isSelected,
+                      disabled: featureDisabled || configBusy,
+                      onChange: (e) => toggleSelectRow(s.id, Boolean(e.target.checked)),
+                    }),
+                  ]),
                   el("div", { className: "mh-gw-td mh-gw-col-service" }, [
                     el("div", {
                       className: `mh-gw-avatar ${getAvatarTone(s.name, hosted, gw.enabled)}`,
@@ -986,8 +1088,7 @@ export function renderGatewayTab(ctx) {
                         }),
                         el("span", {
                           className: `mh-gw-proto-tag ${isRemote ? "is-remote" : "is-stdio"}`,
-                          text: isRemote ? transportType.toUpperCase() : "stdio",
-                        }),
+                        }, [el("span", { className: "mh-gw-proto-label", text: isRemote ? transportType.toUpperCase() : "stdio" })]),
                       ]),
                       el("div", { className: "mh-gw-row-route" }, [routeNode]),
                     ]),
@@ -995,12 +1096,13 @@ export function renderGatewayTab(ctx) {
                   el("div", { className: "mh-gw-td mh-gw-col-status" }, [
                     el("span", { className: `mh-gw-status-pill ${statusClass}` }, [
                       el("span", { className: "mh-gw-dot", "aria-hidden": "true" }),
-                      el("span", { text: statusLabel }),
+                      el("span", { className: "mh-gw-status-label", text: statusLabel }),
                     ]),
                   ]),
-                  el("div", { className: "mh-gw-td mh-gw-col-mem" }, [
-                    el("div", { className: `mh-gw-mem-val ${memLive ? "is-live" : ""}`, text: memVal }),
-                    el("div", { className: "mh-gw-mem-sub", text: memSub }),
+                  el("div", { className: "mh-gw-td mh-gw-col-mem", title: memLabel && memStat ? `${memLabel} · ${memStat}` : (memLabel || memStat) }, [
+                    memLabel ? el("span", { className: "mh-gw-mem-sub", text: memLabel }) : null,
+                    memLabel && memStat ? el("span", { className: "mh-gw-mem-sep", "aria-hidden": "true", text: "·" }) : null,
+                    memStat ? el("span", { className: `mh-gw-mem-val ${memLive ? "is-live" : ""}`, text: memStat }) : null,
                   ]),
                   el("div", { className: "mh-gw-td mh-gw-col-tools" }, [
                     canInspectTools
@@ -1016,7 +1118,7 @@ export function renderGatewayTab(ctx) {
                           [el("span", { text: toolSummary })],
                         )
                       : el("span", {
-                          className: `mh-gw-tools-text ${!isManagedByGateway ? "is-muted" : ""}`,
+                          className: `mh-gw-tools-text ${!isManagedByGateway || cachedCount === null ? "is-muted" : ""}`,
                           title: toolsTitle,
                           text: toolSummary,
                         }),
@@ -1082,14 +1184,59 @@ export function renderGatewayTab(ctx) {
             }),
           );
 
+  const headerCheckbox = el("input", {
+    type: "checkbox",
+    "data-keep-focus": "gateway-select-all",
+    "aria-label": t("gatewaySelectAll"),
+    checked: allVisibleSelected,
+    disabled: featureDisabled || configBusy || filteredRows.length === 0,
+    onChange: (e) => toggleSelectAllVisible(Boolean(e.target.checked)),
+  });
+  headerCheckbox.indeterminate = someVisibleSelected;
+
+  const hostBatchTip = hasSelection
+    ? t("gatewayHostSelectedTip", { n: selectedServers.length })
+    : hasRowFilter
+      ? t("gatewayHostFilteredTip", { n: batchScopeServers.length })
+      : t("gatewayHostFilteredTip", { n: batchScopeServers.length });
+  const directBatchTip = hasSelection
+    ? t("gatewayDirectSelectedTip", { n: selectedServers.length })
+    : hasRowFilter
+      ? t("gatewayDirectFilteredTip", { n: batchScopeServers.length })
+      : t("gatewayDirectFilteredTip", { n: batchScopeServers.length });
+
+  const canBatchHost = !(featureDisabled || configBusy || batchScopeServers.length === 0 || (gw.enabled && batchHostedCount === batchScopeServers.length));
+  const canBatchDirect = !(featureDisabled || configBusy || !gw.enabled || batchHostedCount === 0);
+
   const servicesCard = el("section", { className: "mh-as-card mh-gw-services" }, [
     el("div", { className: "mh-gw-sec-bar" }, [
-      el("div", { className: "mh-gw-sec-left" }, [
-        el("span", { className: "mh-gw-sec-title", text: t("gatewayServicesTitle") }),
-        el("span", {
-          className: "mh-gw-hosted-summary",
-          text: t("gatewayHostedCountPill", { hosted: effectiveHostedCount, total: hostableServers.length }),
-        }),
+      el("div", { className: "mh-gw-sec-head" }, [
+        el("div", { className: "mh-gw-sec-left" }, [
+          el("span", { className: "mh-gw-sec-title", text: t("gatewayServicesTitle") }),
+          el("span", {
+            className: "mh-gw-hosted-summary",
+            text: t("gatewayHostedCountPill", { hosted: effectiveHostedCount, total: hostableServers.length }),
+          }),
+        ]),
+        hasSelection
+          ? el("div", { className: "mh-gw-sel-badge", role: "status", "aria-live": "polite", "aria-atomic": "true" }, [
+              el("span", { className: "mh-gw-sel-dot", "aria-hidden": "true" }),
+              el("span", { className: "mh-gw-sel-text", text: t("gatewaySelectedCount", { n: selectedServers.length }) }),
+              el("span", { className: "mh-gw-sel-sep", "aria-hidden": "true" }),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mh-gw-sel-clear",
+                  onClick: () => {
+                    state.gatewaySelectedIds.clear();
+                    render();
+                  },
+                },
+                [el("span", { text: t("gatewayClearSelection") })],
+              ),
+            ])
+          : null,
       ]),
       el("div", { className: "mh-gw-sec-toolbar" }, [
         hostableServers.length > 0
@@ -1139,26 +1286,23 @@ export function renderGatewayTab(ctx) {
                   },
                 }),
               ]),
-              el("div", { className: "mh-type-filter-wrap mh-gw-proto-filter" }, [
-                el(
-                  "select",
-                  {
-                    className: "mh-select mh-type-filter mh-gw-proto-select",
-                    "aria-label": t("filterType"),
-                    "data-keep-focus": "gateway-protocol-filter",
-                    value: activeProtocol,
-                    onChange: (e) => {
-                      state.gatewayProtocolFilter = e.target.value;
-                      render();
-                    },
-                  },
-                  Object.entries(protocolLabels).map(([value, text]) => el("option", { value, text })),
-                ),
-                el("span", { className: "mh-type-filter-label", "aria-hidden": "true" }, [
-                  el("span", { text: protocolLabels[activeProtocol] || protocolLabels.all }),
-                  icon("chevronDown", 12),
-                ]),
-              ]),
+              selectDropdown({
+                id: "gateway-protocol-filter",
+                state,
+                render,
+                value: activeProtocol,
+                options: Object.entries(protocolLabels).map(([value, label]) => ({ value, label })),
+                ariaLabel: t("filterType"),
+                keepFocus: "gateway-protocol-filter",
+                wrapClassName: "mh-type-filter-wrap mh-gw-proto-filter",
+                triggerClassName: "mh-type-filter mh-gw-proto-select",
+                align: "left",
+                minMenuWidth: 124,
+                onChange: (nextVal) => {
+                  state.gatewayProtocolFilter = nextVal;
+                  render();
+                },
+              }),
             ])
           : null,
         el("div", { className: "mh-gw-sec-actions" }, [
@@ -1167,9 +1311,9 @@ export function renderGatewayTab(ctx) {
                 "button",
                 {
                   type: "button",
-                  className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
-                  title: hasRowFilter ? t("gatewayHostFilteredTip", { n: batchScopeServers.length }) : undefined,
-                  disabled: featureDisabled || configBusy || batchScopeServers.length === 0 || (gw.enabled && batchHostedCount === batchScopeServers.length),
+                  className: `mh-gw-btn ${hasSelection && canBatchHost ? "mh-gw-btn-subtle-blue" : "mh-gw-btn-outline"} mh-gw-btn-sm`,
+                  title: hostBatchTip,
+                  disabled: !canBatchHost,
                   onClick: selectAllHostable,
                 },
                 [icon("checkCircle", 13), el("span", { text: t("gatewayHostAll") })],
@@ -1180,9 +1324,9 @@ export function renderGatewayTab(ctx) {
                 "button",
                 {
                   type: "button",
-                  className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
-                  title: hasRowFilter ? t("gatewayDirectFilteredTip", { n: batchScopeServers.length }) : undefined,
-                  disabled: featureDisabled || configBusy || !gw.enabled || batchHostedCount === 0,
+                  className: `mh-gw-btn ${hasSelection && canBatchDirect ? "mh-gw-btn-subtle-blue" : "mh-gw-btn-outline"} mh-gw-btn-sm`,
+                  title: directBatchTip,
+                  disabled: !canBatchDirect,
                   onClick: clearAllHostable,
                 },
                 [icon("power", 13), el("span", { text: t("gatewayDirectAll") })],
@@ -1204,11 +1348,15 @@ export function renderGatewayTab(ctx) {
       ]),
     ]),
     hostableServers.length > 0
-      ? el("div", { className: "mh-gw-thead", "aria-hidden": "true" }, [
+      ? el("div", { className: "mh-gw-thead" }, [
+          el("div", { className: "mh-gw-col-check" }, [headerCheckbox]),
           el("div", { className: "mh-gw-col-service", text: t("gatewayColService") }),
           el("div", { className: "mh-gw-col-status", text: t("gatewayColStatus") }),
           el("div", { className: "mh-gw-col-mem", text: t("gatewayColMem") }),
-          el("div", { className: "mh-gw-col-tools", text: t("gatewayColTools") }),
+          el("div", { className: "mh-gw-col-tools mh-gw-th-help" }, [
+            el("span", { text: t("gatewayColTools") }),
+            renderGatewayHelpTip(t("gatewayColTools"), t("gatewayColToolsTooltip"), "right"),
+          ]),
           el("div", { className: "mh-gw-col-toggle", text: t("gatewayColHost") }),
           el("div", { className: "mh-gw-col-actions", text: t("gatewayColActions") }),
         ])
@@ -1358,7 +1506,7 @@ export function renderGatewayTab(ctx) {
             el("span", { text: t("gatewaySecurityBanner") }),
           ]),
           // Scrollable Drawer Body
-          el("div", { className: "mh-gw-dr-body", "data-scroll-region": "gateway-drawer" }, [
+          el("div", { className: "mh-gw-dr-body mh-gw-config-body", "data-scroll-region": "gateway-drawer" }, [
             // 1. Runtime Mode
             el("div", { className: "mh-gw-field" }, [
               el("div", { className: "mh-gw-field-head" }, [
@@ -1519,13 +1667,31 @@ export function renderGatewayTab(ctx) {
 
             el("div", { className: "mh-gw-dr-divider", "aria-hidden": "true" }),
 
-            // 2. Routing Mode (Per-server / Unified / Code Mode)
+            // 2. Routing Mode (Code Mode / Per-server / Unified)
             el("div", { className: "mh-gw-field" }, [
               el("div", { className: "mh-gw-field-head" }, [
                 el("span", { className: "mh-gw-label", text: t("gatewayRoutingTitle") }),
                 el("span", { className: "mh-gw-label-hint", text: t("gatewayRoutingHint") }),
               ]),
               el("div", { className: "mh-gw-seg mh-gw-seg-3", role: "group", "aria-label": t("gatewayRoutingTitle") }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-seg-item ${draftRoutingMode === "code" ? "is-active" : ""}`,
+                    disabled: featureDisabled || configBusy,
+                    "aria-pressed": String(draftRoutingMode === "code"),
+                    "data-keep-focus": "gateway-routing-code",
+                    onClick: () => {
+                      draft.routingMode = "code";
+                      render();
+                    },
+                  },
+                  [
+                    el("span", { text: t("gatewayModeCodeTitle") }),
+                    el("span", { className: "mh-gw-rec-pill", text: t("gatewayRecommended") }),
+                  ],
+                ),
                 el(
                   "button",
                   {
@@ -1539,10 +1705,7 @@ export function renderGatewayTab(ctx) {
                       render();
                     },
                   },
-                  [
-                    el("span", { text: t("gatewayModePerServerTitle") }),
-                    el("span", { className: "mh-gw-rec-pill", text: t("gatewayRecommended") }),
-                  ],
+                  [el("span", { text: t("gatewayModePerServerTitle") })],
                 ),
                 el(
                   "button",
@@ -1558,21 +1721,6 @@ export function renderGatewayTab(ctx) {
                     },
                   },
                   [el("span", { text: t("gatewayModeUnifiedTitle") })],
-                ),
-                el(
-                  "button",
-                  {
-                    type: "button",
-                    className: `mh-gw-seg-item ${draftRoutingMode === "code" ? "is-active" : ""}`,
-                    disabled: featureDisabled || configBusy,
-                    "aria-pressed": String(draftRoutingMode === "code"),
-                    "data-keep-focus": "gateway-routing-code",
-                    onClick: () => {
-                      draft.routingMode = "code";
-                      render();
-                    },
-                  },
-                  [el("span", { text: t("gatewayModeCodeTitle") })],
                 ),
               ]),
               el("p", {
@@ -1742,21 +1890,23 @@ export function renderGatewayTab(ctx) {
               ]),
               el("div", { className: "mh-gw-field" }, [
                 el("label", { className: "mh-gw-label", for: "mh-gw-idle-select", text: t("gatewayIdleLabel") }),
-                el(
-                  "select",
-                  {
-                    id: "mh-gw-idle-select",
-                    "data-keep-focus": "gateway-idle-policy",
-                    className: "mh-select mh-gw-select",
-                    disabled: featureDisabled || configBusy,
-                    value: String(draftIdleSec),
-                    onChange: (e) => {
-                      draft.idleSleepSeconds = Number(e.target.value);
-                      render();
-                    },
+                selectDropdown({
+                  id: "gateway-idle-policy",
+                  triggerId: "mh-gw-idle-select",
+                  keepFocus: "gateway-idle-policy",
+                  state,
+                  render,
+                  value: String(draftIdleSec),
+                  disabled: featureDisabled || configBusy,
+                  ariaLabel: t("gatewayIdleLabel"),
+                  wrapClassName: "mh-dd-field",
+                  triggerClassName: "mh-gw-select",
+                  options: sleepOptions.map(([val, label]) => ({ value: String(val), label })),
+                  onChange: (nextVal) => {
+                    draft.idleSleepSeconds = Number(nextVal);
+                    render();
                   },
-                  sleepOptions.map(([val, label]) => el("option", { value: String(val), text: label })),
-                ),
+                }),
               ]),
             ]),
 
@@ -1767,41 +1917,51 @@ export function renderGatewayTab(ctx) {
                   el("label", { className: "mh-gw-label", for: "mh-gw-output-select", text: t("gatewayOutputLimitLabel") }),
                   renderGatewayHelpTip(t("gatewayOutputLimitLabel"), t("gatewayOutputLimitTooltip"), "left"),
                 ]),
-                el(
-                  "select",
-                  {
-                    id: "mh-gw-output-select",
-                    "data-keep-focus": "gateway-output-limit",
-                    className: "mh-select mh-gw-select",
-                    disabled: featureDisabled || configBusy,
-                    value: String(draftOutputMaxChars),
-                    onChange: (e) => {
-                      draft.outputMaxChars = Number(e.target.value);
-                      render();
-                    },
+                selectDropdown({
+                  id: "gateway-output-limit",
+                  triggerId: "mh-gw-output-select",
+                  keepFocus: "gateway-output-limit",
+                  state,
+                  render,
+                  value: String(draftOutputMaxChars),
+                  disabled: featureDisabled || configBusy,
+                  ariaLabel: t("gatewayOutputLimitLabel"),
+                  wrapClassName: "mh-dd-field",
+                  triggerClassName: "mh-gw-select",
+                  options: outputOptions.map(([val, label]) => ({ value: String(val), label })),
+                  onChange: (nextVal) => {
+                    draft.outputMaxChars = Number(nextVal);
+                    render();
                   },
-                  outputOptions.map(([val, label]) => el("option", { value: String(val), text: label })),
-                ),
+                }),
               ]),
               el("div", { className: "mh-gw-field" }, [
                 el("label", { className: "mh-gw-label", for: "mh-gw-code-timeout-select", text: t("gatewayCodeTimeoutLabel") }),
-                el(
-                  "select",
-                  {
-                    id: "mh-gw-code-timeout-select",
-                    "data-keep-focus": "gateway-code-timeout",
-                    className: "mh-select mh-gw-select",
-                    disabled: featureDisabled || configBusy || !codeEndpointVisible,
-                    value: String(draftCodeTimeoutSec),
-                    onChange: (e) => {
-                      draft.codeModeTimeoutSec = Number(e.target.value);
-                      render();
-                    },
+                selectDropdown({
+                  id: "gateway-code-timeout",
+                  triggerId: "mh-gw-code-timeout-select",
+                  keepFocus: "gateway-code-timeout",
+                  state,
+                  render,
+                  value: String(draftCodeTimeoutSec),
+                  disabled: featureDisabled || configBusy || !codeEndpointVisible,
+                  ariaLabel: t("gatewayCodeTimeoutLabel"),
+                  wrapClassName: "mh-dd-field",
+                  triggerClassName: "mh-gw-select",
+                  options: timeoutOptions.map(([val, label]) => ({ value: String(val), label })),
+                  onChange: (nextVal) => {
+                    draft.codeModeTimeoutSec = Number(nextVal);
+                    render();
                   },
-                  timeoutOptions.map(([val, label]) => el("option", { value: String(val), text: label })),
-                ),
+                }),
               ]),
             ]),
+            codeEndpointVisible && draftOutputMaxChars === 0
+              ? el("p", {
+                  className: "mh-gw-field-tip is-warn",
+                  text: t("gatewayOutputCodeRecommendHint"),
+                })
+              : null,
 
             // 4. Bearer Access Token + Inline Danger Confirm
             el("div", { className: "mh-gw-field" }, [

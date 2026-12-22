@@ -4,7 +4,7 @@
  * and live semantic activity logs.
  */
 
-import { acceptOverview, el, icon } from "../dom.mjs";
+import { acceptOverview, el, icon, selectDropdown } from "../dom.mjs";
 
 function formatShortTime(iso) {
   if (!iso) return "";
@@ -145,15 +145,16 @@ export function renderAutoSyncTab(ctx) {
       cfg.mode === "primary" && managed.length > 0
         ? el("div", { className: "mh-primary-select-row" }, [
             el("strong", { text: t("autoSyncPrimarySelectLabel") }),
-            el(
-              "select",
-              {
-                className: "mh-select",
-                value: cfg.primaryTargetId || managed[0].id,
-                onChange: (e) => patchConfig({ primaryTargetId: e.target.value }),
-              },
-              managed.map((tg) => el("option", { value: tg.id, text: tg.name })),
-            ),
+            selectDropdown({
+              id: "autosync-primary-target",
+              state,
+              render,
+              value: cfg.primaryTargetId || managed[0].id,
+              ariaLabel: t("autoSyncPrimarySelectLabel"),
+              wrapClassName: "mh-dd-field mh-primary-select",
+              options: managed.map((tg) => ({ value: tg.id, label: tg.name })),
+              onChange: (nextVal) => patchConfig({ primaryTargetId: nextVal }),
+            }),
           ])
         : null,
     ]),

@@ -171,6 +171,11 @@ export function renderTargetsTab(ctx) {
   const nativeOnly = (tg.nativeServers || []).filter(
     ns => !ns.isBuiltin && !ns.isHubGateway && !hubNameSet.has(ns.name.toLowerCase()),
   );
+  const gw = state.overview?.gateway;
+  const code = gw?.routingMode === "code" || gw?.codeModeCoexist;
+  const aggregated = gw?.enabled && state.overview.features?.gatewayEnabled && (code || gw.routingMode === "unified")
+    ? state.overview.servers.filter((s) => s.isGatewayHosted && s.targetStatuses?.[tg.id] === "synced").length
+    : 0;
   const mcpItems = [
     ...hubServers.map(s => ({
       id: s.id,
@@ -373,6 +378,13 @@ export function renderTargetsTab(ctx) {
           ]),
           el("span", { className: "mh-target-mcp-scope", text: t("targetMcpScopeHint") }),
         ]),
+        aggregated ? el("div", { className: "mh-target-aggregate" }, [
+          el("span", { text: code
+            ? t("targetCodeSummary", { count: aggregated, endpoint: gw.codeModeEndpointName || "mcp-code" })
+            : t("targetUnifiedSummary", { count: aggregated, endpoint: gw.endpointName || "mcp-sync-hub" }) }),
+          el("button", { type: "button", className: "mh-btn-link", text: t("targetGoGateway"),
+            onClick: () => { state.tab = "gateway"; render(); } }),
+        ]) : null,
         mcpItems.length === 0
           ? el("div", { className: "mh-target-mcp-empty" }, [icon("package", 18), el("span", { text: t("targetMcpEmpty") })])
           : el("div", { className: "mh-chips mh-target-chips", id: chipsId, "data-scroll-region": chipsId },

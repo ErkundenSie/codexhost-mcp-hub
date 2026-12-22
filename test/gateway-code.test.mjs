@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHubController } from "../backend/index.mjs";
+import { createHubController as createRealHubController } from "../backend/index.mjs";
 import {
   buildCodeRunnerNodeArgs,
   classifyCodeModeReadOnly,
@@ -16,6 +16,13 @@ import {
 } from "../backend/gateway-core.mjs";
 import { HubStore } from "../backend/store.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
+
+// Isolate gateway tests from host env vars (e.g. WORKBUDDY_CONFIG_DIR) so applySync
+// never reads or overwrites the developer's real AI config files.
+const createHubController = (options) => createRealHubController({
+  environment: {},
+  ...options,
+});
 
 async function listen(server) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -823,4 +830,205 @@ test("Code Mode read-only guard hides write tools in search, blocks calls before
   assert.equal(cancelled.isError, true);
   assert.equal(cancelled.structuredContent.execution.status, "cancelled");
   assert.equal(calledTools.includes("delete_items"), false);
+});
+
+test("Nested signatures quote keys and discard oversized types intact", () => {
+  const sig = formatCompactParamsSignature({ properties: {
+    filter: { properties: { "by-id": { type: "array", items: { anyOf: [
+      { properties: { state: { enum: ["ok", "no"] } }, required: ["state"] }, { type: "null" },
+    ] } } } },
+    huge: { enum: ["x".repeat(900)] },
+  } });
+  assert.equal(sig, 'filter?: { "by-id"?: ({ state: "ok" | "no" } | null)[] }, huge?: unknown');
+});
+
+test("VM mapLimit bounds concurrency and counts raw payloads once before compression", async (t) => {
+  const raw = { structuredContent: { value: "x".repeat(4000) } };
+  const h = await fixture(t, { onTool: ({ reply }) => reply(raw) });
+  const result = await h.execute(`
+    let n = 0, peak = 0;
+    const values = await mapLimit([3,2,1], 2, async x => {
+      peak = Math.max(++n, peak);
+      await mcp.one.read({});
+      n--;
+      return x;
+    });
+    return [peak, values, mapLimit.constructor === (async () => {}).constructor, readOverflow.constructor === Function];
+  `);
+  assert.deepEqual(JSON.parse(result.content[0].text), [2, [3,2,1], true, true]);
+  const e = result.structuredContent.execution;
+  assert.equal(e.upstreamChars, 3 * JSON.stringify(raw).length);
+  assert.equal(e.codeSavedChars, e.upstreamChars - e.returnedChars);
+  assert.equal(e.finalReturnedChars, JSON.stringify({ content: result.content }).length);
+  const snapshot = await h.gateway.getRuntimeSnapshot();
+  assert.equal(snapshot.codeSavedCharsTotal, e.codeSavedChars);
+  assert.equal(snapshot.savedCharsTotal, 0);
+});
+
+test("VM overflow reads require exact scope, distinguish unindexed files, and expose structured json", async (t) => {
+  const { writeFile } = await import("node:fs/promises");
+  const { spillFullOutputToFile } = await import("../backend/gateway-output.mjs");
+  const h = await fixture(t, { config: { outputMaxChars: 4000 } });
+  const overflowDir = path.join(h.dir, "overflow");
+  for (const targetId of ["codex", "other"]) {
+    const file = await spillFullOutputToFile(overflowDir, "unique needle", { targetId });
+    const result = await h.execute(`
+      const r = await readOverflow(${JSON.stringify(path.basename(file))}, {query:"needle", requestTargetId:"other"});
+      return [r.isError, Boolean(r.json?.matches?.length), (await readOverflow("../bad")).isError];
+    `);
+    assert.deepEqual(JSON.parse(result.content[0].text), [targetId !== "codex", targetId === "codex", true]);
+  }
+  // An unindexed legacy file should report not indexed/expired rather than cross-target denial
+  const unindexedName = "msh-20260101-000000-legacy-tool-abc123.txt";
+  await writeFile(path.join(overflowDir, unindexedName), "legacy data", "utf8");
+  const legacyRes = await h.execute(`
+    const r = await readOverflow(${JSON.stringify(unindexedName)}, { offset: 0, limit: 500 });
+    return { isError: r.isError, text: r.text };
+  `);
+  const legacyParsed = JSON.parse(legacyRes.content[0].text);
+  assert.equal(legacyParsed.isError, true);
+  assert.match(legacyParsed.text, /not indexed or has expired/i);
+  assert.deepEqual(h.tools, []);
+});
+
+test("Warm runner is lazy-prewarmed, single-use, auto-sleeps on idle, and retires on sleepAll/disable", async (t) => {
+  const h = await fixture(t);
+  // Lazy prewarm: no idle runner process sits in Task Manager before first Code Mode execution
+  assert.equal(h.gateway.warmRunner, null);
+
+  await h.execute("globalThis.marker = 1; return true");
+  const first = h.gateway.warmRunner;
+  assert.ok(first?.pid);
+
+  // Second execution consumes the prewarmed runner, retires it, and prewarms a fresh replacement
+  await h.execute("return typeof globalThis.marker");
+  const second = h.gateway.warmRunner;
+  assert.ok(second?.pid && second !== first);
+  assert.ok(first.exitCode !== null || first.signalCode !== null);
+
+  // sleepAll retires the idle warm runner too
+  await h.gateway.sleepAll();
+  assert.equal(h.gateway.warmRunner, null);
+  assert.ok(second.exitCode !== null || second.signalCode !== null);
+
+  // Idle timer automatically retires the warm runner after inactivity
+  h.gateway.warmRunnerIdleMs = 120;
+  await h.execute("return 42");
+  const third = h.gateway.warmRunner;
+  assert.ok(third?.pid);
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(h.gateway.warmRunner, null);
+  assert.ok(third.exitCode !== null || third.signalCode !== null);
+
+  // Disabling Code Mode also retires any active warm runner
+  h.gateway.warmRunnerIdleMs = 30_000;
+  await h.execute("return 99");
+  const fourth = h.gateway.warmRunner;
+  assert.ok(fourth?.pid);
+  await h.gateway.reconcile({ gatewayConfig: { ...h.cfg, routingMode: "unified" }, servers: h.servers });
+  assert.equal(h.gateway.warmRunner, null);
+  assert.ok(fourth.exitCode !== null || fourth.signalCode !== null);
+});
+test("Schema budgets preserve complete fields and collapse excessive branches", () => {
+  assert.equal(formatSchemaType({ enum: [1, 2, 3, 4, null, "a"] }), "number | null | string");
+  assert.equal(formatSchemaType({ enum: Array(65).fill(1) }), "unknown");
+  assert.equal(formatSchemaType({ type: "object", additionalProperties: { type: ["integer", "number", "null"] } }), "Record<string, number | null>");
+  let deep = { type: "string" };
+  for (let i = 0; i < 6; i++) deep = { anyOf: [deep] };
+  assert.equal(formatSchemaType(deep), "unknown");
+  const wide = { anyOf: Array(6).fill({ type: "string" }) };
+  assert.match(formatSchemaType({ anyOf: Array(3).fill({ anyOf: Array(6).fill(wide) }) }), /unknown/);
+  const big = { enum: ["a".repeat(300)] };
+  assert.equal(formatCompactParamsSignature({ properties: { "a-b": big, b: big, ["c".repeat(500)]: big }, required: ["a-b"] }),
+    '"a-b": "' + "a".repeat(300) + '", b?: unknown, /* +1 more */');
+});
+
+test("mapLimit validates in VM, stops scheduling on rejection and preserves order across inversions", async (t) => {
+  const h = await fixture(t);
+  const r = await h.execute(`
+    const fn = () => {};
+    for (const args of [[{},1,fn], [[],0,fn], [[],1.5,fn], [[],1,null]]) {
+      try { await mapLimit(...args); return "accepted"; }
+      catch (e) { if (!(e instanceof TypeError)) return "foreign error"; }
+    }
+    const empty = await mapLimit([], 2, fn);
+    let calls = 0;
+    try { await mapLimit([1,2,3,4], 2, async x => { calls++; if (x === 1) throw Error("stop"); }); }
+    catch (e) { if (e.message !== "stop") throw e; }
+    let release;
+    const gate = new Promise(resolve => release = resolve);
+    const pending = mapLimit([1,2], 2, async x => {
+      if (x === 1) await gate; else release();
+      return x;
+    });
+    return [empty, empty.constructor === Array, pending.constructor === Promise, calls, await pending];
+  `);
+  assert.deepEqual(JSON.parse(r.content[0].text), [[], true, true, 2, [1, 2]]);
+});
+
+test("Failed and hard-truncated scripts report upstream volume but no savings", async (t) => {
+  const raw = { structuredContent: { value: "x".repeat(650000) } };
+  const h = await fixture(t, { onTool: ({ reply }) => reply(raw) });
+  for (const code of ['throw Error("failed")', 'return r.json.value', 'console.log(r.json.value); return 1']) {
+    const result = await h.execute("const r = await mcp.one.read({}); " + code);
+    const e = result.structuredContent.execution;
+    assert.ok(e.upstreamChars > e.returnedChars);
+    assert.equal(e.codeSavedChars, 0);
+  }
+  assert.equal((await h.gateway.getRuntimeSnapshot()).codeSavedCharsTotal, 0);
+});
+
+test("Admin runtime separates script filtering from compression and offline counters start empty", async (t) => {
+  const { GatewayDaemonClient } = await import("../backend/gateway-client.mjs");
+  const raw = { structuredContent: { value: "abcdefghij".repeat(4000) } };
+  const h = await fixture(t, { config: { outputMaxChars: 4000 }, onTool: ({ reply }) => reply(raw) });
+  const r = await h.execute("return (await mcp.one.read({})).json.value.slice(0, 15000)");
+  const e = r.structuredContent.execution;
+  const live = await (await fetch(new URL("/admin/runtime", h.url), { headers: { Authorization: "Bearer " + h.token } })).json();
+  assert.equal(live.upstreamCharsTotal, JSON.stringify(raw).length);
+  assert.equal(live.codeSavedCharsTotal, live.upstreamCharsTotal - e.returnedChars);
+  assert.ok(e.finalReturnedChars < e.returnedChars);
+  assert.ok(live.savedCharsTotal > 0 && live.savedCharsTotal <= e.returnedChars);
+  assert.equal(live.compressedCallCount, 1);
+  const offline = await new GatewayDaemonClient().getRuntimeSnapshot({ cfg: h.cfg, servers: [], hostedSlugById: {}, probeDaemon: false });
+  assert.equal(offline.upstreamCharsTotal, 0);
+  assert.equal(offline.codeSavedCharsTotal, 0);
+});
+
+test("Overflow pagination and discovery follow the live compression setting", async (t) => {
+  const { spillFullOutputToFile } = await import("../backend/gateway-output.mjs");
+  const h = await fixture(t, { config: { outputMaxChars: 4000 } });
+  const id = path.basename(await spillFullOutputToFile(path.join(h.dir, "overflow"), "abc" + "z".repeat(500) + "end", { targetId: "codex" }));
+  const description = async () => (await h.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json.result.tools.find(x => x.name === "code_execute").description;
+  assert.match(await description(), /readOverflow.*json.content.*json.matches/);
+  const read = `await readOverflow("${id}", {offset:3,limit:500})`;
+  const r = await h.execute(`return [(${read}).json.content, (await readOverflow("../${id}")).text, (await readOverflow("bad.exe")).text]`);
+  const [page, traversal, invalid] = JSON.parse(r.content[0].text);
+  assert.equal(page, "z".repeat(500));
+  for (const message of [traversal, invalid]) assert.match(message, /Invalid overflow ID/);
+  await h.gateway.reconcile({ gatewayConfig: { ...h.cfg, outputMaxChars: 0 }, servers: h.servers });
+  assert.doesNotMatch(await description(), /readOverflow/);
+  assert.match((await h.execute("return " + read)).content[0].text, /Overflow reader disabled/);
+});
+
+test("Warm slot survives concurrent completions, resets idle timer and recovers after unexpected exit", async (t) => {
+  const h = await fixture(t);
+  await h.execute("return 1");
+  const first = h.gateway.warmRunner;
+  const results = await Promise.all([2,3].map(id => h.execute("return " + id, { id })));
+  assert.deepEqual(results.map(r => r.content[0].text), ["2","3"]);
+  assert.ok(first.exitCode !== null || first.signalCode !== null);
+  const child = h.gateway.warmRunner;
+  const timer = h.gateway.warmRunnerIdleTimer;
+  await h.gateway.reconcile({ gatewayConfig: { ...structuredClone(h.cfg), idleSleepSeconds: 20 }, servers: h.servers });
+  assert.ok(h.gateway.warmRunner === child);
+  assert.notEqual(h.gateway.warmRunnerIdleTimer, timer);
+  child.kill("SIGKILL");
+  await waitFor(() => !h.gateway.warmRunner);
+  assert.equal(h.gateway.warmRunnerIdleTimer, null);
+  await h.execute("return 4");
+  const last = h.gateway.warmRunner;
+  await h.gateway.reconcile({ gatewayConfig: { ...h.cfg, enabled: false }, servers: h.servers });
+  assert.equal(h.gateway.warmRunner, null);
+  assert.ok(last.exitCode !== null || last.signalCode !== null);
 });

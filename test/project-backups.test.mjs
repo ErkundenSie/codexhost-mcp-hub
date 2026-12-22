@@ -177,6 +177,9 @@ test("AI filter chevron, selected ARIA state, tooltip boundary flip, and V2 CSS 
   assert.match(pageCss, /\.mh-projects-tab \.mh-backup-table\s*\{[^}]*minmax\(96px,max-content\)/);
   assert.match(pageCss, /\.mh-projects-tab \.mh-backup-row>\.mh-backup-info\s*\{[^}]*flex-direction:column/);
   assert.match(pageCss, /\.mh-projects-tab \.mh-backup-filter>summary\s*\{[^}]*border-radius:8px/);
+  // Increasing line-height alone cannot undo Latin cap-height trimming on an overflow-hidden CJK label.
+  assert.match(pageCss, /\.mh-projects-tab \.mh-backup-filter>summary\s*\{[^}]*line-height:1\.4;[^}]*text-box:normal;/);
+  assert.match(pageCss, /\.mh-projects-tab \.mh-backup-filter>summary>span\s*\{[^}]*line-height:1\.4;[^}]*text-box:normal;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis;[^}]*white-space:nowrap/);
   assert.match(pageCss, /\.mh-backup-filter-menu>button\[aria-selected="true"\]/);
   assert.match(pageCss, /\.mh-backup-page\.is-current\s*\{[^}]*background:var\(--mh-info-bg\)[^}]*border-color:var\(--mh-info-border\)[^}]*font-weight:700/);
   assert.match(pageCss, /\.mh-projects-tab \.mh-backup-page:disabled\s*\{\s*opacity:\.4\s*\}/);

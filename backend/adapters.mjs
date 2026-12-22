@@ -5,13 +5,17 @@
  * CodexHost strips `process.env` in `ExtensionBackendProcess`.
  */
 
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { cleanStringMap, normalizeTransport, setOwnValue } from "../shared/models.mjs";
 import { parseDshCordisMcpServers, updateDshCordisYaml } from "./dsh-yaml.mjs";
 import { parseHermesMcpServers, updateHermesYaml } from "./hermes-yaml.mjs";
 import { parseCodexMcpServers, updateCodexToml } from "./toml.mjs";
+import { atomicWriteText } from "./file-io.mjs";
+
+// Preserve the existing adapter API for callers while keeping file I/O reusable.
+export { atomicWriteText } from "./file-io.mjs";
 
 function claudeDesktopDefaultPath(home, platform) {
   if (platform === "win32") {
@@ -459,43 +463,6 @@ async function pathExists(p) {
   } catch {
     return false;
   }
-}
-
-export async function atomicWriteText(filePath, content, options = {}) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  let mode = options.mode;
-  if (mode === undefined) {
-    try {
-      const st = await stat(filePath);
-      mode = st.mode & 0o777;
-    } catch {
-      // New file: use OS default permissions
-    }
-  }
-  const tempPath = `${filePath}.mcphub.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await writeFile(tempPath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
-    if (mode !== undefined && process.platform !== "win32") {
-      await chmod(tempPath, mode).catch(() => {});
-    }
-  } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw err;
-  }
-  const retryable = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
-  let lastErr = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      await rename(tempPath, filePath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (!retryable.has(err?.code) || attempt === 4) break;
-      await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
-    }
-  }
-  await rm(tempPath, { force: true }).catch(() => {});
-  throw lastErr;
 }
 
 /**
