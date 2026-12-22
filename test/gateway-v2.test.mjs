@@ -11,6 +11,7 @@ import { buildDaemonLaunchCommand } from "../shared/gateway-command.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 import { renderGatewayTab } from "../page/tabs/gateway.mjs";
 import { mount } from "../page/index.mjs";
+import { createHeaderTextAligner, inkCenterOffset } from "../page/text-alignment.mjs";
 import { FixtureElement, installFixtureDom, findButton, installTrackedUiTimeouts } from "./dom-fixture.mjs";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -107,6 +108,11 @@ test("mounted drawers animate on entry but not dropdown, draft or search re-rend
     backend: { invoke: async method => method === "gateway/runtime" ? h.overview.gateway.runtime : h.overview },
   });
   t.after(() => { abort.abort(); unmount(); });
+  assert.deepEqual(root.querySelectorAll(".mh-header-label").map(node => node.textContent), ["Quick Config", "Add MCP"]);
+  for (const marker of root.querySelectorAll(".mh-text-baseline")) {
+    assert.equal(marker.getAttribute("aria-hidden"), "true");
+    assert.equal(marker.textContent, "");
+  }
   const entering = () => root.querySelector(".mh-gw-drawer-backdrop")?.classList.contains("is-entering");
   await findButton(root, "Local Gateway").fire("click");
   await root.querySelector(".mh-gw-open-config-btn").fire("click");
@@ -155,11 +161,110 @@ test("header and gateway badge labels use full text metrics without shifting the
     assert.equal(proto.textContent, "stdio");
   }
   const css = await readFile(new URL("../page/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.mh-header-actions \.mh-btn>span\s*\{\s*line-height:1\.4;\s*text-box:trim-both text\s*\}/);
+  assert.match(css, /\.mh-header-actions \.mh-btn>span\s*\{\s*line-height:1\.4;\s*text-box:normal;\s*position:relative;\s*top:var\(--mh-ink-offset,0px\)\s*\}/);
   assert.match(css, /\.mh-gw-status-label,\.mh-gw-proto-label\s*\{\s*line-height:1\.4;\s*text-box:trim-both text\s*\}/);
   assert.match(css, /\.mh-gw-status-pill\s*\{[^}]*height:22px/);
   assert.match(css, /\.mh-gw-proto-tag\s*\{[^}]*height:18px/);
   assert.equal(await readFile(new URL("../web/style.css", import.meta.url), "utf8"), css);
+});
+
+test("header ink measurement ignores transparency and snaps shifts to physical pixels", () => {
+  const image = { width: 2, height: 10, data: new Uint8ClampedArray(80) };
+  assert.equal(inkCenterOffset(image, 5, 1.25), 0);
+  image.data[(1 * 2 + 0) * 4 + 3] = 127;
+  for (const y of [4, 5, 6, 7]) image.data[(y * 2 + 1) * 4 + 3] = 128;
+  assert.equal(inkCenterOffset(image, 5, 1.25), -0.8);
+  assert.equal(inkCenterOffset(image, 8, 2), 1);
+  assert.equal(inkCenterOffset(image, 6, 1), 0);
+});
+
+function headerAlignmentFixture() {
+  const frames = new Map(), queries = [], events = new EventTarget(), fonts = new EventTarget();
+  let nextFrame = 0, scans = 0, ready;
+  fonts.ready = new Promise(resolve => { ready = resolve; });
+  const context = {
+    font: "", letterSpacing: "0px", measureText: () => ({ width: 52 }),
+    setTransform() {}, fillText() {},
+    getImageData: () => {
+      scans++;
+      const image = { width: 1, height: 80, data: new Uint8ClampedArray(320) };
+      const top = Math.round(20 * view.devicePixelRatio + 5);
+      for (let y = top; y < top + 12; y++) image.data[y * 4 + 3] = 255;
+      return image;
+    },
+  };
+  const view = {
+    devicePixelRatio: 1,
+    getComputedStyle: () => ({ font: "13px sans-serif", fontSize: "13px", letterSpacing: "normal", direction: "ltr" }),
+    requestAnimationFrame(fn) { const id = ++nextFrame; frames.set(id, fn); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    addEventListener: (...args) => events.addEventListener(...args),
+    removeEventListener: (...args) => events.removeEventListener(...args),
+    matchMedia(query) {
+      const changes = new Set();
+      const entry = { query, changes, addEventListener: (_, fn) => changes.add(fn), removeEventListener: (_, fn) => changes.delete(fn) };
+      queries.push(entry); return entry;
+    },
+  };
+  const values = new Map();
+  const label = { textContent: "快速配置", style: { setProperty: (key, value) => values.set(key, value) },
+    parentElement: { getBoundingClientRect: () => ({ top: 10, bottom: 46, width: 100, height: 36 }) },
+    querySelector: () => ({ getBoundingClientRect: () => ({ top: 34 + parseFloat(values.get("--mh-ink-offset") || "0") }) }),
+  };
+  const root = { isConnected: true, getAttribute: () => "zh-CN", querySelectorAll: () => [label],
+    ownerDocument: { defaultView: view, fonts, createElement: () => ({ getContext: () => context }) },
+  };
+  const flush = () => { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(); };
+  return { root, view, frames, queries, values, fonts, ready, flush, context, scans: () => scans,
+    resize: () => events.dispatchEvent(new Event("resize")),
+    changeDpr(dpr) { view.devicePixelRatio = dpr; for (const fn of [...queries.at(-1).changes]) fn(); },
+  };
+}
+
+test("header alignment recalibrates on monitor changes without accumulating offsets", async () => {
+  const h = headerAlignmentFixture(), controller = new AbortController();
+  const aligner = createHeaderTextAligner(h.root, controller.signal);
+  try {
+    aligner.schedule(); aligner.schedule(); h.resize();
+    assert.equal(h.frames.size, 1, "renders and resizes should share one animation frame");
+    h.flush();
+    assert.equal(h.values.get("--mh-ink-offset"), "0px");
+    assert.equal(h.scans(), 1);
+    aligner.schedule(); h.flush(); assert.equal(h.scans(), 1, "unchanged labels use the bounded cache");
+    const originalQuery = h.queries.at(-1);
+    h.changeDpr(1.25); h.flush();
+    assert.equal(originalQuery.changes.size, 0);
+    assert.match(h.queries.at(-1).query, /1\.25dppx/);
+    assert.equal(h.values.get("--mh-ink-offset"), "3.2px");
+    aligner.schedule(); h.flush();
+    assert.equal(h.values.get("--mh-ink-offset"), "3.2px", "measure unshifted baselines, not previous offsets");
+    assert.equal(h.scans(), 2);
+    h.changeDpr(1); h.flush();
+    assert.equal(h.values.get("--mh-ink-offset"), "0px");
+    assert.equal(h.scans(), 3);
+    h.fonts.dispatchEvent(new Event("loadingdone")); h.flush(); assert.equal(h.scans(), 4);
+    aligner.schedule(); controller.abort();
+    assert.equal(h.frames.size, 0);
+    assert.equal(h.queries.at(-1).changes.size, 0);
+    h.resize(); h.fonts.dispatchEvent(new Event("loadingdone")); h.ready(); await Promise.resolve();
+    aligner.schedule(); assert.equal(h.frames.size, 0, "late font and resize callbacks stay stopped after abort");
+  } finally { aligner.dispose(); }
+});
+
+test("header alignment disposes cleanly and retains flex fallback when canvas is blocked", () => {
+  const h = headerAlignmentFixture(), aligner = createHeaderTextAligner(h.root);
+  aligner.schedule(); aligner.dispose(); aligner.dispose();
+  h.resize(); assert.equal(h.frames.size, 0);
+  assert.equal(h.queries.at(-1).changes.size, 0);
+  h.context.getImageData = () => { throw new Error("Canvas blocked"); };
+  const fallback = createHeaderTextAligner(h.root);
+  try {
+    fallback.schedule(); assert.doesNotThrow(h.flush);
+    assert.equal(h.values.get("--mh-ink-offset"), "0px");
+  } finally { fallback.dispose(); }
+  h.root.ownerDocument.createElement = () => ({ getContext() { throw new Error("Canvas disabled"); } });
+  assert.doesNotThrow(() => { const noop = createHeaderTextAligner(h.root); noop.schedule(); noop.dispose(); });
+  assert.doesNotThrow(() => { const noop = createHeaderTextAligner({}); noop.schedule(); noop.dispose(); });
 });
 
 test("idle policy defaults to 900 and preserves disabled, historical and custom policies", () => {

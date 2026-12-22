@@ -14,6 +14,7 @@ import { renderGatewayTab } from "./tabs/gateway.mjs";
 import { renderProjectAndBackupsTab } from "./tabs/project-backups.mjs";
 import { renderServersTab } from "./tabs/servers.mjs";
 import { renderTargetsTab } from "./tabs/targets.mjs";
+import { createHeaderTextAligner } from "./text-alignment.mjs";
 
 export async function mount(root, api) {
   if (api.signal?.aborted) {
@@ -77,6 +78,7 @@ export async function mount(root, api) {
     lang: state.locale,
   });
   root.replaceChildren(rootEl);
+  const headerTextAligner = createHeaderTextAligner(rootEl, api.signal);
 
   // Close overflow menu or custom dropdown when clicking outside
   rootEl.addEventListener(
@@ -931,7 +933,10 @@ export async function mount(root, api) {
             disabled: state.loading || serverCount === 0,
             onClick: () => openBatchWizard(),
           },
-          [makeBoltIcon(), el("span", { text: t("btnBatchConfig") })],
+          [makeBoltIcon(), el("span", { className: "mh-header-label" }, [
+            t("btnBatchConfig"),
+            el("span", { className: "mh-text-baseline", "aria-hidden": "true" }),
+          ])],
         ),
         el(
           "button",
@@ -939,7 +944,10 @@ export async function mount(root, api) {
             className: "mh-btn mh-btn-primary",
             onClick: () => openUnifiedAddModal("json"),
           },
-          [makePlusIcon(), el("span", { text: addLabel })],
+          [makePlusIcon(), el("span", { className: "mh-header-label" }, [
+            addLabel,
+            el("span", { className: "mh-text-baseline", "aria-hidden": "true" }),
+          ])],
         ),
       ]),
     ]);
@@ -1300,6 +1308,7 @@ export async function mount(root, api) {
     if (modalEl && (!focusInfo || !(root.activeElement || document.activeElement)?.isConnected)) {
       modalEl.querySelector('[role="dialog"]')?.focus({ preventScroll: true });
     }
+    headerTextAligner.schedule();
   }
 
   // Zero-I/O revision heartbeat so background auto-sync updates reflect automatically in UI
@@ -1364,6 +1373,7 @@ export async function mount(root, api) {
 
   return () => {
     disposed = true;
+    headerTextAligner.dispose();
     state._gwDisposed = true;
     if (state._gwCopiedTimer) {
       clearTimeout(state._gwCopiedTimer);
