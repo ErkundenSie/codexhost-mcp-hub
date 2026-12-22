@@ -77,6 +77,7 @@ export function renderServersTab(ctx) {
     ? {
         listening: Boolean(gwRuntime?.listening),
         routingMode: gw.routingMode || "per-server",
+        perServerCodeMode: Boolean(gw.perServerCodeMode),
         port: gwRuntime?.port || gw.port || 18766,
         upstreamsById: new Map((gwRuntime?.upstreams ?? []).map((u) => [u.serverId, u])),
       }
@@ -248,7 +249,9 @@ export function renderServersTab(ctx) {
     const gwUp = s.isGatewayHosted ? gatewayCtx?.upstreamsById?.get(s.id) : null;
     const gwRouteLabel = s.isGatewayHosted
       ? gatewayCtx?.routingMode === "per-server"
-        ? `/mcp/${gwUp?.slug || s.gatewaySlug || s.name}`
+        ? gatewayCtx?.perServerCodeMode
+          ? `/mcp/${gwUp?.slug || s.gatewaySlug || s.name} (Code · tools.*)`
+          : `/mcp/${gwUp?.slug || s.gatewaySlug || s.name}`
         : gatewayCtx?.routingMode === "code"
           ? `/mcp/code (mcp.${gwUp?.slug || s.gatewaySlug || s.name}.*)`
           : `/mcp (${gwUp?.slug || s.gatewaySlug || s.name}__*)`

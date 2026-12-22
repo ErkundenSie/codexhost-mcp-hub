@@ -258,7 +258,11 @@ export class GatewayDaemonClient {
       url: this.getGatewayUrl(cfg),
       codeUrl: this.getGatewayUrl(cfg, "code"),
       unifiedLazyLoad: Boolean(cfg?.unifiedLazyLoad),
-      codeModeActive: Boolean(cfg?.routingMode === "code" || cfg?.codeModeCoexist),
+      codeModeActive: Boolean(
+        cfg?.routingMode === "code" ||
+          cfg?.codeModeCoexist ||
+          (cfg?.routingMode === "per-server" && cfg?.perServerCodeMode),
+      ),
       listenError: errorMessage,
       activeProcesses: 0,
       hostedCount: upstreams.length,

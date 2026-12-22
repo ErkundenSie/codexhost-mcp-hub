@@ -10,6 +10,7 @@ import { transportSignature } from "../shared/models.mjs";
 import { buildDaemonLaunchCommand } from "../shared/gateway-command.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 import { renderGatewayTab } from "../page/tabs/gateway.mjs";
+import { renderServersTab } from "../page/tabs/servers.mjs";
 import { mount } from "../page/index.mjs";
 import { createHeaderTextAligner, inkCenterOffset } from "../page/text-alignment.mjs";
 import { FixtureElement, installFixtureDom, findButton, installTrackedUiTimeouts } from "./dom-fixture.mjs";
@@ -729,4 +730,116 @@ test("mounted custom dropdown stays open through focus restoration and selects o
   assert.equal(root.querySelector(".mh-dd-menu"), null);
   assert.equal(root.querySelectorAll(".mh-gw-tr").length, 1);
   assert.ok(root.querySelector(".mh-gw-tr").textContent.includes("alpha"));
+});
+
+test("drawer exposes per-server Code Mode switch only under per-server mode, unlocks read-only/timeout, and updates telemetry label", async t => {
+  const h = setup(t);
+  h.overview.gateway.routingMode = "per-server";
+  h.overview.gateway.perServerCodeMode = false;
+  h.overview.gateway.codeModeCoexist = false;
+  h.overview.gateway.codeModeReadOnly = false;
+
+  // Per-server mode shows switch defaulting OFF, without read-only switch or /mcp/code URL
+  await h.open();
+  const toggle = h.render().querySelector('[data-keep-focus="gateway-per-server-code"]');
+  assert.ok(toggle, "per-server Code Mode switch must render under per-server mode");
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+  assert.equal(h.render().querySelector('[data-keep-focus="gateway-code-readonly"]'), null);
+  assert.equal(
+    h.render().querySelectorAll(".mh-gw-script-summary").some((el) => el.textContent.includes("/mcp/code")),
+    false,
+    "shared /mcp/code endpoint preview must stay hidden when only per-server mode is active",
+  );
+
+  // Hidden when switching to unified or code mode
+  await h.render().querySelector('[data-keep-focus="gateway-routing-unified"]').fire("click");
+  assert.equal(h.render().querySelector('[data-keep-focus="gateway-per-server-code"]'), null);
+  await h.render().querySelector('[data-keep-focus="gateway-routing-code"]').fire("click");
+  assert.equal(h.render().querySelector('[data-keep-focus="gateway-per-server-code"]'), null);
+
+  // Back to per-server -> enable perServerCodeMode -> shows single read-only switch and unlocks timeout without showing /mcp/code URL
+  await h.render().querySelector('[data-keep-focus="gateway-routing-per-server"]').fire("click");
+  await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
+  const drawer = h.render().querySelector(".mh-gw-drawer");
+  assert.equal(drawer.querySelectorAll('[data-keep-focus="gateway-code-readonly"]').length, 1);
+  assert.equal(drawer.querySelector('[data-keep-focus="gateway-code-timeout"]').disabled, false);
+  assert.equal(
+    drawer.querySelectorAll(".mh-gw-script-summary").some((el) => el.textContent.includes("/mcp/code")),
+    false,
+    "shared /mcp/code endpoint preview must stay hidden when only perServerCodeMode is enabled",
+  );
+
+  await drawer.querySelector(".mh-gw-save-config-btn").fire("click");
+  await h.state._gwQueue;
+  assert.equal(h.calls.at(-1).method, "gateway/set-config");
+  assert.equal(h.calls.at(-1).params.routingMode, "per-server");
+  assert.equal(h.calls.at(-1).params.perServerCodeMode, true);
+
+  // Telemetry shows "Per-server · Code" / "分服务 · Code" when active
+  h.state.overview.gateway.perServerCodeMode = true;
+  assert.ok(h.render().textContent.includes("Per-server · Code"));
+  h.ctx.t = createTranslator("zh-CN");
+  assert.ok(h.render().textContent.includes("分服务 · Code"));
+
+  // Cached tools drawer shows plain names when perServerCodeMode is OFF, and Code `tools.*` format when ON (even for 2 tools)
+  const up = h.state.overview.gateway.runtime.upstreams[0];
+  up.cachedToolCount = 2;
+  up.cachedTools = [
+    { name: "Echo", description: "Find NEEDLE" },
+    { name: "dashed-tool", description: "" },
+  ];
+  h.state.overview.gateway.perServerCodeMode = false;
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  let toolsDrawer = h.render().querySelector(".mh-gw-tools-drawer");
+  assert.ok(toolsDrawer.querySelector(".mh-gw-dr-sub").textContent.endsWith("/mcp/echo"));
+  assert.deepEqual(
+    toolsDrawer.querySelectorAll(".mh-gw-tool-name").map((n) => n.textContent),
+    ["Echo", "dashed-tool"],
+  );
+
+  h.state.overview.gateway.perServerCodeMode = true;
+  toolsDrawer = h.render().querySelector(".mh-gw-tools-drawer");
+  assert.ok(toolsDrawer.querySelector(".mh-gw-dr-sub").textContent.includes("/mcp/echo (Code · tools.*)"));
+  assert.deepEqual(
+    toolsDrawer.querySelectorAll(".mh-gw-tool-name").map((n) => n.textContent),
+    ["tools.Echo", 'tools["dashed-tool"]'],
+  );
+
+  // Servers tab route tooltip reflects Per-Server Code Mode ON vs OFF
+  const srvState = {
+    overview: {
+      ...h.state.overview,
+      servers: [{
+        id: "s",
+        name: "echo",
+        enabled: true,
+        isGatewayHosted: true,
+        gatewaySlug: "echo",
+        transport: { type: "stdio", command: "node" },
+        targets: [],
+        targetStatuses: {},
+      }],
+    },
+    selectedServerIds: new Set(),
+    probingIds: new Set(),
+    applyingServerIds: new Set(),
+    expandedGroups: new Set(),
+    probes: {},
+    oauthPendingById: {},
+    search: "",
+    transportFilter: "all",
+    statusFilter: "all",
+  };
+  const srvCtx = {
+    state: srvState,
+    api: h.ctx.api,
+    t: createTranslator("en"),
+    render() {},
+    showToast() {},
+    managedTargets: () => [],
+  };
+  srvState.overview.gateway.perServerCodeMode = false;
+  assert.equal(renderServersTab(srvCtx).querySelector(".mh-cell-transport").getAttribute("title"), "/mcp/echo");
+  srvState.overview.gateway.perServerCodeMode = true;
+  assert.equal(renderServersTab(srvCtx).querySelector(".mh-cell-transport").getAttribute("title"), "/mcp/echo (Code · tools.*)");
 });

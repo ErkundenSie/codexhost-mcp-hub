@@ -60,9 +60,10 @@ function safeSerializeValue(value) {
   return outputTruncated ? `${text.slice(0, MAX_RESULT_CHARS)}...[truncated]` : text;
 }
 
-const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => {
+const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson, defaultSlugJson) => {
   "use strict";
   const slugs = JSON.parse(slugsJson);
+  const defaultSlug = JSON.parse(defaultSlugJson);
 
   const ensureArgs = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -143,18 +144,36 @@ const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => 
     },
   });
 
-  const callTool = (server, tool, args = {}) =>
-    rpc("callTool", {
+  const callTool = (...args) => {
+    if (defaultSlug && (args.length === 1 || (args.length === 2 && typeof args[1] !== "string"))) {
+      return rpc("callTool", {
+        server: defaultSlug,
+        tool: String(args[0] || ""),
+        arguments: ensureArgs(args.length === 1 || args[1] === undefined ? {} : args[1]),
+      });
+    }
+    const [server, tool, toolArgs = {}] = args;
+    return rpc("callTool", {
       server: String(server || ""),
       tool: String(tool || ""),
-      arguments: ensureArgs(args),
+      arguments: ensureArgs(toolArgs),
     });
+  };
 
-  const listTools = (server = "", query = "") =>
-    rpc("listTools", {
-      server: String(server || ""),
+  const listTools = (...args) => {
+    if (defaultSlug && args.length === 1) {
+      const arg = String(args[0] || "");
+      return rpc("listTools", {
+        server: defaultSlug,
+        query: arg.trim().toLowerCase() === defaultSlug.toLowerCase() ? "" : arg,
+      });
+    }
+    const [server = "", query = ""] = args;
+    return rpc("listTools", {
+      server: defaultSlug || String(server || ""),
       query: String(query || ""),
     });
+  };
 
   const formatLogArgs = (args) =>
     args.map((v) => {
@@ -191,6 +210,9 @@ const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => 
     await Promise.all(Array.from({ length: Math.min(size, concurrency, 64) }, worker));
     return results;
   };
+  if (defaultSlug) {
+    globalThis.tools = makeServerProxy(defaultSlug);
+  }
   globalThis.mcp = mcp;
   globalThis.callTool = callTool;
   globalThis.listTools = listTools;
@@ -202,7 +224,7 @@ const VM_BOOTSTRAP_SOURCE = `((hostCall, hostLog, hostAt, hostBt, slugsJson) => 
   return { mcp, callTool, listTools, console: sandboxConsole };
 })`;
 
-async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
+async function runCode({ code, slugs = [], defaultSlug = "", timeoutMs = 30_000 }) {
   const sandbox = Object.assign(Object.create(null), {
     URL,
     URLSearchParams,
@@ -240,7 +262,7 @@ async function runCode({ code, slugs = [], timeoutMs = 30_000 }) {
 
   const bootstrap = new vm.Script(VM_BOOTSTRAP_SOURCE, { filename: "code-mode-bootstrap.js" })
     .runInContext(context, { timeout: 2000 });
-  const bindings = bootstrap(hostCall, hostLog, hostAt, hostBt, JSON.stringify(slugs));
+  const bindings = bootstrap(hostCall, hostLog, hostAt, hostBt, JSON.stringify(slugs), JSON.stringify(String(defaultSlug || "")));
 
   const wrapped = `(async (mcp, callTool, listTools, console) => {\n"use strict";\n${String(code || "")}\n})`;
   const script = new vm.Script(wrapped, { filename: "code-mode.js" });

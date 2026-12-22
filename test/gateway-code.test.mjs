@@ -1032,3 +1032,328 @@ test("Warm slot survives concurrent completions, resets idle timer and recovers 
   assert.equal(h.gateway.warmRunner, null);
   assert.ok(last.exitCode !== null || last.signalCode !== null);
 });
+
+test("Per-Server Code Mode applies tiered wrapping, inline signatures, flat tools shorthand, strict overflow isolation, prompts/resources passthrough, and clean disable", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-per-server-code-"));
+  const token = generateGatewayToken();
+  const calledByServer = { one: [], two: [], three: [] };
+  const hangGate = deferred();
+  const hangEntered = deferred();
+  const toolsByPath = {
+    // Medium tier (6 tools: 6..20) -> Code Mode + inline compact signatures in code_execute description
+    "/one": [
+      { name: "read", description: "Read data from one", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+      { name: "big_read", description: "Return large payload from one", inputSchema: { type: "object" } },
+      { name: "dashed-tool", description: "Tool with hyphenated name", inputSchema: { type: "object" } },
+      { name: "inspect", description: "Inspect record details", inputSchema: { type: "object" } },
+      { name: "delete_item", description: "Delete item in one", inputSchema: { type: "object" } },
+      { name: "hang", description: "Hang until cancelled", inputSchema: { type: "object" } },
+    ],
+    // Small tier (2 tools, e.g. context7) -> ALSO wraps in Code Mode with inline signatures for 0-round chaining
+    "/two": [
+      { name: "read", description: "Read data from two", inputSchema: { type: "object" } },
+      { name: "ping", description: "Ping server two", inputSchema: { type: "object" } },
+    ],
+    // Large tier (22 tools: > 20) -> Code Mode WITHOUT inlining all signatures into code_execute description
+    "/three": Array.from({ length: 22 }, (_, i) => ({
+      name: `query_item_${i}`,
+      description: `Query item number ${i} from server three`,
+      inputSchema: { type: "object", properties: { filter: { type: "string" } } },
+    })),
+  };
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const key = req.url === "/three" ? "three" : req.url === "/two" ? "two" : "one";
+    const reply = (result) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    };
+    if (msg.method === "initialize") {
+      reply({ protocolVersion: "2025-03-26", capabilities: { tools: {}, prompts: {}, resources: {} } });
+    } else if (msg.method === "tools/list") {
+      reply({ tools: toolsByPath[req.url] || [] });
+    } else if (msg.method === "prompts/list") {
+      reply({ prompts: [{ name: `prompt-${key}` }] });
+    } else if (msg.method === "resources/list") {
+      reply({ resources: [{ uri: `mem://${key}/doc`, name: `doc-${key}` }] });
+    } else if (msg.method === "tools/call") {
+      calledByServer[key].push(msg.params.name);
+      if (msg.params.name === "big_read") {
+        reply({ content: [{ type: "text", text: JSON.stringify({ payload: "OVERFLOW-ONE-MARKER-" + "x".repeat(6000) }) }] });
+        return;
+      }
+      if (msg.params.name === "hang") {
+        hangEntered.resolve();
+        await hangGate.promise;
+      }
+      reply({ content: [{ type: "text", text: `from:${key}:${msg.params.name}` }] });
+    } else {
+      res.writeHead(202).end();
+    }
+  });
+  const overflowDir = path.join(dir, "overflow");
+  const gateway = new LocalMcpGateway({ home: dir, overflowDir });
+  t.after(async () => {
+    hangGate.resolve();
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [
+    { id: "one", name: "one", enabled: true, targets: ["codex"], transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/one` } },
+    { id: "two", name: "two", enabled: true, targets: ["codex"], transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/two` } },
+    { id: "three", name: "three", enabled: true, targets: ["codex"], transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/three` } },
+  ];
+  const baseCfg = {
+    enabled: true,
+    port,
+    token,
+    routingMode: "per-server",
+    perServerCodeMode: true,
+    codeModeCoexist: false,
+    codeModeReadOnly: false,
+    outputMaxChars: 2000,
+    hostedServerIds: ["one", "two", "three"],
+  };
+  await gateway.reconcile({ gatewayConfig: baseCfg, servers });
+
+  const post = async (pathname, body) => {
+    const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null };
+  };
+
+  // 1. /mcp/code stays closed (404) when only perServerCodeMode is ON
+  const codeEndpointRes = await post("/mcp/code", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.equal(codeEndpointRes.status, 404);
+  assert.equal(gateway.isSharedCodeEndpointEnabled(), false);
+  assert.equal(gateway.isPerServerCodeModeActive(), true);
+  assert.equal(gateway.isCodeModeEnabled(), true);
+
+  // 2. Small tier (two, 2 tools, like context7): wraps in Code Mode with inline signatures for 0-round chaining
+  const twoToolsRes = await post("/mcp/two", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  assert.equal(twoToolsRes.status, 200);
+  const twoTools = twoToolsRes.json.result.tools;
+  assert.deepEqual(twoTools.map((x) => x.name), ["code_search_tools", "code_execute", "hub_read_overflow"]);
+  assert.equal(Object.hasOwn(twoTools[0].inputSchema.properties, "server"), false);
+  assert.match(twoTools[1].description, /ONLY to scoped MCP server "two"/);
+  assert.match(twoTools[1].description, /tools\.read\(\{\}\)/);
+  assert.match(twoTools[1].description, /tools\.ping\(\{\}\)/);
+  const twoChainedExec = await post("/mcp/two", {
+    jsonrpc: "2.0", id: 20, method: "tools/call",
+    params: {
+      name: "code_execute",
+      arguments: { code: `const a = await tools.read({}); const b = await tools.ping({}); return [a.text, b.text];` },
+    },
+  });
+  assert.deepEqual(JSON.parse(twoChainedExec.json.result.content[0].text), ["from:two:read", "from:two:ping"]);
+
+  // 3. Medium tier (one, 6 tools): wraps in Code Mode, inlines compact tools.* signatures, omits server arg, dynamic example
+  const oneToolsRes = await post("/mcp/one", { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} });
+  assert.equal(oneToolsRes.status, 200);
+  const oneTools = oneToolsRes.json.result.tools;
+  assert.deepEqual(oneTools.map((x) => x.name), ["code_search_tools", "code_execute", "hub_read_overflow"]);
+  assert.equal(Object.hasOwn(oneTools[0].inputSchema.properties, "server"), false);
+  assert.match(oneTools[0].description, /"one"/);
+  assert.match(oneTools[0].description, /tools\.<tool>\(args\)/);
+  assert.match(oneTools[1].description, /ONLY to scoped MCP server "one"/);
+  assert.match(oneTools[1].description, /tools\.read\(\{ id\?: string \}\)/);
+  assert.match(oneTools[1].description, /tools\["dashed-tool"\]\(\{\}\)/);
+  assert.match(oneTools[1].inputSchema.properties.code.description, /tools\.read\(\{\}\)/);
+  assert.doesNotMatch(oneTools[1].inputSchema.properties.code.description, /mcp\.dbx/);
+
+  // 4. Large tier (three, 22 tools > 20): wraps in Code Mode WITHOUT inlining all 22 signatures
+  const threeToolsRes = await post("/mcp/three", { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
+  assert.equal(threeToolsRes.status, 200);
+  const threeTools = threeToolsRes.json.result.tools;
+  assert.deepEqual(threeTools.map((x) => x.name), ["code_search_tools", "code_execute", "hub_read_overflow"]);
+  assert.doesNotMatch(threeTools[1].description, /query_item_0/);
+  assert.doesNotMatch(threeTools[1].description, /Available tools on "three"/);
+  assert.match(threeTools[1].inputSchema.properties.code.description, /tools\.query_item_0\(\{\}\)/);
+
+  // 5. Inside /mcp/one: ignores bogus server filter, returns tools.* expressions, supports flat shorthand, shadowing & VM isolation
+  const searchOne = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 5, method: "tools/call",
+    params: { name: "code_search_tools", arguments: { server: "wrong-server" } },
+  });
+  const searchData = JSON.parse(searchOne.json.result.content[0].text);
+  assert.deepEqual(searchData.servers.map((s) => s.slug), ["one"]);
+  assert.ok(searchData.tools.some((x) => x.call === "tools.read({ id?: string })"));
+  assert.ok(searchData.tools.some((x) => x.call === 'tools["dashed-tool"]({})'));
+
+  const execOne = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 6, method: "tools/call",
+    params: {
+      name: "code_execute",
+      arguments: {
+        code: `
+          const catalog = await listTools("big");
+          const flatOk = await tools.read({});
+          const dashedOk = await tools["dashed-tool"]({});
+          const shortCallOk = await callTool("read", {});
+          const shortCallUndefOk = await callTool("read", undefined);
+          let shortCallNullErr = "";
+          try { await callTool("read", null); } catch (e) { shortCallNullErr = e.name + ": " + e.message; }
+          const mcpOk = await mcp.one.read({});
+          let crossError = "";
+          try { await mcp.three.query_item_0({}); } catch (e) { crossError = e.message; }
+          let escapeErr = "";
+          try { tools.read({}).constructor.constructor("return process")(); } catch (e) { escapeErr = e.message; }
+          return {
+            bigHits: catalog.tools.map(t => t.tool),
+            flatOk: flatOk.text,
+            dashedOk: dashedOk.text,
+            shortCallOk: shortCallOk.text,
+            shortCallUndefOk: shortCallUndefOk.text,
+            shortCallNullErr,
+            mcpOk: mcpOk.text,
+            crossError,
+            escapeErr,
+          };
+        `,
+      },
+    },
+  });
+  const execData = JSON.parse(execOne.json.result.content[0].text);
+  assert.deepEqual(execData.bigHits, ["big_read"]);
+  assert.equal(execData.flatOk, "from:one:read");
+  assert.equal(execData.dashedOk, "from:one:dashed-tool");
+  assert.equal(execData.shortCallOk, "from:one:read");
+  assert.equal(execData.shortCallUndefOk, "from:one:read");
+  assert.match(execData.shortCallNullErr, /^TypeError: .*must be an object/i);
+  assert.equal(execData.mcpOk, "from:one:read");
+  assert.match(execData.crossError, /not hosted in this target scope/i);
+  assert.match(execData.escapeErr, /Code generation from strings disallowed/i);
+  assert.deepEqual(calledByServer.three, [], "server three must never receive a cross-server call from /mcp/one");
+
+  // Declaring `const tools = ...` in user code must not collide with globalThis.tools
+  const shadowRes = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 60, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `const tools = (await listTools()).tools.length; return tools;` } },
+  });
+  assert.equal(shadowRes.json.result.isError, undefined);
+  assert.equal(JSON.parse(shadowRes.json.result.content[0].text), 6);
+
+  // 6. Overflow isolation between /mcp/one and /mcp/three + strict rejection of unindexed orphan file
+  const spillExec = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `return (await tools.big_read({})).json.payload;` } },
+  });
+  const spillText = spillExec.json.result.content.map((b) => b.text).join("\n");
+  const idMatch = spillText.match(/(msh-[A-Za-z0-9_-]+\.(?:json|txt))/);
+  assert.ok(idMatch, `expected overflow ID in compressed output, got: ${spillText.slice(0, 300)}`);
+  const overflowId = idMatch[1];
+
+  const readSameTool = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 8, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: overflowId, query: "OVERFLOW-ONE-MARKER" } },
+  });
+  assert.notEqual(readSameTool.json.result.isError, true);
+
+  const readSameCode = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 9, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `const r = await readOverflow(${JSON.stringify(overflowId)}, { query: "OVERFLOW-ONE-MARKER" }); return { isError: r.isError, hits: r.json?.matches?.length || 0 };` } },
+  });
+  assert.deepEqual(JSON.parse(readSameCode.json.result.content[0].text), { isError: false, hits: 1 });
+
+  const readOtherTool = await post("/mcp/three", {
+    jsonrpc: "2.0", id: 10, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: overflowId, query: "OVERFLOW-ONE-MARKER" } },
+  });
+  assert.equal(readOtherTool.json.result.isError, true);
+  assert.match(readOtherTool.json.result.content[0].text, /different AI target scope/i);
+
+  const readOtherCode = await post("/mcp/three", {
+    jsonrpc: "2.0", id: 11, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `const r = await readOverflow(${JSON.stringify(overflowId)}, { query: "OVERFLOW-ONE-MARKER" }); return r.isError;` } },
+  });
+  assert.equal(JSON.parse(readOtherCode.json.result.content[0].text), true);
+
+  // Overflow isolation with ?target=codex: same target + same server allowed; same target + other server or no target + same server denied
+  const spillTargetExec = await post("/mcp/one?target=codex", {
+    jsonrpc: "2.0", id: 110, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `return (await tools.big_read({})).json.payload;` } },
+  });
+  const spillTargetText = spillTargetExec.json.result.content.map((b) => b.text).join("\n");
+  const targetOverflowId = spillTargetText.match(/(msh-[A-Za-z0-9_-]+\.(?:json|txt))/)[1];
+
+  const readTargetSame = await post("/mcp/one?target=codex", {
+    jsonrpc: "2.0", id: 111, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: targetOverflowId, query: "OVERFLOW-ONE-MARKER" } },
+  });
+  assert.notEqual(readTargetSame.json.result.isError, true);
+
+  const readTargetOtherServer = await post("/mcp/three?target=codex", {
+    jsonrpc: "2.0", id: 112, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: targetOverflowId, query: "OVERFLOW-ONE-MARKER" } },
+  });
+  assert.equal(readTargetOtherServer.json.result.isError, true);
+  assert.match(readTargetOtherServer.json.result.content[0].text, /different AI target scope/i);
+
+  const readTargetNone = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 113, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: targetOverflowId, query: "OVERFLOW-ONE-MARKER" } },
+  });
+  assert.equal(readTargetNone.json.result.isError, true);
+  assert.match(readTargetNone.json.result.content[0].text, /different AI target scope/i);
+
+  const orphanId = "msh-orphan-unindexed.txt";
+  await writeFile(path.join(overflowDir, orphanId), "secret orphan content", "utf8");
+  const orphanRead = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 12, method: "tools/call",
+    params: { name: "hub_read_overflow", arguments: { id: orphanId } },
+  });
+  assert.equal(orphanRead.json.result.isError, true);
+  assert.match(orphanRead.json.result.content[0].text, /not indexed or has expired/i);
+
+  // 7. prompts/list and resources/list still pass through to upstream "one"
+  const promptsRes = await post("/mcp/one", { jsonrpc: "2.0", id: 13, method: "prompts/list", params: {} });
+  assert.deepEqual(promptsRes.json.result.prompts, [{ name: "prompt-one" }]);
+  const resourcesRes = await post("/mcp/one", { jsonrpc: "2.0", id: 14, method: "resources/list", params: {} });
+  assert.deepEqual(resourcesRes.json.result.resources, [{ uri: "mem://one/doc", name: "doc-one" }]);
+
+  // 8. codeModeReadOnly: true hides write tools from both inline signatures and search, and blocks execution
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, codeModeReadOnly: true }, servers });
+  const roToolsList = await post("/mcp/one", { jsonrpc: "2.0", id: 15, method: "tools/list", params: {} });
+  assert.doesNotMatch(roToolsList.json.result.tools[1].description, /delete_item/);
+  const roSearch = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 16, method: "tools/call",
+    params: { name: "code_search_tools", arguments: {} },
+  });
+  const roPayload = JSON.parse(roSearch.json.result.content[0].text);
+  assert.equal(roPayload.readOnlyGuard, true);
+  assert.equal(roPayload.tools.some((x) => x.tool === "delete_item"), false);
+  const roExec = await post("/mcp/one", {
+    jsonrpc: "2.0", id: 17, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `try { await tools.delete_item({}); return "bad"; } catch (e) { return e.message; }` } },
+  });
+  assert.match(roExec.json.result.content[0].text, /read-only guard/i);
+  assert.equal(calledByServer.one.includes("delete_item"), false);
+
+  // 9. Disabling perServerCodeMode aborts active run, retires warm runner, and restores transparent tools
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, codeModeReadOnly: false }, servers });
+  const activeRun = post("/mcp/one", {
+    jsonrpc: "2.0", id: 18, method: "tools/call",
+    params: { name: "code_execute", arguments: { code: `await tools.hang({}); return "done";` } },
+  });
+  await hangEntered.promise;
+  await gateway.reconcile({ gatewayConfig: { ...baseCfg, perServerCodeMode: false }, servers });
+  const abortedRes = await activeRun;
+  assert.equal(abortedRes.json.result.isError, true);
+  assert.equal(abortedRes.json.result.structuredContent.execution.status, "cancelled");
+  assert.equal(gateway.warmRunner, null);
+
+  const transparentTools = await post("/mcp/one", { jsonrpc: "2.0", id: 19, method: "tools/list", params: {} });
+  assert.deepEqual(
+    transparentTools.json.result.tools.map((x) => x.name),
+    ["read", "big_read", "dashed-tool", "inspect", "delete_item", "hang", "hub_read_overflow"],
+  );
+});

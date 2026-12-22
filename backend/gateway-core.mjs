@@ -37,6 +37,8 @@ import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-o
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
 const MAX_CODE_MODE_CALLS = 50;
+const PER_SERVER_INLINE_MAX_TOOLS = 20;
+const PER_SERVER_INLINE_MAX_CHARS = 2400;
 const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CATALOG_ERROR_COOLDOWN_MS = 60 * 1000;
 const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param|invalid argument|unknown method)\b/i;
@@ -1484,6 +1486,7 @@ export class LocalMcpGateway {
       routingMode: "per-server",
       endpointName: "mcp-sync-hub",
       unifiedLazyLoad: false,
+      perServerCodeMode: false,
       codeModeCoexist: false,
       codeModeEndpointName: "mcp-code",
       codeModeTimeoutSec: 30,
@@ -1559,8 +1562,22 @@ export class LocalMcpGateway {
     return `http://127.0.0.1:${port}/mcp${qs}`;
   }
 
-  isCodeModeEnabled() {
+  isSharedCodeEndpointEnabled() {
     return this.config.routingMode === "code" || Boolean(this.config.codeModeCoexist);
+  }
+
+  isPerServerCodeModeActive() {
+    return this.config.routingMode === "per-server" && Boolean(this.config.perServerCodeMode);
+  }
+
+  isCodeModeEnabled() {
+    return this.isSharedCodeEndpointEnabled() || this.isPerServerCodeModeActive();
+  }
+
+  isCodeModeActiveForEndpoint(slug) {
+    if (slug === "code") return this.isSharedCodeEndpointEnabled();
+    if (slug) return this.isPerServerCodeModeActive();
+    return false;
   }
 
   #rebuildRoutingTables(servers, hostedServerIds) {
@@ -1635,7 +1652,8 @@ export class LocalMcpGateway {
     const prevPort = this.boundPort;
     const prevIdle = this.config.idleSleepSeconds;
     const prevToken = this.config.token;
-    const prevCodeModeEnabled = this.isCodeModeEnabled();
+    const prevSharedCodeEndpoint = this.isSharedCodeEndpointEnabled();
+    const prevPerServerCodeMode = this.isPerServerCodeModeActive();
     const prevCodeModeReadOnly = Boolean(this.config.codeModeReadOnly);
     const prevUnifiedLazy = Boolean(this.config.unifiedLazyLoad);
     const prevOverflowReader = this.#isOverflowReaderEnabled();
@@ -1659,7 +1677,8 @@ export class LocalMcpGateway {
 
     if (
       prevToken !== this.config.token ||
-      prevCodeModeEnabled !== this.isCodeModeEnabled() ||
+      prevSharedCodeEndpoint !== this.isSharedCodeEndpointEnabled() ||
+      prevPerServerCodeMode !== this.isPerServerCodeModeActive() ||
       prevCodeModeReadOnly !== Boolean(this.config.codeModeReadOnly) ||
       prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
       prevOverflowReader !== this.#isOverflowReaderEnabled()
@@ -2012,8 +2031,15 @@ export class LocalMcpGateway {
     };
   }
 
+  #resolveOverflowScope(slug, targetId, isPerServerCode) {
+    if (isPerServerCode) {
+      return targetId ? `${targetId}:server:${slug}` : `server:${slug}`;
+    }
+    return targetId || "";
+  }
+
   async #handleReadOverflow(args = {}, targetId = "") {
-    return readOverflowOutput(this.overflowDir, { ...args, requestTargetId: targetId || "" });
+    return readOverflowOutput(this.overflowDir, { ...args, requestTargetId: targetId || "", strictScope: true });
   }
 
   async #applyOutputCompression(result, { serverSlug = "mcp", toolName = "tool", targetId = "", readerToolName = "hub_read_overflow" } = {}) {
@@ -2109,7 +2135,42 @@ export class LocalMcpGateway {
     return true;
   }
 
-  async #ensureCatalogForServers(scopeServers, signal = null) {
+  #getValidCachedTools(server) {
+    if (!server) return null;
+    const cached = this.catalog[server.id];
+    if (cached && cached.transportSig === transportSignature(server.transport) && Array.isArray(cached.tools)) {
+      return cached.tools;
+    }
+    return null;
+  }
+
+  #formatSingleServerToolExpr(toolName, paramsSig = "") {
+    const safeProp = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+    const target = safeProp.test(toolName) ? `tools.${toolName}` : `tools[${JSON.stringify(toolName)}]`;
+    return `${target}(${paramsSig ? `{ ${paramsSig} }` : "{}"})`;
+  }
+
+  #buildInlineSingleServerSignatures(server, readOnly) {
+    const cachedTools = this.#getValidCachedTools(server);
+    if (!cachedTools) return null;
+    const available = readOnly
+      ? cachedTools.filter((tool) => classifyCodeModeReadOnly(String(tool?.name || ""), tool).allowed)
+      : cachedTools;
+    if (available.length === 0 || available.length > PER_SERVER_INLINE_MAX_TOOLS) return null;
+    const lines = [];
+    for (const tool of available) {
+      const name = String(tool?.name || "").trim();
+      if (!name) continue;
+      const expr = this.#formatSingleServerToolExpr(name, formatCompactParamsSignature(tool?.inputSchema, 10));
+      const desc = String(tool?.description || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      lines.push(desc ? `- \`${expr}\` — ${desc}` : `- \`${expr}\``);
+    }
+    if (lines.length === 0) return null;
+    const block = lines.join("\n");
+    return block.length > PER_SERVER_INLINE_MAX_CHARS ? null : block;
+  }
+
+  async #ensureCatalogForServers(scopeServers, signal = null, { sleepAfterProbe = false } = {}) {
     if (signal?.aborted) throw requestCancelledError();
     const syncRefresh = [];
     const backgroundRefresh = [];
@@ -2118,7 +2179,7 @@ export class LocalMcpGateway {
       const cached = this.catalog[s.id];
       const hasValidCache = Boolean(cached && cached.transportSig === sig && Array.isArray(cached.tools));
       if (!hasValidCache) {
-        syncRefresh.push({ server: s, force: false, sleepAfterProbe: false });
+        syncRefresh.push({ server: s, force: false, sleepAfterProbe });
         continue;
       }
       if (await this.#detectStdioFileMtimeNewer(s.transport, cached.probedAt)) {
@@ -2150,26 +2211,58 @@ export class LocalMcpGateway {
     if (signal?.aborted) throw requestCancelledError();
   }
 
-  #buildCodeModeToolDefinitions(scopeServers) {
+  #buildCodeModeToolDefinitions(scopeServers, { singleServerSlug = null } = {}) {
     const slugs = scopeServers.map((s) => this.slugByServerId.get(s.id) || gatewaySlugForServer(s.name, s.id));
-    const serverHint = slugs.length > 0 ? slugs.join(", ") : "(none)";
+    const serverHint = singleServerSlug || (slugs.length > 0 ? slugs.join(", ") : "(none)");
     const readOnly = Boolean(this.config.codeModeReadOnly);
+    const singleServer = singleServerSlug ? (scopeServers[0] || null) : null;
+    const inlineSignatures = singleServer ? this.#buildInlineSingleServerSignatures(singleServer, readOnly) : null;
+    let sampleCallExpr = "mcp.dbx.dbx_list_tables({})";
+    if (singleServerSlug) {
+      const cachedTools = this.#getValidCachedTools(singleServer) || [];
+      const availableTools = readOnly
+        ? cachedTools.filter((tool) => classifyCodeModeReadOnly(String(tool?.name || ""), tool).allowed)
+        : cachedTools;
+      const sampleToolName = String(availableTools.find((tool) => String(tool?.name || "").trim())?.name || "list_items").trim();
+      sampleCallExpr = this.#formatSingleServerToolExpr(sampleToolName, "");
+    }
+    const searchScopeDesc = singleServerSlug
+      ? `Discover tools on hosted MCP server "${singleServerSlug}" before calling code_execute. ` +
+        (inlineSignatures
+          ? "Compact signatures are already listed in code_execute, so you can call tools directly or pass includeSchema: true here for full JSON schemas. "
+          : "")
+      : `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. `;
+    const searchReturnDesc = singleServerSlug
+      ? "Returns each tool's JS invocation path `tools.<tool>(args)` and compact parameter signatures."
+      : "Returns each tool's JS invocation path `mcp[\"<server>\"][\"<tool>\"](args)` and compact parameter signatures.";
+    const searchProperties = {
+      ...(singleServerSlug
+        ? {}
+        : { server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." } }),
+      query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
+      includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema for matched tools." },
+      limit: { type: "integer", minimum: 1, maximum: 200, description: "Max tools to return (default 40)." },
+    };
+    const execScopeDesc = singleServerSlug
+      ? `Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access ONLY to scoped MCP server "${singleServerSlug}" via ` +
+        `\`await tools.<tool>(args)\` / \`await tools["<tool>"](args)\` / \`await callTool("<tool>", args)\` ` +
+        `(also compatible with \`await mcp[${JSON.stringify(singleServerSlug)}]["<tool>"](args)\`) and \`await listTools(query?)\`. `
+      : "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
+        "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. ";
+    const inlineBlock = inlineSignatures
+      ? `\nAvailable tools on "${singleServerSlug}" (call directly without needing code_search_tools first):\n${inlineSignatures}\n`
+      : "";
     return [
       {
         name: "code_search_tools",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         description:
-          `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. ` +
+          searchScopeDesc +
           (readOnly ? "Read-only guard is enabled: write/destructive tools are hidden and blocked. " : "") +
-          "Returns each tool's JS invocation path `mcp[\"<server>\"][\"<tool>\"](args)` and compact parameter signatures.",
+          searchReturnDesc,
         inputSchema: {
           type: "object",
-          properties: {
-            server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." },
-            query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
-            includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema for matched tools." },
-            limit: { type: "integer", minimum: 1, maximum: 200, description: "Max tools to return (default 40)." },
-          },
+          properties: searchProperties,
         },
       },
       {
@@ -2178,9 +2271,9 @@ export class LocalMcpGateway {
           ? { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }
           : { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
         description:
-          "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
-          "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. " +
+          execScopeDesc +
           (readOnly ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. " : "") +
+          inlineBlock +
           "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
           "Filter and aggregate first; return only needed fields. Use await mapLimit(items, concurrency, fn) for independent reads. " +
           (this.#isOverflowReaderEnabled()
@@ -2194,7 +2287,7 @@ export class LocalMcpGateway {
           properties: {
             code: {
               type: "string",
-              description: "Async JavaScript function body (supports `await` and `return`). Example: `const r = await mcp.dbx.dbx_list_tables({}); return r.json?.slice(0, 5);`",
+              description: `Async JavaScript function body (supports \`await\` and \`return\`). Example: \`const r = await ${sampleCallExpr}; return r.json;\``,
             },
             timeoutMs: {
               type: "integer",
@@ -2209,12 +2302,13 @@ export class LocalMcpGateway {
     ];
   }
 
-  #formatToolSummaryForCodeMode(server, slug, tool, includeSchema) {
+  #formatToolSummaryForCodeMode(server, slug, tool, includeSchema, { singleServer = false } = {}) {
     const paramsSig = formatCompactParamsSignature(tool?.inputSchema, 12);
     const safeProp = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
     const argsExpr = paramsSig ? `{ ${paramsSig} }` : "{}";
-    const callExpr =
-      safeProp.test(slug) && safeProp.test(tool.name)
+    const callExpr = singleServer
+      ? this.#formatSingleServerToolExpr(tool.name, paramsSig)
+      : safeProp.test(slug) && safeProp.test(tool.name)
         ? `mcp.${slug}.${tool.name}(${argsExpr})`
         : `mcp[${JSON.stringify(slug)}][${JSON.stringify(tool.name)}](${argsExpr})`;
     return {
@@ -2228,9 +2322,9 @@ export class LocalMcpGateway {
     };
   }
 
-  async #handleCodeSearchTools(scopeServers, args = {}, signal = null) {
+  async #handleCodeSearchTools(scopeServers, args = {}, signal = null, { singleServerSlug = null } = {}) {
     await this.#ensureCatalogForServers(scopeServers, signal);
-    const serverFilter = String(args?.server || "").trim().toLowerCase();
+    const serverFilter = singleServerSlug ? "" : String(args?.server || "").trim().toLowerCase();
     const rawQuery = String(args?.query || "").trim();
     const includeSchema = Boolean(args?.includeSchema);
     const limit = Math.max(1, Math.min(200, Number(args?.limit) || 40));
@@ -2281,7 +2375,9 @@ export class LocalMcpGateway {
     }
 
     const { totalMatched, selected } = searchScopedTools(candidates, rawQuery, limit);
-    const matches = selected.map((c) => this.#formatToolSummaryForCodeMode(c.server, c.slug, c.tool, includeSchema));
+    const matches = selected.map((c) =>
+      this.#formatToolSummaryForCodeMode(c.server, c.slug, c.tool, includeSchema, { singleServer: Boolean(singleServerSlug) }),
+    );
 
     return {
       content: [
@@ -2428,7 +2524,7 @@ export class LocalMcpGateway {
     });
   }
 
-  async #runCodeModeScript(scopeServers, args = {}, targetId = "", signal = null) {
+  async #runCodeModeScript(scopeServers, args = {}, targetId = "", signal = null, endpointSlug = "code") {
     const code = typeof args?.code === "string" ? args.code : "";
     if (!code.trim()) {
       return {
@@ -2446,6 +2542,8 @@ export class LocalMcpGateway {
       return { isError: true, content: [{ type: "text", text: requestCancelledError().message }] };
     }
 
+    const defaultSlug = endpointSlug && endpointSlug !== "code" ? endpointSlug : "";
+    const overflowScope = this.#resolveOverflowScope(defaultSlug, targetId, Boolean(defaultSlug));
     const executionId = randomUUID();
     const startedAt = Date.now();
     const requestToken = this.config.token;
@@ -2561,7 +2659,11 @@ export class LocalMcpGateway {
             this.activeCodeRunners.delete(child);
             this.#prewarm();
           })
-          .then(() => this.#applyOutputCompression(mcpResult, { serverSlug: "mcp-code", toolName: "code_execute", targetId }))
+          .then(() => this.#applyOutputCompression(mcpResult, {
+            serverSlug: endpointSlug === "code" ? "mcp-code" : endpointSlug,
+            toolName: "code_execute",
+            targetId: overflowScope,
+          }))
           .catch(() => mcpResult)
           .then((result) => {
             // Track the actual outgoing payload separately from Layer 1.
@@ -2589,10 +2691,10 @@ export class LocalMcpGateway {
 
       const assertScope = (server = null) => {
         if (finished || runAbort.signal.aborted) throw requestCancelledError();
-        if (this.disposed || !this.listening || requestToken !== this.config.token || !this.isCodeModeEnabled()) {
+        if (this.disposed || !this.listening || requestToken !== this.config.token || !this.isCodeModeActiveForEndpoint(endpointSlug)) {
           throw Object.assign(new Error("Code Mode authorization changed during execution"), { code: "GATEWAY_SCOPE_CHANGED" });
         }
-        if (server && !this.#resolveScopeServers("code", targetId).some((s) =>
+        if (server && !(this.#resolveScopeServers(endpointSlug, targetId) || []).some((s) =>
           s.id === server.id && transportSignature(s.transport) === scopeSignatures.get(s.id))) {
           throw Object.assign(new Error(`MCP server "${server.name}" is no longer authorized in this target scope`), { code: "GATEWAY_SCOPE_CHANGED" });
         }
@@ -2613,7 +2715,7 @@ export class LocalMcpGateway {
             if (!this.#isOverflowReaderEnabled()) throw new Error("Overflow reader disabled");
             const raw = await readOverflowOutput(this.overflowDir, {
               id: msg.fileId, query: msg.query, offset: msg.offset, limit: msg.limit,
-              requestTargetId: targetId, strictScope: true,
+              requestTargetId: overflowScope, strictScope: true,
             });
             assertScope();
             if (!this.#isOverflowReaderEnabled()) throw new Error("Overflow reader disabled");
@@ -2623,18 +2725,18 @@ export class LocalMcpGateway {
             return;
           }
           if (msg.op === "listTools") {
-            const currentScope = this.#resolveScopeServers("code", targetId).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
+            const currentScope = (this.#resolveScopeServers(endpointSlug, targetId) || []).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
             const searchArgs = {
               server: msg.server,
               query: msg.query,
               includeSchema: false,
               limit: 100,
             };
-            let res = await this.#handleCodeSearchTools(currentScope, searchArgs, runAbort.signal);
+            let res = await this.#handleCodeSearchTools(currentScope, searchArgs, runAbort.signal, { singleServerSlug: defaultSlug || null });
             assertScope();
-            const latestScope = this.#resolveScopeServers("code", targetId).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
+            const latestScope = (this.#resolveScopeServers(endpointSlug, targetId) || []).filter((s) => scopeSignatures.get(s.id) === transportSignature(s.transport));
             if (currentScope.length !== latestScope.length || currentScope.some((s, i) => s.id !== latestScope[i]?.id)) {
-              res = await this.#handleCodeSearchTools(latestScope, searchArgs, runAbort.signal);
+              res = await this.#handleCodeSearchTools(latestScope, searchArgs, runAbort.signal, { singleServerSlug: defaultSlug || null });
               assertScope();
             }
             const parsed = JSON.parse(res.content[0].text);
@@ -2797,7 +2899,7 @@ export class LocalMcpGateway {
         }
       });
 
-      sendToRunner({ type: "run", code, slugs, timeoutMs });
+      sendToRunner({ type: "run", code, slugs, defaultSlug, timeoutMs });
       if (signal?.aborted) runAbort.abort();
     });
   }
@@ -3123,20 +3225,35 @@ export class LocalMcpGateway {
     }
 
     const isCodeEndpoint = slug === "code";
+    const isPerServerCode = Boolean(slug && slug !== "code" && this.isPerServerCodeModeActive());
+    const useCodeMode = isCodeEndpoint || isPerServerCode;
     const isUnified = !slug;
 
-    if (isCodeEndpoint) {
+    if (useCodeMode) {
       if (method === "tools/list") {
+        if (isPerServerCode) {
+          await this.#ensureCatalogForServers(scopeServers, signal, { sleepAfterProbe: true });
+        }
         return {
           response: isNotification
             ? null
-            : { jsonrpc: "2.0", id, result: { tools: this.#buildCodeModeToolDefinitions(scopeServers) } },
+            : {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  tools: this.#buildCodeModeToolDefinitions(scopeServers, {
+                    singleServerSlug: isPerServerCode ? slug : null,
+                  }),
+                },
+              },
         };
       }
       if (method === "tools/call") {
         const requestedTool = typeof params?.name === "string" ? params.name.trim() : "";
         if (requestedTool === "code_search_tools") {
-          const res = await this.#handleCodeSearchTools(scopeServers, params?.arguments);
+          const res = await this.#handleCodeSearchTools(scopeServers, params?.arguments, signal, {
+            singleServerSlug: isPerServerCode ? slug : null,
+          });
           return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
         }
         if (requestedTool === "code_execute") {
@@ -3150,7 +3267,7 @@ export class LocalMcpGateway {
           if (signal?.aborted) controller.abort();
           if (key) this.codeRequests.set(key, controller);
           try {
-            const res = await this.#runCodeModeScript(scopeServers, params?.arguments, targetId, controller.signal);
+            const res = await this.#runCodeModeScript(scopeServers, params?.arguments, targetId, controller.signal, slug);
             return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
           } finally {
             signal?.removeEventListener("abort", onAbort);
@@ -3158,7 +3275,8 @@ export class LocalMcpGateway {
           }
         }
         if (requestedTool === "hub_read_overflow" && this.#isOverflowReaderEnabled()) {
-          const res = await this.#handleReadOverflow(params?.arguments, targetId);
+          const overflowScope = this.#resolveOverflowScope(slug, targetId, isPerServerCode);
+          const res = await this.#handleReadOverflow(params?.arguments, overflowScope);
           return { response: isNotification ? null : { jsonrpc: "2.0", id, result: res } };
         }
         return {
@@ -3167,16 +3285,18 @@ export class LocalMcpGateway {
             : { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown Code Mode tool: ${requestedTool}` } },
         };
       }
-      if (method === "prompts/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { prompts: [] } } };
-      if (method === "resources/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resources: [] } } };
-      if (method === "resources/templates/list") {
-        return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resourceTemplates: [] } } };
+      if (isCodeEndpoint) {
+        if (method === "prompts/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { prompts: [] } } };
+        if (method === "resources/list") return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resources: [] } } };
+        if (method === "resources/templates/list") {
+          return { response: isNotification ? null : { jsonrpc: "2.0", id, result: { resourceTemplates: [] } } };
+        }
+        return {
+          response: isNotification
+            ? null
+            : { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } },
+        };
       }
-      return {
-        response: isNotification
-          ? null
-          : { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } },
-      };
     }
 
     if (method === "tools/list") {
@@ -3508,7 +3628,7 @@ export class LocalMcpGateway {
     const session = sessionId && this.sessions.get(sessionId);
     const slugValid =
       slug === null ||
-      (slug === "code" ? this.isCodeModeEnabled() : this.serverBySlug.has(slug));
+      (slug === "code" ? this.isSharedCodeEndpointEnabled() : this.serverBySlug.has(slug));
     if (!slugValid ||
         (sessionId && (!session || session.slug !== slug || session.targetId !== targetId))) {
       res.writeHead(404).end();

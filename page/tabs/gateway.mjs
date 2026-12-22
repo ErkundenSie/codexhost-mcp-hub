@@ -37,6 +37,10 @@ function formatCodeToolCall(slug, toolName) {
   return `mcp${safeProp(slug)}${safeProp(toolName)}`;
 }
 
+function formatFlatCodeToolCall(toolName) {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(toolName) ? `tools.${toolName}` : `tools[${JSON.stringify(toolName)}]`;
+}
+
 let gwHelpSeq = 0;
 
 function renderGatewayHelpTip(label, content, align = "left") {
@@ -144,6 +148,7 @@ export function renderGatewayTab(ctx) {
     idleSleepSeconds: 900,
     routingMode: "per-server",
     endpointName: "mcp-sync-hub",
+    perServerCodeMode: false,
     codeModeCoexist: false,
     codeModeEndpointName: "mcp-code",
     codeModeTimeoutSec: 30,
@@ -183,6 +188,7 @@ export function renderGatewayTab(ctx) {
   const runtimeMode = gw.runtimeMode === "daemon" ? "daemon" : "builtin";
   const routingMode = gw.routingMode === "unified" ? "unified" : gw.routingMode === "code" ? "code" : "per-server";
   const unifiedLazyLoad = Boolean(gw.unifiedLazyLoad);
+  const perServerCodeMode = Boolean(gw.perServerCodeMode);
   const codeModeCoexist = Boolean(gw.codeModeCoexist);
   const codeModeTimeoutSec = Number(gw.codeModeTimeoutSec ?? 30) || 30;
   const codeModeReadOnly = Boolean(gw.codeModeReadOnly);
@@ -228,6 +234,7 @@ export function renderGatewayTab(ctx) {
       runtimeMode,
       routingMode,
       unifiedLazyLoad,
+      perServerCodeMode,
       codeModeCoexist,
       codeModeTimeoutSec,
       codeModeReadOnly,
@@ -583,7 +590,9 @@ export function renderGatewayTab(ctx) {
       ? "gatewayModeCodeTitle"
       : routingMode === "unified"
         ? "gatewayModeUnifiedTitle"
-        : "gatewayModePerServerTitle",
+        : perServerCodeMode
+          ? "gatewayModePerServerCodeTitle"
+          : "gatewayModePerServerTitle",
   );
   const endpointShortDisplay =
     routingMode === "code"
@@ -1380,6 +1389,7 @@ export function renderGatewayTab(ctx) {
       runtimeMode,
       routingMode,
       unifiedLazyLoad,
+      perServerCodeMode,
       codeModeCoexist,
       codeModeTimeoutSec,
       codeModeReadOnly,
@@ -1391,6 +1401,7 @@ export function renderGatewayTab(ctx) {
     const draftRuntimeMode = draft.runtimeMode === "daemon" ? "daemon" : "builtin";
     const draftRoutingMode = draft.routingMode === "unified" ? "unified" : draft.routingMode === "code" ? "code" : "per-server";
     const draftUnifiedLazyLoad = Boolean(draft.unifiedLazyLoad);
+    const draftPerServerCodeMode = Boolean(draft.perServerCodeMode);
     const draftCodeModeCoexist = Boolean(draft.codeModeCoexist);
     const draftCodeTimeoutSec = Number(draft.codeModeTimeoutSec ?? codeModeTimeoutSec) || 30;
     const draftCodeReadOnly = Boolean(draft.codeModeReadOnly);
@@ -1402,6 +1413,7 @@ export function renderGatewayTab(ctx) {
       draftRuntimeMode !== runtimeMode ||
       draftRoutingMode !== routingMode ||
       draftUnifiedLazyLoad !== unifiedLazyLoad ||
+      draftPerServerCodeMode !== perServerCodeMode ||
       draftCodeModeCoexist !== codeModeCoexist ||
       draftCodeTimeoutSec !== codeModeTimeoutSec ||
       draftCodeReadOnly !== codeModeReadOnly ||
@@ -1426,6 +1438,7 @@ export function renderGatewayTab(ctx) {
           runtimeMode: draftRuntimeMode,
           routingMode: draftRoutingMode,
           unifiedLazyLoad: draftUnifiedLazyLoad,
+          perServerCodeMode: draftPerServerCodeMode,
           codeModeCoexist: draftCodeModeCoexist,
           codeModeTimeoutSec: draftCodeTimeoutSec,
           codeModeReadOnly: draftCodeReadOnly,
@@ -1479,6 +1492,7 @@ export function renderGatewayTab(ctx) {
     const previewUnifiedUrl = `http://127.0.0.1:${previewPort}/mcp`;
     const previewCodeUrl = `http://127.0.0.1:${previewPort}/mcp/code`;
     const codeEndpointVisible = draftRoutingMode === "code" || draftCodeModeCoexist;
+    const anyCodeModeEnabled = codeEndpointVisible || (draftRoutingMode === "per-server" && draftPerServerCodeMode);
 
     const showScriptEditor = Boolean(state.gatewayShowScriptInput || draftScriptPath.trim() || !daemonScript.exists);
     const scriptSummaryName = draftScriptPath.trim() ? draftScriptPath.trim() : t("gatewayScriptDefault");
@@ -1733,6 +1747,31 @@ export function renderGatewayTab(ctx) {
                       : "gatewayModePerServerDesc",
                 ),
               }),
+              draftRoutingMode === "per-server"
+                ? el("div", { className: "mh-gw-coexist-row" }, [
+                    el("div", { className: "mh-gw-coexist-copy" }, [
+                      el("span", { className: "mh-gw-coexist-title", text: t("gatewayPerServerCodeLabel") }),
+                      el("span", { className: "mh-gw-coexist-hint", text: t("gatewayPerServerCodeHint") }),
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        role: "switch",
+                        className: `mh-toggle-btn ${draftPerServerCodeMode ? "is-on" : ""}`,
+                        disabled: featureDisabled || configBusy,
+                        "aria-checked": String(draftPerServerCodeMode),
+                        "aria-label": t("gatewayPerServerCodeLabel"),
+                        "data-keep-focus": "gateway-per-server-code",
+                        onClick: () => {
+                          draft.perServerCodeMode = !draftPerServerCodeMode;
+                          render();
+                        },
+                      },
+                      [el("span", { className: "mh-toggle-thumb" })],
+                    ),
+                  ])
+                : null,
               draftRoutingMode === "unified"
                 ? el("div", { className: "mh-gw-coexist-row" }, [
                     el("div", { className: "mh-gw-coexist-copy" }, [
@@ -1786,7 +1825,7 @@ export function renderGatewayTab(ctx) {
                     ),
                   ])
                 : null,
-              codeEndpointVisible
+              anyCodeModeEnabled
                 ? el("div", { className: "mh-gw-coexist-row" }, [
                     el("div", { className: "mh-gw-coexist-copy" }, [
                       el("div", { className: "mh-gw-label-with-help" }, [
@@ -1944,7 +1983,7 @@ export function renderGatewayTab(ctx) {
                   state,
                   render,
                   value: String(draftCodeTimeoutSec),
-                  disabled: featureDisabled || configBusy || !codeEndpointVisible,
+                  disabled: featureDisabled || configBusy || !anyCodeModeEnabled,
                   ariaLabel: t("gatewayCodeTimeoutLabel"),
                   wrapClassName: "mh-dd-field",
                   triggerClassName: "mh-gw-select",
@@ -1956,7 +1995,7 @@ export function renderGatewayTab(ctx) {
                 }),
               ]),
             ]),
-            codeEndpointVisible && draftOutputMaxChars === 0
+            anyCodeModeEnabled && draftOutputMaxChars === 0
               ? el("p", {
                   className: "mh-gw-field-tip is-warn",
                   text: t("gatewayOutputCodeRecommendHint"),
@@ -2114,9 +2153,12 @@ export function renderGatewayTab(ctx) {
       const toolsList = Array.isArray(rt?.cachedTools) ? rt.cachedTools : [];
       const query = String(state.gatewayToolsQuery || "");
       const needle = query.trim().toLowerCase();
+      const totalToolCount = typeof rt?.cachedToolCount === "number" ? rt.cachedToolCount : toolsList.length;
+      const isPerServerCodeWrapped = Boolean(routingMode === "per-server" && perServerCodeMode);
       const displayToolName = (tool) => {
         const name = String(tool?.name || "").trim();
         if (routingMode === "code") return formatCodeToolCall(slug, name);
+        if (isPerServerCodeWrapped) return formatFlatCodeToolCall(name);
         return routingMode === "unified" ? `${slug}__${name}` : name;
       };
       const visibleTools = needle
@@ -2129,7 +2171,6 @@ export function renderGatewayTab(ctx) {
       const isProbingServer = Boolean(probingIds.has(toolServer.id));
       const canReprobe = Boolean(hosted && gw.enabled && isLive && toolServer.enabled &&
         !state.gatewayBusyIds?.has(toolServer.id) && !state.gatewayBusy && !configBusy);
-      const totalToolCount = typeof rt?.cachedToolCount === "number" ? rt.cachedToolCount : toolsList.length;
 
       toolsDrawerLayer = el("div", { className: "mh-gw-drawer-backdrop" }, [
         el("div", {
@@ -2172,9 +2213,11 @@ export function renderGatewayTab(ctx) {
                     text: `${t("gatewayToolsDrawerTitle")} · ${
                       routingMode === "code"
                         ? `/mcp/code (mcp.${slug}.*)`
-                        : routingMode === "unified"
-                          ? `/mcp (${slug}__*)`
-                          : `/mcp/${slug}`
+                        : isPerServerCodeWrapped
+                          ? `/mcp/${slug} (Code · tools.*)`
+                          : routingMode === "unified"
+                            ? `/mcp (${slug}__*)`
+                            : `/mcp/${slug}`
                     }`,
                   }),
                 ]),
