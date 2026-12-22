@@ -2299,7 +2299,7 @@ test("Hardening regressions: Code Mode alias collision safety, Streamable SSE ea
       new Promise((r) => s2.close(r)),
       new Promise((r) => s3.close(r)),
     ]);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
   // 3. Gateway tab filtered batch hosting only touches currently filtered protocol rows + surfaces Error pill
@@ -2753,4 +2753,139 @@ test("Clicking command or URL path copies full value in both Gateway and Servers
   assert.equal(copied[1], "node C:\\mcp\\figma.js --port 9222");
   assert.equal(state.copiedPathId, "s-stdio");
   assert.ok(toasts.length >= 2 && toasts.every((m) => m === tr("btnCopied")));
+});
+
+test("Signed MCP sessions self-heal across gateway restarts and hot reloads while preserving scope, token, and DELETE security", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcp-hub-session-heal-"));
+  const port = await getFreePort();
+  const token = generateGatewayToken();
+  const servers = [
+    {
+      id: "srv-a",
+      name: "alpha",
+      enabled: true,
+      transport: { type: "stdio", command: process.execPath, args: ["-e", "process.stdin.resume()"], env: {} },
+    },
+    {
+      id: "srv-b",
+      name: "beta",
+      enabled: true,
+      transport: { type: "stdio", command: process.execPath, args: ["-e", "process.stdin.resume()"], env: {} },
+    },
+  ];
+  const baseCfg = {
+    enabled: true,
+    port,
+    token,
+    idleSleepSeconds: 300,
+    routingMode: "per-server",
+    hostedServerIds: ["srv-a", "srv-b"],
+  };
+
+  let gw1 = new LocalMcpGateway({ home: dir, catalogPath: path.join(dir, "catalog.json") });
+  let gw2 = null;
+  try {
+    await gw1.reconcile({ gatewayConfig: baseCfg, servers });
+
+    // 1. Initialize on /mcp/alpha and verify signed session ID is issued
+    const initAlpha = await postRpc(`http://127.0.0.1:${port}/mcp/alpha`, token, {
+      jsonrpc: "2.0", id: 1, method: "initialize", params: {},
+    });
+    assert.equal(initAlpha.status, 200);
+    assert.ok(initAlpha.sessionId?.startsWith("mshs1."), "session ID should use signed format");
+
+    // Also initialize a target-scoped unified session
+    const initUnified = await postRpc(`http://127.0.0.1:${port}/mcp?target=antigravity`, token, {
+      jsonrpc: "2.0", id: 2, method: "initialize", params: {},
+    });
+    assert.equal(initUnified.status, 200);
+    assert.ok(initUnified.sessionId?.startsWith("mshs1."));
+
+    // 2. Simulate full gateway restart (new LocalMcpGateway instance with empty in-memory sessions)
+    await gw1.dispose();
+    gw1 = null;
+
+    const port2 = await getFreePort();
+    const cfg2 = { ...baseCfg, port: port2 };
+    gw2 = new LocalMcpGateway({ home: dir, catalogPath: path.join(dir, "catalog.json") });
+    await gw2.reconcile({ gatewayConfig: cfg2, servers });
+
+    // Standalone SSE GET with pre-restart session ID must succeed (200) instead of 404 session not found
+    const sseAbort = new AbortController();
+    const sseResp = await fetch(`http://127.0.0.1:${port2}/mcp/alpha`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "text/event-stream",
+        "Mcp-Session-Id": initAlpha.sessionId,
+      },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseResp.status, 200, "GET standalone SSE stream must self-heal after gateway restart");
+    const reader = sseResp.body.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    assert.ok(firstChunk.includes(": connected"), "SSE stream should emit connected comment");
+
+    // POST RPC with pre-restart session ID also self-heals cleanly
+    const pingAlpha = await postRpc(`http://127.0.0.1:${port2}/mcp/alpha`, token, {
+      jsonrpc: "2.0", id: 3, method: "ping",
+    }, initAlpha.sessionId);
+    assert.equal(pingAlpha.status, 200);
+    assert.equal(pingAlpha.sessionId, initAlpha.sessionId);
+
+    // 3. Hot-reloading perServerCodeMode notifies active SSE stream without killing the session
+    const nextChunkPromise = reader.read();
+    await gw2.reconcile({ gatewayConfig: { ...cfg2, perServerCodeMode: true }, servers });
+    const notifyChunk = new TextDecoder().decode((await nextChunkPromise).value);
+    assert.ok(notifyChunk.includes("notifications/tools/list_changed"), "mode reload should notify active SSE stream");
+    sseAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    // 4. Security boundaries remain strict (404)
+    // 4a. Cross-slug reuse rejected
+    const crossSlug = await postRpc(`http://127.0.0.1:${port2}/mcp/beta`, token, {
+      jsonrpc: "2.0", id: 4, method: "ping",
+    }, initAlpha.sessionId);
+    assert.equal(crossSlug.status, 404, "signed session must not cross slug boundary");
+
+    // 4b. Cross-target reuse rejected
+    const crossTarget = await postRpc(`http://127.0.0.1:${port2}/mcp?target=codex`, token, {
+      jsonrpc: "2.0", id: 5, method: "ping",
+    }, initUnified.sessionId);
+    assert.equal(crossTarget.status, 404, "signed session must not cross target boundary");
+
+    // 4c. Forged / tampered session ID rejected
+    const forged = await postRpc(`http://127.0.0.1:${port2}/mcp/alpha`, token, {
+      jsonrpc: "2.0", id: 6, method: "ping",
+    }, `${initAlpha.sessionId.slice(0, -4)}AAAA`);
+    assert.equal(forged.status, 404, "tampered session signature must return 404");
+
+    const unknownUuid = await postRpc(`http://127.0.0.1:${port2}/mcp/alpha`, token, {
+      jsonrpc: "2.0", id: 7, method: "ping",
+    }, "28e60116-a40a-4e35-81da-9ead89e3db03");
+    assert.equal(unknownUuid.status, 404, "unknown unsigned session ID must return 404");
+
+    // 4d. Explicit DELETE revokes the session so later reuse returns 404
+    const delResp = await fetch(`http://127.0.0.1:${port2}/mcp/alpha`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": initAlpha.sessionId },
+    });
+    assert.equal(delResp.status, 204);
+    const afterDelete = await postRpc(`http://127.0.0.1:${port2}/mcp/alpha`, token, {
+      jsonrpc: "2.0", id: 8, method: "ping",
+    }, initAlpha.sessionId);
+    assert.equal(afterDelete.status, 404, "explicitly deleted session must not self-heal");
+
+    // 4e. Token rotation invalidates previously signed sessions
+    const rotatedToken = generateGatewayToken();
+    await gw2.reconcile({ gatewayConfig: { ...cfg2, token: rotatedToken }, servers });
+    const afterRotate = await postRpc(`http://127.0.0.1:${port2}/mcp?target=antigravity`, rotatedToken, {
+      jsonrpc: "2.0", id: 9, method: "ping",
+    }, initUnified.sessionId);
+    assert.equal(afterRotate.status, 404, "token rotation must invalidate old signed sessions");
+  } finally {
+    if (gw1) await gw1.dispose();
+    if (gw2) await gw2.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

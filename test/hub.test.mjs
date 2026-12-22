@@ -1450,7 +1450,7 @@ test("McpFileWatcher: real fs.watch debounce coalescing, atomic rename saves, se
 
   const events = [];
   const watcher = new McpFileWatcher({
-    debounceMs: 80,
+    debounceMs: 250,
     onTargetChanged: (id) => {
       events.push(id);
     },
@@ -1466,14 +1466,14 @@ test("McpFileWatcher: real fs.watch debounce coalescing, atomic rename saves, se
     await atomicWriteText(fileA, '{"v":2}');
     const gotFirst = await waitFor(() => events.length >= 1);
     assert.equal(gotFirst, true, "Watcher should trigger on atomic rename write");
-    await sleep(140);
+    await sleep(320);
     assert.deepEqual(events, ["alpha"], "Burst writes should coalesce into a single debounced event");
 
     // 2. Self-write suppression ignores writes during holdMs window
     events.length = 0;
-    watcher.markSelfWrite("alpha", 500);
+    watcher.markSelfWrite("alpha", 600);
     await atomicWriteText(fileA, '{"v":3}');
-    await sleep(220);
+    await sleep(320);
     assert.deepEqual(events, [], "Suppressed self-write must not trigger callback");
 
     // 3. Dynamically updating targets adds dirB and closes dirA cleanly

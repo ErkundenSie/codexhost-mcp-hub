@@ -16,7 +16,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import http from "node:http";
@@ -42,6 +42,9 @@ const PER_SERVER_INLINE_MAX_CHARS = 2400;
 const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CATALOG_ERROR_COOLDOWN_MS = 60 * 1000;
 const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param|invalid argument|unknown method)\b/i;
+const SESSION_ID_PREFIX = "mshs1.";
+const MAX_ACTIVE_SESSIONS = 1024;
+const MAX_REVOKED_SESSIONS = 2048;
 
 export function buildCodeRunnerNodeArgs(runnerPath = CODE_MODE_RUNNER_PATH) {
   const args = ["--max-old-space-size=64"];
@@ -1506,6 +1509,7 @@ export class LocalMcpGateway {
     this.probeInFlight = new Map();
     this.catalogErrorRefreshAt = new Map();
     this.sessions = new Map();
+    this.revokedSessions = new Set();
     this.sseStreams = new Set();
     this.activeCodeRunners = new Set();
     this.codeRunControllers = new Set();
@@ -1678,18 +1682,26 @@ export class LocalMcpGateway {
     const retiringRunner = idleOnly ? null : this.#dropWarmRunner();
     this.config = nextConfig;
 
-    if (
-      prevToken !== this.config.token ||
-      prevSharedCodeEndpoint !== this.isSharedCodeEndpointEnabled() ||
+    const tokenChanged = prevToken !== this.config.token;
+    const sharedCodeChanged = prevSharedCodeEndpoint !== this.isSharedCodeEndpointEnabled();
+    const toolSurfaceChanged =
       prevPerServerCodeMode !== this.isPerServerCodeModeActive() ||
       prevCodeModeReadOnly !== Boolean(this.config.codeModeReadOnly) ||
       prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
-      prevOverflowReader !== this.#isOverflowReaderEnabled()
-    ) {
+      prevOverflowReader !== this.#isOverflowReaderEnabled();
+
+    if (tokenChanged) {
+      this.#clearSessions({ clearRevoked: true });
+    } else if (sharedCodeChanged) {
       this.#clearSessions();
-      if (!prevCodeModeReadOnly && Boolean(this.config.codeModeReadOnly)) {
+    } else if (toolSurfaceChanged) {
+      if (
+        prevPerServerCodeMode !== this.isPerServerCodeModeActive() ||
+        (!prevCodeModeReadOnly && Boolean(this.config.codeModeReadOnly))
+      ) {
         for (const controller of [...this.codeRunControllers]) controller.abort();
       }
+      this.#notifyToolsListChanged();
     }
     // A separate daemon can keep its catalog loaded across Hub deletions.
     // Drop removed IDs before any later probe persists another snapshot.
@@ -1768,13 +1780,100 @@ export class LocalMcpGateway {
     }
   }
 
-  #clearSessions() {
+  #clearSessions({ clearRevoked = false } = {}) {
     for (const controller of this.codeRunControllers) controller.abort();
     for (const res of [...this.sseStreams]) {
       try { res.end(); } catch { /* ignore */ }
     }
     this.sseStreams.clear();
     this.sessions.clear();
+    if (clearRevoked) this.revokedSessions.clear();
+  }
+
+  #signSessionPayload(encodedPayload, token) {
+    return createHmac("sha256", String(token))
+      .update(`${SESSION_ID_PREFIX}${encodedPayload}`)
+      .digest("base64url")
+      .slice(0, 24);
+  }
+
+  #createSessionId(slug, targetId) {
+    const token = this.config.token;
+    if (!token) return randomUUID();
+    const encodedPayload = Buffer.from(
+      JSON.stringify({
+        n: randomBytes(12).toString("base64url"),
+        s: slug ?? null,
+        t: targetId ?? null,
+      }),
+      "utf8",
+    ).toString("base64url");
+    const sig = this.#signSessionPayload(encodedPayload, token);
+    return `${SESSION_ID_PREFIX}${encodedPayload}.${sig}`;
+  }
+
+  #rememberSession(sessionId, slug, targetId) {
+    // Bound session metadata even when clients do not send DELETE.
+    if (this.sessions.size >= MAX_ACTIVE_SESSIONS && !this.sessions.has(sessionId)) {
+      this.sessions.delete(this.sessions.keys().next().value);
+    }
+    const record = { slug: slug ?? null, targetId: targetId ?? null, token: this.config.token };
+    this.sessions.set(sessionId, record);
+    return record;
+  }
+
+  #revokeSession(sessionId) {
+    this.sessions.delete(sessionId);
+    if (this.revokedSessions.size >= MAX_REVOKED_SESSIONS && !this.revokedSessions.has(sessionId)) {
+      this.revokedSessions.delete(this.revokedSessions.keys().next().value);
+    }
+    this.revokedSessions.add(sessionId);
+  }
+
+  #verifySignedSessionId(sessionId, slug, targetId) {
+    const token = this.config.token;
+    if (!token || typeof sessionId !== "string" || !sessionId.startsWith(SESSION_ID_PREFIX)) return false;
+    const body = sessionId.slice(SESSION_ID_PREFIX.length);
+    const dot = body.indexOf(".");
+    if (dot <= 0 || dot !== body.lastIndexOf(".") || dot > 2048) return false;
+    const encodedPayload = body.slice(0, dot);
+    const providedSig = body.slice(dot + 1);
+    const expectedSig = this.#signSessionPayload(encodedPayload, token);
+    const providedBuf = Buffer.from(providedSig, "utf8");
+    const expectedBuf = Buffer.from(expectedSig, "utf8");
+    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
+      return Boolean(
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.n === "string" &&
+        parsed.n.length > 0 &&
+        parsed.s === (slug ?? null) &&
+        parsed.t === (targetId ?? null),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  #resolveOrRestoreSession(sessionId, slug, targetId) {
+    if (!sessionId || this.revokedSessions.has(sessionId)) return null;
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (
+        existing.slug === (slug ?? null) &&
+        existing.targetId === (targetId ?? null) &&
+        existing.token === this.config.token
+      ) {
+        return existing;
+      }
+      return null;
+    }
+    if (!this.#verifySignedSessionId(sessionId, slug, targetId)) return null;
+    return this.#rememberSession(sessionId, slug, targetId);
   }
 
   async stopListening() {
@@ -3193,12 +3292,8 @@ export class LocalMcpGateway {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
         ? requestedVersion
         : "2025-03-26";
-      const newSessionId = sessionId || randomUUID();
-      // Bound session metadata even when clients do not send DELETE.
-      if (this.sessions.size >= 1024 && !this.sessions.has(newSessionId)) {
-        this.sessions.delete(this.sessions.keys().next().value);
-      }
-      this.sessions.set(newSessionId, { slug, targetId, token: this.config.token });
+      const newSessionId = sessionId || this.#createSessionId(slug, targetId);
+      this.#rememberSession(newSessionId, slug, targetId);
       return {
         sessionId: newSessionId,
         response: isNotification
@@ -3628,19 +3723,20 @@ export class LocalMcpGateway {
     }
     const targetId = url.searchParams.get("target") || null;
     const sessionId = String(req.headers["mcp-session-id"] || "").trim() || null;
-    const session = sessionId && this.sessions.get(sessionId);
     const slugValid =
       slug === null ||
       (slug === "code" ? this.isSharedCodeEndpointEnabled() : this.serverBySlug.has(slug));
-    if (!slugValid ||
-        (sessionId && (!session || session.slug !== slug || session.targetId !== targetId))) {
+    const session = slugValid && sessionId
+      ? this.#resolveOrRestoreSession(sessionId, slug, targetId)
+      : null;
+    if (!slugValid || (sessionId && !session)) {
       res.writeHead(404).end();
       return;
     }
 
     if (req.method === "DELETE") {
       if (sessionId) {
-        this.sessions.delete(sessionId);
+        this.#revokeSession(sessionId);
         for (const [key, controller] of this.codeRequests) {
           if (JSON.parse(key)[0] === sessionId) controller.abort();
         }
