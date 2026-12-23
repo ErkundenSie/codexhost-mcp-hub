@@ -37,8 +37,28 @@ import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-o
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
 const MAX_CODE_MODE_CALLS = 50;
-const PER_SERVER_INLINE_MAX_TOOLS = 20;
-const PER_SERVER_INLINE_MAX_CHARS = 2400;
+// Default total character budget for a per-server Code Mode `code_execute` description.
+// Aligned with Claude Code's default upfront MCP description limit (4,096 chars) minus headroom.
+export const DEFAULT_PER_SERVER_DESC_BUDGET_CHARS = 4000;
+const MIN_PER_SERVER_DESC_BUDGET_CHARS = 1024;
+const MAX_PER_SERVER_DESC_BUDGET_CHARS = 16384;
+
+function normalizePerServerDescBudgetChars(value, fallback = DEFAULT_PER_SERVER_DESC_BUDGET_CHARS) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(MIN_PER_SERVER_DESC_BUDGET_CHARS, Math.min(MAX_PER_SERVER_DESC_BUDGET_CHARS, Math.round(num)));
+}
+
+function truncateToolDescription(text, maxChars, { collapseWhitespace = false } = {}) {
+  const normalized = collapseWhitespace
+    ? String(text || "").replace(/\s+/g, " ").trim()
+    : String(text || "");
+  if (normalized.length <= maxChars) return normalized;
+  let cut = Math.max(1, maxChars - 1);
+  const lastCode = normalized.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) cut -= 1;
+  return `${normalized.slice(0, cut).trimEnd()}…`;
+}
 const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CATALOG_ERROR_COOLDOWN_MS = 60 * 1000;
 const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param|invalid argument|unknown method)\b/i;
@@ -1467,6 +1487,7 @@ export class LocalMcpGateway {
     runtimeKind = "builtin",
     catalogTtlMs = DEFAULT_CATALOG_TTL_MS,
     catalogErrorRefreshCooldownMs = DEFAULT_CATALOG_ERROR_COOLDOWN_MS,
+    perServerDescBudgetChars = DEFAULT_PER_SERVER_DESC_BUDGET_CHARS,
   } = {}) {
     this.home = home;
     this.loadCatalog = loadCatalog || (async () => ({}));
@@ -1477,6 +1498,7 @@ export class LocalMcpGateway {
     this.onChange = onChange;
     this.runtimeKind = runtimeKind;
     this.catalogTtlMs = Number.isFinite(catalogTtlMs) && catalogTtlMs > 0 ? catalogTtlMs : DEFAULT_CATALOG_TTL_MS;
+    this.perServerDescBudgetChars = normalizePerServerDescBudgetChars(perServerDescBudgetChars);
     this.catalogErrorRefreshCooldownMs =
       Number.isFinite(catalogErrorRefreshCooldownMs) && catalogErrorRefreshCooldownMs >= 0
         ? catalogErrorRefreshCooldownMs
@@ -2306,24 +2328,101 @@ export class LocalMcpGateway {
     return `${target}(${paramsSig ? `{ ${paramsSig} }` : "{}"})`;
   }
 
-  #buildInlineSingleServerSignatures(server, readOnly) {
+  #getPerServerDescBudgetChars() {
+    const configured = this.config?.perServerDescBudgetChars;
+    if (configured !== undefined && configured !== null && configured !== "") {
+      return normalizePerServerDescBudgetChars(configured, this.perServerDescBudgetChars);
+    }
+    return this.perServerDescBudgetChars;
+  }
+
+  #buildToolPrefixGroups(names, serverSlug) {
+    const splitTokens = (name) => name.split(/[_\-./:]+/).filter(Boolean);
+    const slugLower = String(serverSlug || "").toLowerCase();
+    const firstTokens = names.map((n) => splitTokens(n)[0]?.toLowerCase() || "");
+    const firstFreq = new Map();
+    for (const tok of firstTokens) {
+      if (tok) firstFreq.set(tok, (firstFreq.get(tok) || 0) + 1);
+    }
+    let stripPrefix = null;
+    for (const [tok, count] of firstFreq.entries()) {
+      if (tok === slugLower || (names.length >= 4 && count / names.length > 0.8)) {
+        stripPrefix = tok;
+        break;
+      }
+    }
+    const groups = new Map();
+    for (const name of names) {
+      const tokens = splitTokens(name);
+      const group = (stripPrefix && tokens[0]?.toLowerCase() === stripPrefix && tokens.length > 1)
+        ? tokens[1]
+        : (tokens[0] || "other");
+      const key = group.toLowerCase();
+      groups.set(key, (groups.get(key) || 0) + 1);
+    }
+    return [...groups.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([group, count]) => `${group}(${count})`)
+      .join(", ");
+  }
+
+  #buildSingleServerCatalogBlock(singleServerSlug, server, readOnly, remainingBudget) {
     const cachedTools = this.#getValidCachedTools(server);
-    if (!cachedTools) return null;
+    if (!cachedTools || remainingBudget <= 0) return null;
     const available = readOnly
       ? cachedTools.filter((tool) => classifyCodeModeReadOnly(String(tool?.name || ""), tool).allowed)
       : cachedTools;
-    if (available.length === 0 || available.length > PER_SERVER_INLINE_MAX_TOOLS) return null;
-    const lines = [];
+    const entries = [];
     for (const tool of available) {
       const name = String(tool?.name || "").trim();
       if (!name) continue;
-      const expr = this.#formatSingleServerToolExpr(name, formatCompactParamsSignature(tool?.inputSchema, 10));
-      const desc = String(tool?.description || "").replace(/\s+/g, " ").trim().slice(0, 60);
-      lines.push(desc ? `- \`${expr}\` — ${desc}` : `- \`${expr}\``);
+      entries.push({ name, tool });
     }
-    if (lines.length === 0) return null;
-    const block = lines.join("\n");
-    return block.length > PER_SERVER_INLINE_MAX_CHARS ? null : block;
+    if (entries.length === 0) return null;
+
+    // Tier 1: full compact signatures + short descriptions
+    const sigDescHeader = `\nAvailable tools on "${singleServerSlug}" (call directly without needing code_search_tools first):\n`;
+    const sigDescLines = entries.map(({ name, tool }) => {
+      const expr = this.#formatSingleServerToolExpr(name, formatCompactParamsSignature(tool?.inputSchema, 10));
+      const desc = truncateToolDescription(tool?.description, 60, { collapseWhitespace: true });
+      return desc ? `- \`${expr}\` — ${desc}` : `- \`${expr}\``;
+    });
+    const sigDescBlock = `${sigDescHeader}${sigDescLines.join("\n")}\n`;
+    if (sigDescBlock.length <= remainingBudget) {
+      return { tier: "sig+desc", block: sigDescBlock };
+    }
+
+    // Tier 2: compact signatures without descriptions (omit repeated `tools.` prefix)
+    const sigOnlyHeader = `\nAvailable tools on "${singleServerSlug}" (compact signatures; call as tools.<name>(args) without code_search_tools):\n`;
+    const sigOnlyLines = entries.map(({ name, tool }) => {
+      const paramsSig = formatCompactParamsSignature(tool?.inputSchema, 10);
+      return paramsSig ? `${name}({${paramsSig}})` : `${name}()`;
+    });
+    const sigOnlyBlock = `${sigOnlyHeader}${sigOnlyLines.join("; ")}\n`;
+    if (sigOnlyBlock.length <= remainingBudget) {
+      return { tier: "sigOnly", block: sigOnlyBlock };
+    }
+
+    // Tier 3: full untruncated tool name list (zero truncation; prompt model to search schemas)
+    const names = entries.map((e) => e.name);
+    const namesHeader = `\nAvailable tools on "${singleServerSlug}" (${names.length} total; call code_search_tools for signatures before code_execute):\n`;
+    const namesBlock = `${namesHeader}${names.join(", ")}\n`;
+    if (namesBlock.length <= remainingBudget) {
+      return { tier: "namesOnly", block: namesBlock };
+    }
+
+    // Tier 4: prefix/domain group counts (never slice tool names mid-list)
+    const groupsText = this.#buildToolPrefixGroups(names, singleServerSlug);
+    const groupsBlock = `\nTool catalog on "${singleServerSlug}" (${names.length} tools; use code_search_tools with keywords):\nGroups: ${groupsText}\n`;
+    if (groupsBlock.length <= remainingBudget) {
+      return { tier: "prefixGroups", block: groupsBlock };
+    }
+
+    const minimalBlock = `\nTool catalog on "${singleServerSlug}": ${names.length} tools (use code_search_tools to search).\n`;
+    if (minimalBlock.length <= remainingBudget) {
+      return { tier: "prefixGroups", block: minimalBlock };
+    }
+    return null;
   }
 
   async #ensureCatalogForServers(scopeServers, signal = null, { sleepAfterProbe = false } = {}) {
@@ -2372,7 +2471,6 @@ export class LocalMcpGateway {
     const serverHint = singleServerSlug || (slugs.length > 0 ? slugs.join(", ") : "(none)");
     const readOnly = Boolean(this.config.codeModeReadOnly);
     const singleServer = singleServerSlug ? (scopeServers[0] || null) : null;
-    const inlineSignatures = singleServer ? this.#buildInlineSingleServerSignatures(singleServer, readOnly) : null;
     let sampleCallExpr = "mcp.dbx.dbx_list_tables({})";
     if (singleServerSlug) {
       const cachedTools = this.#getValidCachedTools(singleServer) || [];
@@ -2382,11 +2480,37 @@ export class LocalMcpGateway {
       const sampleToolName = String(availableTools.find((tool) => String(tool?.name || "").trim())?.name || "list_items").trim();
       sampleCallExpr = this.#formatSingleServerToolExpr(sampleToolName, "");
     }
+    const execScopeDesc = singleServerSlug
+      ? `Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access ONLY to scoped MCP server "${singleServerSlug}" via ` +
+        `\`await tools.<tool>(args)\` / \`await tools["<tool>"](args)\` / \`await callTool("<tool>", args)\` ` +
+        `(also compatible with \`await mcp[${JSON.stringify(singleServerSlug)}]["<tool>"](args)\`) and \`await listTools(query?)\`. `
+      : "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
+        "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. ";
+    const execGuardPrefix = readOnly
+      ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. "
+      : "";
+    const execTailDesc =
+      "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
+      "Filter and aggregate first; return only needed fields. Use await mapLimit(items, concurrency, fn) for independent reads. " +
+      (this.#isOverflowReaderEnabled()
+        ? "Reuse saved output via await readOverflow(id, {query, offset, limit}); check .isError and read .json.content (slice) or .json.matches (search) instead of raw .text. "
+        : "") +
+      "Check isError, await every call, and return only a concise summary. Approval covers the entire code block, not each nested tool. " +
+      "Execution diagnostics are returned in structuredContent.execution. Cancellation is best effort; never replay writes with unknown outcomes automatically.";
+    const totalExecBudget = this.#getPerServerDescBudgetChars();
+    const execBaseLen = execScopeDesc.length + execGuardPrefix.length + execTailDesc.length;
+    const catalogBlock = singleServer
+      ? this.#buildSingleServerCatalogBlock(singleServerSlug, singleServer, readOnly, Math.max(0, totalExecBudget - execBaseLen))
+      : null;
+    const searchHint = catalogBlock
+      ? (catalogBlock.tier === "sig+desc" || catalogBlock.tier === "sigOnly"
+          ? "Compact signatures are already listed in code_execute, so you can call tools directly or pass includeSchema: true here for full descriptions and JSON schemas. "
+          : catalogBlock.tier === "namesOnly"
+            ? "Tool names are listed in code_execute; pass query or leave empty here to fetch parameter signatures before calling code_execute. "
+            : "Tool group counts are listed in code_execute; pass keywords here to discover exact tool names and signatures. ")
+      : "";
     const searchScopeDesc = singleServerSlug
-      ? `Discover tools on hosted MCP server "${singleServerSlug}" before calling code_execute. ` +
-        (inlineSignatures
-          ? "Compact signatures are already listed in code_execute, so you can call tools directly or pass includeSchema: true here for full JSON schemas. "
-          : "")
+      ? `Discover tools on hosted MCP server "${singleServerSlug}" before calling code_execute. ${searchHint}`
       : `Discover hosted MCP servers and their tools before calling code_execute. Hosted servers in scope: ${serverHint}. `;
     const searchReturnDesc = singleServerSlug
       ? "Returns each tool's JS invocation path `tools.<tool>(args)` and compact parameter signatures."
@@ -2396,18 +2520,10 @@ export class LocalMcpGateway {
         ? {}
         : { server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." } }),
       query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
-      includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema for matched tools." },
+      includeSchema: { type: "boolean", description: "Set true to include full untruncated description and JSON inputSchema for matched tools." },
       limit: { type: "integer", minimum: 1, maximum: 200, description: "Max tools to return (default 40)." },
     };
-    const execScopeDesc = singleServerSlug
-      ? `Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access ONLY to scoped MCP server "${singleServerSlug}" via ` +
-        `\`await tools.<tool>(args)\` / \`await tools["<tool>"](args)\` / \`await callTool("<tool>", args)\` ` +
-        `(also compatible with \`await mcp[${JSON.stringify(singleServerSlug)}]["<tool>"](args)\`) and \`await listTools(query?)\`. `
-      : "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
-        "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. ";
-    const inlineBlock = inlineSignatures
-      ? `\nAvailable tools on "${singleServerSlug}" (call directly without needing code_search_tools first):\n${inlineSignatures}\n`
-      : "";
+    const inlineBlock = catalogBlock ? catalogBlock.block : "";
     return [
       {
         name: "code_search_tools",
@@ -2426,17 +2542,7 @@ export class LocalMcpGateway {
         annotations: readOnly
           ? { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }
           : { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-        description:
-          execScopeDesc +
-          (readOnly ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. " : "") +
-          inlineBlock +
-          "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, otherwise parsed text. " +
-          "Filter and aggregate first; return only needed fields. Use await mapLimit(items, concurrency, fn) for independent reads. " +
-          (this.#isOverflowReaderEnabled()
-            ? "Reuse saved output via await readOverflow(id, {query, offset, limit}); check .isError and read .json.content (slice) or .json.matches (search) instead of raw .text. "
-            : "") +
-          "Check isError, await every call, and return only a concise summary. Approval covers the entire code block, not each nested tool. " +
-          "Execution diagnostics are returned in structuredContent.execution. Cancellation is best effort; never replay writes with unknown outcomes automatically.",
+        description: execScopeDesc + execGuardPrefix + inlineBlock + execTailDesc,
         inputSchema: {
           type: "object",
           required: ["code"],
@@ -2473,7 +2579,9 @@ export class LocalMcpGateway {
       transport: server.transport?.type || "stdio",
       tool: tool.name,
       call: callExpr,
-      description: String(tool.description || "").slice(0, 240),
+      description: includeSchema
+        ? String(tool.description || "")
+        : truncateToolDescription(tool.description, 240),
       ...(includeSchema ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
     };
   }
@@ -3078,7 +3186,7 @@ export class LocalMcpGateway {
           properties: {
             server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." },
             query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
-            includeSchema: { type: "boolean", description: "Set true to include full JSON inputSchema in search results." },
+            includeSchema: { type: "boolean", description: "Set true to include full untruncated description and JSON inputSchema in search results." },
             limit: { type: "integer", minimum: 1, maximum: 100, description: "Max tools to return (default 25)." },
           },
         },
@@ -3189,7 +3297,9 @@ export class LocalMcpGateway {
         name: `${c.slug}__${c.toolName}`,
         tool: c.toolName,
         ...(paramsSig ? { params: `{ ${paramsSig} }` } : {}),
-        description: c.description.slice(0, 240),
+        description: includeSchema
+          ? c.description
+          : truncateToolDescription(c.description, 240),
         ...(includeSchema ? { inputSchema: c.tool.inputSchema || { type: "object" } } : {}),
       };
     });

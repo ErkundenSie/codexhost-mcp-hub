@@ -428,6 +428,15 @@ async function controllerFixture(t) {
   };
 }
 
+test("description budget saves through the controller and survives unrelated gateway patches", async (t) => {
+  const h = await controllerFixture(t);
+  const updated = await h.controller.setGatewayConfig({ perServerDescBudgetChars: 8192, applyImmediately: true });
+  assert.equal(updated.gateway.perServerDescBudgetChars, 8192);
+  assert.equal((await h.store.load()).gateway.perServerDescBudgetChars, 8192);
+  await h.controller.setGatewayConfig({ codeModeTimeoutSec: 60, applyImmediately: true });
+  assert.equal((await h.store.load()).gateway.perServerDescBudgetChars, 8192);
+});
+
 test("An occupied replacement port preserves the old listener, persisted gateway config and AI files", async (t) => {
   const h = await controllerFixture(t);
   const blocker = http.createServer();
@@ -1172,13 +1181,14 @@ test("Per-Server Code Mode applies tiered wrapping, inline signatures, flat tool
   assert.match(oneTools[1].inputSchema.properties.code.description, /tools\.read\(\{\}\)/);
   assert.doesNotMatch(oneTools[1].inputSchema.properties.code.description, /mcp\.dbx/);
 
-  // 4. Large tier (three, 22 tools > 20): wraps in Code Mode WITHOUT inlining all 22 signatures
+  // 4. Larger count (three, 22 compact tools): budget-based inline still fits under default 4,000-char budget
   const threeToolsRes = await post("/mcp/three", { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
   assert.equal(threeToolsRes.status, 200);
   const threeTools = threeToolsRes.json.result.tools;
   assert.deepEqual(threeTools.map((x) => x.name), ["code_search_tools", "code_execute", "hub_read_overflow"]);
-  assert.doesNotMatch(threeTools[1].description, /query_item_0/);
-  assert.doesNotMatch(threeTools[1].description, /Available tools on "three"/);
+  assert.ok(threeTools[1].description.length <= 4000, `Expected <= 4000 chars, got ${threeTools[1].description.length}`);
+  assert.match(threeTools[1].description, /query_item_0/);
+  assert.match(threeTools[1].description, /Available tools on "three"/);
   assert.match(threeTools[1].inputSchema.properties.code.description, /tools\.query_item_0\(\{\}\)/);
 
   // 5. Inside /mcp/one: ignores bogus server filter, returns tools.* expressions, supports flat shorthand, shadowing & VM isolation
@@ -1358,4 +1368,236 @@ test("Per-Server Code Mode applies tiered wrapping, inline signatures, flat tool
     transparentTools.json.result.tools.map((x) => x.name),
     ["read", "big_read", "dashed-tool", "inspect", "delete_item", "hang", "hub_read_overflow"],
   );
+});
+
+test("Per-server Code Mode degrades cleanly across 4 tiers within configurable description budget", async (t) => {
+  const { DEFAULT_PER_SERVER_DESC_BUDGET_CHARS } = await import("../backend/gateway-core.mjs");
+  const { normalizeGatewayConfig } = await import("../backend/store.mjs");
+  const { transportSignature } = await import("../shared/models.mjs");
+
+  assert.equal(DEFAULT_PER_SERVER_DESC_BUDGET_CHARS, 4000);
+  assert.equal(normalizeGatewayConfig({ perServerDescBudgetChars: 2048 }).perServerDescBudgetChars, 2048);
+  assert.equal(normalizeGatewayConfig({ perServerDescBudgetChars: 500 }).perServerDescBudgetChars, 1024);
+  assert.equal(normalizeGatewayConfig({ perServerDescBudgetChars: 99999 }).perServerDescBudgetChars, 16384);
+  assert.equal(Object.hasOwn(normalizeGatewayConfig({}), "perServerDescBudgetChars"), false);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-per-server-tiers-"));
+  const mkTools = (prefix, count, descLen = 50, propCount = 4) =>
+    Array.from({ length: count }, (_, i) => ({
+      name: `${prefix}_${i % 2 === 0 ? "list" : "query"}_item_${i}`,
+      description: "D".repeat(descLen),
+      inputSchema: {
+        type: "object",
+        properties: Object.fromEntries(
+          Array.from({ length: propCount }, (__, p) => [`param_${p}_name`, { type: "string" }]),
+        ),
+      },
+    }));
+
+  const srvSmall = { id: "s-small", name: "alpha", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/alpha" } };
+  const srvSigOnly = { id: "s-sig", name: "beta", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/beta" } };
+  const srvNames = { id: "s-names", name: "gamma", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/gamma" } };
+  const srvGroups = { id: "s-groups", name: "delta", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/delta" } };
+  const servers = [srvSmall, srvSigOnly, srvNames, srvGroups];
+
+  const catalog = {
+    [srvSmall.id]: { transportSig: transportSignature(srvSmall.transport), tools: mkTools("alpha", 2, 30, 1), probedAt: new Date().toISOString() },
+    [srvSigOnly.id]: { transportSig: transportSignature(srvSigOnly.transport), tools: mkTools("beta", 12, 60, 2), probedAt: new Date().toISOString() },
+    [srvNames.id]: { transportSig: transportSignature(srvNames.transport), tools: mkTools("gamma", 20, 60, 5), probedAt: new Date().toISOString() },
+    [srvGroups.id]: { transportSig: transportSignature(srvGroups.transport), tools: mkTools("delta", 200, 60, 5), probedAt: new Date().toISOString() },
+  };
+
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+
+  const budget = 2200;
+  const token = generateGatewayToken();
+  const gw = new LocalMcpGateway({
+    home: dir,
+    loadCatalog: async () => catalog,
+    perServerDescBudgetChars: budget,
+  });
+  t.after(async () => {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true,
+      port,
+      token,
+      routingMode: "per-server",
+      perServerCodeMode: true,
+      outputMaxChars: 32000,
+      hostedServerIds: servers.map((s) => s.id),
+    },
+    servers,
+  });
+
+  const listFor = async (slug) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/${slug}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const json = await res.json();
+    return json.result.tools;
+  };
+
+  const smallTools = await listFor("alpha");
+  assert.ok(smallTools[1].description.length <= budget);
+  assert.match(smallTools[1].description, /call directly without needing code_search_tools first/);
+  assert.match(smallTools[0].description, /Compact signatures are already listed/);
+
+  const sigOnlyTools = await listFor("beta");
+  assert.ok(sigOnlyTools[1].description.length <= budget);
+  assert.match(sigOnlyTools[1].description, /compact signatures; call as tools\.<name>/);
+  assert.match(sigOnlyTools[1].description, /beta_list_item_0/);
+  assert.doesNotMatch(sigOnlyTools[1].description, /DDDDDD/);
+
+  const namesTools = await listFor("gamma");
+  assert.ok(namesTools[1].description.length <= budget);
+  assert.match(namesTools[1].description, /20 total; call code_search_tools for signatures before code_execute/);
+  assert.match(namesTools[1].description, /gamma_query_item_19/);
+  assert.match(namesTools[0].description, /Tool names are listed in code_execute/);
+
+  const groupsTools = await listFor("delta");
+  assert.ok(groupsTools[1].description.length <= budget);
+  assert.match(groupsTools[1].description, /200 tools; use code_search_tools with keywords/);
+  assert.match(groupsTools[1].description, /Groups:.*list\(100\).*query\(100\)|Groups:.*query\(100\).*list\(100\)/);
+  assert.doesNotMatch(groupsTools[1].description, /delta_list_item_0/);
+  assert.match(groupsTools[0].description, /Tool group counts are listed in code_execute/);
+
+  // Saving the UI setting must override the constructor default on an already-running gateway.
+  const gatewayConfig = { ...gw.config, perServerDescBudgetChars: 16384 };
+  await gw.reconcile({ gatewayConfig, servers });
+  const expandedTools = await listFor("gamma");
+  assert.ok(expandedTools[1].description.length <= 16384);
+  assert.match(expandedTools[1].description, /call directly without needing code_search_tools first/);
+  assert.match(expandedTools[1].description, /DDDDDD/);
+  await gw.reconcile({ gatewayConfig: { ...gatewayConfig, perServerDescBudgetChars: 2048 }, servers });
+  const reducedTools = await listFor("gamma");
+  assert.ok(reducedTools[1].description.length <= 2048);
+  assert.match(reducedTools[0].description, /Tool names are listed in code_execute/);
+  await gw.reconcile({ gatewayConfig: { ...gatewayConfig, perServerDescBudgetChars: 1024, codeModeReadOnly: true }, servers });
+  const minimumTools = await listFor("gamma");
+  assert.ok(minimumTools[1].description.length <= 1024, `minimum budget exceeded: ${minimumTools[1].description.length}`);
+  assert.match(minimumTools[1].description, /Read-only guard/);
+});
+
+test("tool description truncation appends ellipsis safely and includeSchema returns full untruncated description", async (t) => {
+  const { transportSignature } = await import("../shared/models.mjs");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-desc-full-"));
+  const token = generateGatewayToken();
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const server = { id: "s-docs", name: "docs", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/docs" } };
+  const shortDesc = "Short description under 60 chars.";
+  // Put an emoji surrogate pair right across the 60-char and 240-char boundaries, plus a critical constraint past 240 chars.
+  const longDesc = `${"A".repeat(58)}🚀${"B".repeat(178)}🔥 CRITICAL_CONSTRAINT: timestamps must be milliseconds, never seconds.`;
+  assert.ok(longDesc.length > 260);
+  const catalog = {
+    [server.id]: {
+      transportSig: transportSignature(server.transport),
+      probedAt: new Date().toISOString(),
+      tools: [
+        { name: "short_tool", description: shortDesc, inputSchema: { type: "object", properties: {} } },
+        {
+          name: "complex_tool",
+          description: longDesc,
+          inputSchema: {
+            type: "object",
+            required: ["ts"],
+            properties: { ts: { type: "integer", description: "Unix timestamp in milliseconds" } },
+          },
+        },
+      ],
+    },
+  };
+  const gw = new LocalMcpGateway({
+    loadCatalog: async () => catalog,
+    saveCatalog: async () => {},
+    overflowDir: path.join(dir, "overflow"),
+  });
+  t.after(async () => {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const rpc = async (endpoint, method, params = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await res.json()).result;
+  };
+
+  // 1. Per-server Code Mode: Tier 1 inline truncates cleanly at 60 chars with ellipsis & no broken surrogate; code_search_tools respects includeSchema
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true,
+      port,
+      token,
+      routingMode: "per-server",
+      perServerCodeMode: true,
+      hostedServerIds: [server.id],
+    },
+    servers: [server],
+  });
+  const listRes = await rpc("/mcp/docs", "tools/list");
+  const execDesc = listRes.tools[1].description;
+  assert.ok(execDesc.includes(`— ${shortDesc}`), "short description must not get an ellipsis");
+  assert.ok(execDesc.includes(`— ${"A".repeat(58)}…`), "emoji spanning char 59-60 must not leave a lone surrogate");
+  assert.equal(execDesc.isWellFormed(), true, "inline description must remain well-formed UTF-16");
+
+  const previewSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+    name: "code_search_tools",
+    arguments: { query: "complex_tool" },
+  })).content[0].text);
+  assert.equal(previewSearch.tools[0].description.endsWith("…"), true);
+  assert.ok(previewSearch.tools[0].description.length <= 240);
+  assert.equal(previewSearch.tools[0].description.isWellFormed(), true);
+  assert.equal(Object.hasOwn(previewSearch.tools[0], "inputSchema"), false);
+
+  const fullSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+    name: "code_search_tools",
+    arguments: { query: "complex_tool", includeSchema: true },
+  })).content[0].text);
+  assert.equal(fullSearch.tools[0].description, longDesc);
+  assert.match(fullSearch.tools[0].description, /CRITICAL_CONSTRAINT: timestamps must be milliseconds/);
+  assert.equal(fullSearch.tools[0].inputSchema.properties.ts.description, "Unix timestamp in milliseconds");
+
+  // 2. Unified lazy mode (`hub_search_tools`): same truncation preview vs full description when includeSchema=true
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true,
+      port,
+      token,
+      routingMode: "unified",
+      unifiedLazyLoad: true,
+      perServerCodeMode: false,
+      hostedServerIds: [server.id],
+    },
+    servers: [server],
+  });
+  const hubPreview = JSON.parse((await rpc("/mcp", "tools/call", {
+    name: "hub_search_tools",
+    arguments: { query: "complex_tool" },
+  })).content[0].text);
+  assert.equal(hubPreview.tools[0].description.endsWith("…"), true);
+  assert.ok(hubPreview.tools[0].description.length <= 240);
+  assert.equal(hubPreview.tools[0].description.isWellFormed(), true);
+
+  const hubFull = JSON.parse((await rpc("/mcp", "tools/call", {
+    name: "hub_search_tools",
+    arguments: { query: "complex_tool", includeSchema: true },
+  })).content[0].text);
+  assert.equal(hubFull.tools[0].description, longDesc);
+  assert.equal(hubFull.tools[0].inputSchema.properties.ts.description, "Unix timestamp in milliseconds");
 });

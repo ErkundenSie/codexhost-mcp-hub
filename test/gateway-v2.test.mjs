@@ -302,6 +302,132 @@ test("invalid ports never write; cancel discards drafts; failed save retains dra
   await h.render().querySelector(".mh-gw-save-config-btn").fire("click"); await h.state._gwQueue;
   assert.equal(h.state.gatewayConfigOpen, true); assert.equal(h.state.gatewayDrawerDraft.port, "19000");
 });
+test("description budget uses progressive disclosure inside per-server Code card with localized presets", async t => {
+  const h = setup(t);
+  await h.open();
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]'), null, "hidden when per-server Code Mode is OFF");
+
+  await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
+  for (const locale of ["en", "zh-CN"]) {
+    h.ctx.t = createTranslator(locale);
+    const root = h.render();
+    const card = root.querySelector(".is-stacked");
+    assert.ok(card && card.classList.contains("mh-gw-coexist-row"), "per-server Code card should use stacked layout");
+    assert.equal(card.querySelector(".mh-gw-coexist-main").querySelector(".mh-gw-help-tip").textContent, h.ctx.t("gatewayPerServerCodeTooltip"));
+    const sub = card.querySelector(".mh-gw-coexist-sub");
+    assert.ok(sub, "budget row should nest inside the per-server Code card");
+    const trigger = sub.querySelector('[id="mh-gw-desc-budget-select"]');
+    assert.equal(trigger.getAttribute("data-value"), "4000");
+    assert.equal(trigger.disabled, false);
+    assert.equal(trigger.querySelector(".mh-dd-value").textContent, h.ctx.t("gatewayPerServerDescBudget4k"));
+    assert.equal(sub.querySelector('[for="mh-gw-desc-budget-select"]').textContent, h.ctx.t("gatewayPerServerDescBudgetLabel"));
+    assert.equal(sub.querySelector(".mh-gw-coexist-sub-hint").textContent, h.ctx.t("gatewayPerServerDescBudgetShortHint"));
+    assert.equal(sub.querySelector(".mh-gw-help-tip").textContent, h.ctx.t("gatewayPerServerDescBudgetTooltip"));
+  }
+
+  await h.render().querySelector('[id="mh-gw-desc-budget-select"]').fire("click");
+  assert.deepEqual(
+    h.render().querySelectorAll(".mh-dd-option").map(n => n.getAttribute("data-value")),
+    ["2000", "4000", "8000", "16000"],
+  );
+
+  h.state.gatewayConfigBusy = true;
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]').disabled, true);
+  h.state.gatewayConfigBusy = false;
+
+  for (const mode of ["unified", "code"]) {
+    h.state.openDropdownId = "gateway-desc-budget";
+    await h.render().querySelector(`[data-keep-focus="gateway-routing-${mode}"]`).fire("click");
+    assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]'), null);
+    assert.equal(h.state.openDropdownId, null);
+  }
+
+  await h.render().querySelector('[data-keep-focus="gateway-routing-per-server"]').fire("click");
+  h.state.openDropdownId = "gateway-desc-budget";
+  await h.render().querySelector('[data-keep-focus="gateway-per-server-code"]').fire("click");
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]'), null);
+  assert.equal(h.state.openDropdownId, null);
+
+  await h.render().querySelector('[data-keep-focus="gateway-code-coexist"]').fire("click");
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]'), null);
+  assert.equal(h.calls.length, 0);
+});
+
+test("description budget presets save, preserve custom config values, reopen, and cancel without writes", async t => {
+  const h = setup(t, (_method, params, overview) => {
+    Object.assign(overview.gateway, normalizeGatewayConfig({ ...overview.gateway, ...params }));
+    return structuredClone(overview);
+  });
+  h.overview.gateway.perServerCodeMode = true;
+  await h.open();
+
+  const pick = async value => {
+    await h.render().querySelector('[id="mh-gw-desc-budget-select"]').fire("click");
+    await h.render().querySelector(".mh-dd-menu").querySelector(`[data-value="${value}"]`).fire("click");
+  };
+
+  for (const value of ["2000", "16000", "8000"]) {
+    await pick(value);
+    assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]').getAttribute("data-value"), value);
+    await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+    await h.state._gwQueue;
+    assert.equal(h.calls.at(-1).method, "gateway/set-config");
+    assert.equal(h.calls.at(-1).params.perServerDescBudgetChars, Number(value));
+    assert.equal(h.state.gatewayConfigOpen, false);
+    await h.open();
+    assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]').getAttribute("data-value"), value);
+  }
+
+  await pick("2000");
+  await findButton(h.render(), "Cancel").fire("click");
+  assert.equal(h.calls.length, 3);
+  await h.open();
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]').getAttribute("data-value"), "8000");
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  assert.equal(h.calls.length, 3, "unchanged budget must not write");
+
+  // Custom persisted value stays visible and preserved across unrelated saves
+  h.overview.gateway.perServerDescBudgetChars = 8192;
+  h.state.overview.gateway.perServerDescBudgetChars = 8192;
+  for (const [locale, expected] of [["en", "8,192 chars (custom)"], ["zh-CN", "8,192 字符（自定义）"]]) {
+    h.ctx.t = createTranslator(locale);
+    await h.open();
+    const trigger = h.render().querySelector('[id="mh-gw-desc-budget-select"]');
+    assert.equal(trigger.getAttribute("data-value"), "8192");
+    assert.equal(trigger.querySelector(".mh-dd-value").textContent, expected);
+    await trigger.fire("click");
+    assert.deepEqual(
+      h.render().querySelectorAll(".mh-dd-option").map(n => n.getAttribute("data-value")),
+      ["8192", "2000", "4000", "8000", "16000"],
+    );
+    await findButton(h.render(), h.ctx.t("btnCancel")).fire("click");
+  }
+  h.ctx.t = createTranslator("en");
+  await h.open();
+  const port = h.render().querySelector('[id="mh-gw-port-input"]');
+  port.value = "19000";
+  await port.fire("input");
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  await h.state._gwQueue;
+  assert.equal(h.calls.length, 4);
+  assert.equal(Object.hasOwn(h.calls.at(-1).params, "perServerDescBudgetChars"), false);
+  assert.equal(h.overview.gateway.perServerDescBudgetChars, 8192);
+  assert.equal(h.state.overview.gateway.perServerDescBudgetChars, 8192);
+});
+
+test("failed description budget save retains the selected draft", async t => {
+  const h = setup(t, () => { throw new Error("write failed"); });
+  h.overview.gateway.perServerCodeMode = true;
+  await h.open();
+  await h.render().querySelector('[id="mh-gw-desc-budget-select"]').fire("click");
+  await h.render().querySelector(".mh-dd-menu").querySelector('[data-value="8000"]').fire("click");
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  await h.state._gwQueue;
+  assert.equal(h.state.gatewayConfigOpen, true);
+  assert.equal(h.render().querySelector('[id="mh-gw-desc-budget-select"]').getAttribute("data-value"), "8000");
+  assert.equal(h.calls.length, 1);
+});
+
 test("token rotation blocks save and scrim dismissal until response settles", async t => {
   let resolve; const h = setup(t, () => new Promise(r => { resolve = r; })); await h.open();
   await h.render().querySelector(".mh-gw-token-row").querySelector('[aria-expanded="false"]').fire("click");

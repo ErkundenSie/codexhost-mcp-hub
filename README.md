@@ -133,11 +133,124 @@
 | **统一入口** | 合并为一个 AI 配置项，默认名 `mcp-sync-hub`，地址为 `http://127.0.0.1:18766/mcp`；普通工具名加 `<slug>__` 前缀 | 减少 AI 配置项并区分同名工具 |
 | **Code Mode** | 默认配置项名 `mcp-code`，地址为 `http://127.0.0.1:18766/mcp/code`；主要提供 `code_search_tools` 与 `code_execute` | 按需发现工具，在网关内编排和过滤结果，减少上下文占用 |
 
-- **分服务 Code 包装（Per-Server Code Mode）**：分服务模式可选开启 `perServerCodeMode`，保留独立服务名称与地址，通过 `tools.<tool>(args)`、`callTool("<tool>", args)` 和 `listTools(query?)` 调用当前服务；工具与溢出读取范围按服务隔离。工具目录使用 Code 包装；不超过 20 个工具且签名块不超过 2,400 字符时内联签名，较大目录先搜索，prompts/resources 保持透传。默认关闭，和 `/mcp/code` 共存入口互斥，开启包装会关闭共存入口。
+- **分服务 Code 包装（Per-Server Code Mode）**：分服务模式可选开启 `perServerCodeMode`，保留独立服务名称与地址，通过 `tools.<tool>(args)`、`callTool("<tool>", args)` 和 `listTools(query?)` 调用当前服务；工具与溢出读取范围按服务隔离。`code_execute` 描述按可配置总字符预算（默认 `4,000` 字符，对齐 Claude Code 默认 `4,096` 截断线并留余量）四档自动降级：`签名+短描述 → 纯紧凑签名 → 全量工具名清单 → 前缀分组计数`（不截断单个工具名）；prompts/resources 保持透传。默认关闭，和 `/mcp/code` 共存入口互斥，开启包装会关闭共存入口。
+- **字符预算设置入口**：本地网关 → 运行配置 → 分服务 → 开启「分服务启用 Code 包装」后，卡片内会展开「描述字符预算」预设下拉（`2K / 4K（推荐）/ 8K / 16K`），选择后点击保存。配置文件中的 `gateway.perServerDescBudgetChars` 也支持 `1,024–16,384` 的任意整数（下拉框会保留显示为自定义选项）。此预算限制工具描述（含固定说明与工具目录），与「大结果自动压缩」分别配置。
 - **同时开放 Code 入口**：在分服务或统一入口下额外提供 `/mcp/code`，不替换当前主路由；可在简单任务中直调原 MCP，在批量任务中使用 Code Mode。
 - **统一入口的工具按需懒加载**：默认关闭；开启后主要通过 `hub_search_tools`、`hub_describe_tool`、`hub_call_tool` 完成发现、描述和调用，不执行 JavaScript。这与 Code Mode 是不同选项。
 - **兼容性要求**：AI 客户端需支持 Streamable HTTP 接入及 Bearer 令牌认证。Code Mode 还需要模型能够搜索工具、编写 JavaScript 调用脚本；脚本由网关执行，客户端无需另装 JavaScript 环境。调用不稳定时建议切换分服务。
 - **工具数不一定固定为两项或三项**：启用大结果压缩后，入口还会提供 `hub_read_overflow` 读取工具。
+
+### 直连 vs 网关各模式对比与选型
+
+#### 1. 路由、进程与输入/输出上下文对比图
+
+```mermaid
+flowchart TD
+    AI["AI 客户端 (Claude / Codex / Cursor 等)"]
+
+    AI --> DIRECT["直连路径 (不经过网关)"]
+    AI --> GW["本地网关 127.0.0.1:18766 (Bearer 鉴权)"]
+
+    DIRECT --> M0["0. 不开网关\n直连原 MCP"]
+    GW --> M1["1. Code Mode\n/mcp/code"]
+    GW --> M2A["2A. 分服务 (直通)\n/mcp/dbx, /mcp/github"]
+    GW --> M2B["2B. 分服务 + Code 包装\n/mcp/dbx, /mcp/github"]
+    GW --> M3["3. 统一入口\n/mcp"]
+
+    M0 --> IN0["输入：靠 AI 自身\n无懒加载=高\n有懒加载=单工具按需"]
+    M1 --> IN1["输入：极省\n全局固定 2 元工具\n按需 search 查签名"]
+    M2A --> IN2A["输入：靠 AI 懒加载\n单工具粒度按需载入\n只调 1-2 个工具最省"]
+    M2B --> IN2B["输入：按预算封顶\n用该服务整块进 2K-16K\n调 1-2 略高 · 调多更省"]
+    M3 --> IN3["输入：看懒加载开关\n关=全量最高\n开=固定 3 元工具极省"]
+
+    IN0 --> EX0["输出 Layer 1：无\n原样返回"]
+    IN1 --> EX1["输出 Layer 1：极省\nJS 跨服务过滤聚合"]
+    IN2A --> EX2A["输出 Layer 1：无\n直转给出口层"]
+    IN2B --> EX2B["输出 Layer 1：很省\nJS 单服务过滤聚合"]
+    IN3 --> EX3["输出 Layer 1：无\n直转给出口层"]
+
+    EX0 --> UP0["各自独立进程\n多 AI 重复启动 · 不自动休眠"]
+    EX1 --> UP["共享上游服务池\nstdio 多AI共用1进程+闲置休眠 · HTTP/SSE 透明代理"]
+    EX2A --> UP
+    EX2B --> UP
+    EX3 --> UP
+
+    UP0 --> OUT0["输出 Layer 2：无保护\n大结果原样灌入 · 无落盘回读"]
+    UP --> OUT["输出 Layer 2 (所有网关模式共用兜底)\n大结果自动压缩 (16K / 32K / 64K) + 原文落盘 hub_read_overflow 按需翻页搜索"]
+
+    classDef inp fill:#eff6ff,stroke:#60a5fa,color:#0f172a
+    classDef jsout fill:#ecfdf5,stroke:#34d399,color:#0f172a
+    classDef rawout fill:#f8fafc,stroke:#cbd5e1,color:#334155
+    classDef comp fill:#fffbeb,stroke:#f59e0b,color:#0f172a
+    classDef warn fill:#fef2f2,stroke:#f87171,color:#7f1d1d
+    class IN0,IN1,IN2A,IN2B,IN3 inp
+    class EX1,EX2B jsout
+    class EX0,EX2A,EX3 rawout
+    class OUT comp
+    class UP0,OUT0 warn
+```
+
+#### 2. 全维度对比表（含 AI 发现、优缺点与缓解技巧）
+
+| 模式 | AI 工具发现 | 进程/内存 | 输入上下文 | 输出上下文 | 核心优势 | 主要不足 | 常见缓解 / 使用技巧 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **0. 不开网关（直连）** | **最好**（原生直见，0 轮搜索） | 高（多 AI 重复起 stdio，不休眠） | 靠 AI 自身（有懒加载单工具最省；无则最高） | 无保护（原文直灌） | 零中间层；关宿主机仍可用；原生逐工具审批 | 重复耗内存；大结果易撑爆上下文且无落盘回读；无 JS 过滤 | 只把极少数高危写入或需要原生直连的 MCP 留在直连，其余托管进网关 |
+| **1. Code Mode** | **最弱**（黑盒 `mcp-code`，只列服务名，易忘搜/漏用，必多 1 轮 search） | 低（共享 + 休眠） | **极省**（固定 2 元工具） | **最省**（跨服务 JS 过滤 + 大结果压缩） | 输入与输出双省；支持跨多个 MCP 编排过滤 | AI 发现最差；依赖写 JS 能力；整段 JS 一次审批；依赖网关在线 | ① 在全局提示词 / `CLAUDE.md` / `AGENTS.md` 写明常用服务与触发场景（如“查库先用 `mcp-code` 搜 `dbx`”）；<br/>② 对话时手动点名“ 调 xxx mcp”；<br/>③ 高危写操作保留直连或开「只读保护」；<br/>④ 切「独立命令行进程」解决关 CodexHost 断连 |
+| **2A. 分服务（直通）** | **最好**（同原生，0 轮额外搜索） | 低（共享 + 休眠） | 有懒加载**单工具最省**；无则偏高 | **较省**（大结果压缩 + 落盘回读） | 发现、稳定性、逐工具审批全与原生一致；零额外输入负担白赚共享进程与大结果压缩 | 默认无 JS 过滤，多步中间结果仍进上下文；无原生懒加载的 AI 输入偏高；依赖网关在线 | 勾选「**同时开放 Code 入口 (/mcp/code)**」：平时原生直调不漏用，批量/大数据任务时手动说“用 `mcp-code` 处理” |
+| **2B. 分服务 + Code 包装** | **中～好**（独立服务名 + 预算内联目录；中小服务 0 轮直调，大服务需搜） | 低（共享 + 休眠） | 按预算封顶 2K–16K（调 1–2 略高于 2A，调多更省） | **很省**（单服务 JS 过滤 + 大结果压缩） | 补齐全局 Code Mode 难发现的短板；按服务隔离权限与回读；支持单服务 JS 过滤 | 不能跨服务编排且与 `/mcp/code` 互斥；精简了长描述/参数说明（偶需查全）；依赖网关在线 | Claude Code 保持 `4K（推荐）` 防截断，非 4K 截断客户端可调 `8K / 16K`；复杂工具报错时模型可通过 `code_search_tools(includeSchema: true)` 拉完整描述与 Schema |
+| **3. 统一入口** | 关懒加载=**好**（带前缀全露出）；开懒加载=**弱**（黑盒，多 1–2 轮搜） | 低（共享 + 休眠） | 关=高；开=**极省**（3 元工具） | **较省**（大结果压缩 + 落盘回读） | 合成 1 个配置项；开懒加载专治无原生懒加载的 AI 且不要求模型写 JS | 工具名加 `<slug>__` 前缀；开懒加载有发现损耗；默认无 JS 过滤；不便单服务开关 | 开懒加载时同样可在提示词里写清服务映射，或勾选「同时开放 Code 入口 (/mcp/code)」处理大数据任务 |
+
+### 本地网关实现架构
+
+```mermaid
+flowchart TD
+    AI["AI 客户端 (Claude / Codex / Cursor 等)"]
+    CTRL["插件控制面 (backend/index.mjs)\n内置直调或经 gateway-client 管理独立 daemon"]
+
+    AI -->|"Streamable HTTP + Bearer + ?target"| ENTRY
+    CTRL -->|"热更新 reconcile / 探测 / 休眠 / 轮换令牌"| ENTRY
+
+    subgraph GW["本地网关核心 (127.0.0.1:port · 内置或 scripts/gateway-daemon.mjs)"]
+        ENTRY["1. 接入、安全与目录缓存 (gateway-core.mjs)\nBearer 鉴权 · ?target 权限裁剪 · 签名 Session (mshs1.*) 重启自愈\n工具目录缓存 (24h SWR 后台刷新 · stdio mtime 检测 · 报错自愈)"]
+
+        ENTRY --> R_DIRECT["2A. 直通与统一入口路由\n/mcp/slug (原工具名透传)\n/mcp (前缀合并 / 3元工具懒加载)"]
+        ENTRY --> R_CODE["2B. Code Mode 路由\n/mcp/code (跨服务编排)\n/mcp/slug (分服务包装 · 2K-16K 四档降级)"]
+
+        R_DIRECT --> DISP["3A. 直接分发器\n按路由映射上游 server + tool\nprompts / resources 原样透传"]
+        R_CODE --> RUNNER["3B. Code 执行器 (code-mode-runner.mjs)\n预热单次复用受限 Node 子进程 + VM 隔离\n注入 mcp.*/tools.*/mapLimit/readOverflow\n只读保护 · 超时/取消/断连/换令牌即时中止"]
+
+        DISP --> POOL_STDIO
+        DISP --> POOL_HTTP
+        RUNNER --> POOL_STDIO
+        RUNNER --> POOL_HTTP
+
+        subgraph POOL["4. 上游多协议连接池 (多 AI 共享)"]
+            POOL_STDIO["stdio 子进程池\n首次调用冷启动 · 并发共用 1 进程\n闲置计时 (默认15m) 自动休眠释放内存"]
+            POOL_HTTP["HTTP / SSE 代理池\n0 本地子进程 · 透传流式响应\n请求时按需调用 oauth.mjs 自动续期"]
+        end
+    end
+
+    POOL_STDIO --> UP_STDIO["本地 stdio MCP 进程"]
+    POOL_HTTP --> UP_HTTP["远程 HTTP / SSE MCP 服务"]
+
+    UP_STDIO --> COMP
+    UP_HTTP --> COMP
+
+    COMP["5. 统一出口：大结果自动压缩 (gateway-output.mjs)\nCode Mode 经 JS 过滤后的最终结果 / 直通返回均走此层\n超 16K/32K/64K 保合法 JSON 或首尾摘要 · 统计节省 Token"]
+
+    COMP --> SPILL["本地溢出目录 (overflow)\n保留最新 20 份 / 24h 清理 · 按 target/单服务严格隔离\n经 hub_read_overflow 按需翻页与关键词搜索"]
+
+    classDef in fill:#eff6ff,stroke:#60a5fa,color:#0f172a
+    classDef route fill:#f5f3ff,stroke:#a78bfa,color:#1e1b4b
+    classDef exec fill:#ecfdf5,stroke:#34d399,color:#0f172a
+    classDef pool fill:#f8fafc,stroke:#94a3b8,color:#0f172a
+    classDef out fill:#fffbeb,stroke:#f59e0b,color:#0f172a
+    class AI,CTRL,ENTRY in
+    class R_DIRECT,R_CODE route
+    class DISP,RUNNER exec
+    class POOL_STDIO,POOL_HTTP,UP_STDIO,UP_HTTP pool
+    class COMP,SPILL out
+```
 
 ### 默认值与保存行为
 
@@ -149,6 +262,7 @@
 | 监听地址 | `127.0.0.1:18766` | 端口可配置；只监听本机回环地址 |
 | 闲置自动休眠 | 15 分钟 | 常规选项为 5 分 / 15 分 / 30 分 / 1 小时 / 不自动休眠 |
 | 分服务 Code 包装 | 关闭 | 仅适用于分服务，与共享 Code 共存入口互斥 |
+| 分服务描述字符预算 | 4,000 字符（4K 推荐） | 仅开启分服务 Code 包装时生效；预设 2K / 4K / 8K / 16K，配置文件支持 1,024–16,384 |
 | 同时开放 Code 入口 | 关闭 | 适用于未包装分服务或统一入口 |
 | 工具按需懒加载 | 关闭 | 适用于统一入口 |
 | Code Mode 只读保护 | 关闭 | 开启后的能力与边界见安全说明 |

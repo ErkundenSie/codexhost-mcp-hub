@@ -1744,9 +1744,10 @@ test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, 
   const drawer = renderTab().querySelector(".mh-gw-drawer");
   assert.ok(drawer);
   const helpTips = drawer.querySelectorAll(".mh-gw-help-tip");
-  assert.equal(helpTips.length, 2, "Config drawer renders help tooltips for Code coexist and Output compression");
-  assert.ok(helpTips[0].textContent.includes("mcp-code"));
-  assert.ok(helpTips[1].textContent.includes("落盘"));
+  assert.equal(helpTips.length, 3, "Config drawer renders help tooltips for per-server Code Mode, Code coexist, and Output compression");
+  assert.ok(helpTips[0].textContent.includes("code_execute"));
+  assert.ok(helpTips[1].textContent.includes("mcp-code"));
+  assert.ok(helpTips[2].textContent.includes("落盘"));
   assert.equal(drawer.querySelector('[data-keep-focus="gateway-unified-lazy"]'), null,
     "Unified lazy-load toggle only shows when 统一入口 is selected");
   await drawer.querySelector('[data-keep-focus="gateway-routing-unified"]').fire("click");

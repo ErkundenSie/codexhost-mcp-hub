@@ -77,6 +77,12 @@ export function normalizeGatewayConfig(raw) {
     Number.isFinite(parsedMaxChars) && parsedMaxChars > 0
       ? Math.max(2000, Math.min(500_000, Math.round(parsedMaxChars)))
       : 0;
+  const parsedDescBudget = raw.perServerDescBudgetChars == null || raw.perServerDescBudgetChars === ""
+    ? NaN : Number(raw.perServerDescBudgetChars);
+  const perServerDescBudgetChars =
+    Number.isFinite(parsedDescBudget) && parsedDescBudget > 0
+      ? Math.max(1024, Math.min(16384, Math.round(parsedDescBudget)))
+      : undefined;
   const routingMode =
     raw.routingMode === "unified" || raw.routingMode === "code" ? raw.routingMode : "per-server";
   const perServerCodeMode = Boolean(raw.perServerCodeMode);
@@ -97,6 +103,7 @@ export function normalizeGatewayConfig(raw) {
     codeModeTimeoutSec,
     codeModeReadOnly: Boolean(raw.codeModeReadOnly),
     outputMaxChars,
+    ...(perServerDescBudgetChars !== undefined ? { perServerDescBudgetChars } : {}),
     token: typeof raw.token === "string" && /^[A-Za-z0-9._~+/-]+=*$/.test(raw.token.trim())
       ? raw.token.trim()
       : "",

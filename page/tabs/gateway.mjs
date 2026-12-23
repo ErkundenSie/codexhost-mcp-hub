@@ -32,6 +32,12 @@ function formatCompactChars(chars) {
   return String(Math.max(0, Math.round(n)));
 }
 
+const PER_SERVER_DESC_BUDGET_PRESETS = [2000, 4000, 8000, 16000];
+
+function formatThousands(n) {
+  return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
 function formatCodeToolCall(slug, toolName) {
   const safeProp = (key) => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`);
   return `mcp${safeProp(slug)}${safeProp(toolName)}`;
@@ -189,6 +195,7 @@ export function renderGatewayTab(ctx) {
   const routingMode = gw.routingMode === "unified" ? "unified" : gw.routingMode === "code" ? "code" : "per-server";
   const unifiedLazyLoad = Boolean(gw.unifiedLazyLoad);
   const perServerCodeMode = Boolean(gw.perServerCodeMode);
+  const perServerDescBudgetChars = Number(gw.perServerDescBudgetChars ?? 4000) || 4000;
   const codeModeCoexist = Boolean(gw.codeModeCoexist);
   const codeModeTimeoutSec = Number(gw.codeModeTimeoutSec ?? 30) || 30;
   const codeModeReadOnly = Boolean(gw.codeModeReadOnly);
@@ -235,6 +242,7 @@ export function renderGatewayTab(ctx) {
       routingMode,
       unifiedLazyLoad,
       perServerCodeMode,
+      perServerDescBudgetChars,
       codeModeCoexist,
       codeModeTimeoutSec,
       codeModeReadOnly,
@@ -248,6 +256,7 @@ export function renderGatewayTab(ctx) {
 
   function closeDrawer() {
     if (state.gatewayConfigBusy || state.gatewayBusy) return;
+    if (state.openDropdownId === "gateway-desc-budget") state.openDropdownId = null;
     state.gatewayConfigOpen = false;
     state.gatewayConfirmRotate = false;
     state.gatewayShowScriptInput = false;
@@ -1393,6 +1402,7 @@ export function renderGatewayTab(ctx) {
       routingMode,
       unifiedLazyLoad,
       perServerCodeMode,
+      perServerDescBudgetChars,
       codeModeCoexist,
       codeModeTimeoutSec,
       codeModeReadOnly,
@@ -1405,6 +1415,9 @@ export function renderGatewayTab(ctx) {
     const draftRoutingMode = draft.routingMode === "unified" ? "unified" : draft.routingMode === "code" ? "code" : "per-server";
     const draftUnifiedLazyLoad = Boolean(draft.unifiedLazyLoad);
     const draftPerServerCodeMode = Boolean(draft.perServerCodeMode);
+    const rawDraftDescBudget = Number(draft.perServerDescBudgetChars ?? perServerDescBudgetChars);
+    const draftDescBudget =
+      Number.isFinite(rawDraftDescBudget) && rawDraftDescBudget > 0 ? Math.round(rawDraftDescBudget) : 4000;
     const draftCodeModeCoexist =
       Boolean(draft.codeModeCoexist) && !(draftRoutingMode === "per-server" && draftPerServerCodeMode);
     const draftCodeTimeoutSec = Number(draft.codeModeTimeoutSec ?? codeModeTimeoutSec) || 30;
@@ -1418,6 +1431,7 @@ export function renderGatewayTab(ctx) {
       draftRoutingMode !== routingMode ||
       draftUnifiedLazyLoad !== unifiedLazyLoad ||
       draftPerServerCodeMode !== perServerCodeMode ||
+      draftDescBudget !== perServerDescBudgetChars ||
       draftCodeModeCoexist !== codeModeCoexist ||
       draftCodeTimeoutSec !== codeModeTimeoutSec ||
       draftCodeReadOnly !== codeModeReadOnly ||
@@ -1443,6 +1457,7 @@ export function renderGatewayTab(ctx) {
           routingMode: draftRoutingMode,
           unifiedLazyLoad: draftUnifiedLazyLoad,
           perServerCodeMode: draftPerServerCodeMode,
+          ...(draftDescBudget !== perServerDescBudgetChars ? { perServerDescBudgetChars: draftDescBudget } : {}),
           codeModeCoexist: draftCodeModeCoexist,
           codeModeTimeoutSec: draftCodeTimeoutSec,
           codeModeReadOnly: draftCodeReadOnly,
@@ -1480,6 +1495,15 @@ export function renderGatewayTab(ctx) {
       [30, t("gatewayCodeTimeoutSec", { n: 30 })],
       [60, t("gatewayCodeTimeoutSec", { n: 60 })],
       [120, t("gatewayCodeTimeoutSec", { n: 120 })],
+    ];
+    const descBudgetOptions = [
+      ...(!PER_SERVER_DESC_BUDGET_PRESETS.includes(draftDescBudget)
+        ? [[draftDescBudget, t("gatewayPerServerDescBudgetCustom", { n: formatThousands(draftDescBudget) })]]
+        : []),
+      [2000, t("gatewayPerServerDescBudget2k")],
+      [4000, t("gatewayPerServerDescBudget4k")],
+      [8000, t("gatewayPerServerDescBudget8k")],
+      [16000, t("gatewayPerServerDescBudget16k")],
     ];
     const tokenRevealed = Boolean(state.gatewayTokenVisible && gw.token);
     const tokenDisplay = !gw.token
@@ -1702,6 +1726,7 @@ export function renderGatewayTab(ctx) {
                     "data-keep-focus": "gateway-routing-code",
                     onClick: () => {
                       draft.routingMode = "code";
+                      if (state.openDropdownId === "gateway-desc-budget") state.openDropdownId = null;
                       render();
                     },
                   },
@@ -1738,6 +1763,7 @@ export function renderGatewayTab(ctx) {
                     "data-keep-focus": "gateway-routing-unified",
                     onClick: () => {
                       draft.routingMode = "unified";
+                      if (state.openDropdownId === "gateway-desc-budget") state.openDropdownId = null;
                       render();
                     },
                   },
@@ -1755,30 +1781,81 @@ export function renderGatewayTab(ctx) {
                 ),
               }),
               draftRoutingMode === "per-server" && !draftCodeModeCoexist
-                ? el("div", { className: "mh-gw-coexist-row" }, [
-                    el("div", { className: "mh-gw-coexist-copy" }, [
-                      el("span", { className: "mh-gw-coexist-title", text: t("gatewayPerServerCodeLabel") }),
-                      el("span", { className: "mh-gw-coexist-hint", text: t("gatewayPerServerCodeHint") }),
-                    ]),
-                    el(
-                      "button",
-                      {
-                        type: "button",
-                        role: "switch",
-                        className: `mh-toggle-btn ${draftPerServerCodeMode ? "is-on" : ""}`,
-                        disabled: featureDisabled || configBusy,
-                        "aria-checked": String(draftPerServerCodeMode),
-                        "aria-label": t("gatewayPerServerCodeLabel"),
-                        "data-keep-focus": "gateway-per-server-code",
-                        onClick: () => {
-                          const next = !draftPerServerCodeMode;
-                          draft.perServerCodeMode = next;
-                          if (next) draft.codeModeCoexist = false;
-                          render();
+                ? el("div", { className: "mh-gw-coexist-row is-stacked" }, [
+                    el("div", { className: "mh-gw-coexist-main" }, [
+                      el("div", { className: "mh-gw-coexist-copy" }, [
+                        el("div", { className: "mh-gw-label-with-help" }, [
+                          el("span", { className: "mh-gw-coexist-title", text: t("gatewayPerServerCodeLabel") }),
+                          renderGatewayHelpTip(
+                            t("gatewayPerServerCodeLabel"),
+                            t("gatewayPerServerCodeTooltip"),
+                            "center",
+                          ),
+                        ]),
+                        el("span", { className: "mh-gw-coexist-hint", text: t("gatewayPerServerCodeHint") }),
+                      ]),
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          role: "switch",
+                          className: `mh-toggle-btn ${draftPerServerCodeMode ? "is-on" : ""}`,
+                          disabled: featureDisabled || configBusy,
+                          "aria-checked": String(draftPerServerCodeMode),
+                          "aria-label": t("gatewayPerServerCodeLabel"),
+                          "data-keep-focus": "gateway-per-server-code",
+                          onClick: () => {
+                            const next = !draftPerServerCodeMode;
+                            draft.perServerCodeMode = next;
+                            if (next) draft.codeModeCoexist = false;
+                            else if (state.openDropdownId === "gateway-desc-budget") state.openDropdownId = null;
+                            render();
+                          },
                         },
-                      },
-                      [el("span", { className: "mh-toggle-thumb" })],
-                    ),
+                        [el("span", { className: "mh-toggle-thumb" })],
+                      ),
+                    ]),
+                    draftPerServerCodeMode
+                      ? el("div", { className: "mh-gw-coexist-sub" }, [
+                          el("div", { className: "mh-gw-coexist-sub-label" }, [
+                            el("div", { className: "mh-gw-label-with-help" }, [
+                              el("label", {
+                                className: "mh-gw-coexist-sub-title",
+                                for: "mh-gw-desc-budget-select",
+                                text: t("gatewayPerServerDescBudgetLabel"),
+                              }),
+                              renderGatewayHelpTip(
+                                t("gatewayPerServerDescBudgetLabel"),
+                                t("gatewayPerServerDescBudgetTooltip"),
+                                "left",
+                              ),
+                            ]),
+                            el("span", {
+                              className: "mh-gw-coexist-sub-hint",
+                              text: t("gatewayPerServerDescBudgetShortHint"),
+                            }),
+                          ]),
+                          selectDropdown({
+                            id: "gateway-desc-budget",
+                            triggerId: "mh-gw-desc-budget-select",
+                            keepFocus: "gateway-desc-budget",
+                            state,
+                            render,
+                            value: String(draftDescBudget),
+                            disabled: featureDisabled || configBusy,
+                            ariaLabel: t("gatewayPerServerDescBudgetLabel"),
+                            wrapClassName: "mh-gw-coexist-sub-control",
+                            triggerClassName: "mh-gw-select mh-gw-select-compact",
+                            align: "right",
+                            minMenuWidth: 204,
+                            options: descBudgetOptions.map(([val, label]) => ({ value: String(val), label })),
+                            onChange: (nextVal) => {
+                              draft.perServerDescBudgetChars = Number(nextVal);
+                              render();
+                            },
+                          }),
+                        ])
+                      : null,
                   ])
                 : null,
               draftRoutingMode === "unified"
