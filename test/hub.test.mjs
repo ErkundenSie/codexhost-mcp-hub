@@ -1472,7 +1472,7 @@ test("McpFileWatcher: real fs.watch debounce coalescing, atomic rename saves, se
 
     // 2. Self-write suppression ignores writes during holdMs window
     events.length = 0;
-    watcher.markSelfWrite("alpha", 600);
+    watcher.markSelfWrite("alpha", 600, '{"v":3}');
     await atomicWriteText(fileA, '{"v":3}');
     await sleep(320);
     assert.deepEqual(events, [], "Suppressed self-write must not trigger callback");
