@@ -1488,7 +1488,7 @@ test("Per-server Code Mode degrades cleanly across 4 tiers within configurable d
   assert.match(minimumTools[1].description, /Read-only guard/);
 });
 
-test("tool description truncation appends ellipsis safely and includeSchema returns full untruncated description", async (t) => {
+test("tool search applies default limit 20, detail tiers (brief/detailed/full), adaptive focused descriptions, and safe ellipsis", async (t) => {
   const { transportSignature } = await import("../shared/models.mjs");
   const dir = await mkdtemp(path.join(os.tmpdir(), "mh-desc-full-"));
   const token = generateGatewayToken();
@@ -1498,9 +1498,15 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
   await new Promise((r) => probe.close(r));
   const server = { id: "s-docs", name: "docs", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/docs" } };
   const shortDesc = "Short description under 60 chars.";
-  // Put an emoji surrogate pair right across the 60-char and 240-char boundaries, plus a critical constraint past 240 chars.
+  // Emoji surrogate pairs right across the 60-char and 240-char boundaries, plus a critical constraint past 240 chars.
   const longDesc = `${"A".repeat(58)}🚀${"B".repeat(178)}🔥 CRITICAL_CONSTRAINT: timestamps must be milliseconds, never seconds.`;
-  assert.ok(longDesc.length > 260);
+  const hugeDesc = `${"H".repeat(4200)} TAIL_RULE_PAST_4000`;
+  assert.ok(longDesc.length > 260 && longDesc.length < 4000);
+  const fillerTools = Array.from({ length: 22 }, (_, i) => ({
+    name: `bulk_item_${i}`,
+    description: `Bulk item ${i} ${"X".repeat(260)}`,
+    inputSchema: { type: "object", properties: { id: { type: "string" } } },
+  }));
   const catalog = {
     [server.id]: {
       transportSig: transportSignature(server.transport),
@@ -1516,6 +1522,12 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
             properties: { ts: { type: "integer", description: "Unix timestamp in milliseconds" } },
           },
         },
+        {
+          name: "huge_manual_tool",
+          description: hugeDesc,
+          inputSchema: { type: "object", properties: { mode: { type: "string", description: "Execution mode" } } },
+        },
+        ...fillerTools,
       ],
     },
   };
@@ -1538,7 +1550,7 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
     return (await res.json()).result;
   };
 
-  // 1. Per-server Code Mode: Tier 1 inline truncates cleanly at 60 chars with ellipsis & no broken surrogate; code_search_tools respects includeSchema
+  // 1. Per-server Code Mode: Tier 1 inline truncates cleanly at 60 chars with ellipsis & no broken surrogate
   await gw.reconcile({
     gatewayConfig: {
       enabled: true,
@@ -1546,6 +1558,7 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
       token,
       routingMode: "per-server",
       perServerCodeMode: true,
+      perServerDescBudgetChars: 16384,
       hostedServerIds: [server.id],
     },
     servers: [server],
@@ -1556,24 +1569,75 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
   assert.ok(execDesc.includes(`— ${"A".repeat(58)}…`), "emoji spanning char 59-60 must not leave a lone surrogate");
   assert.equal(execDesc.isWellFormed(), true, "inline description must remain well-formed UTF-16");
 
-  const previewSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+  // 1a. Default limit is 20 (25 tools total -> returns 20; explicit limit: 25 returns all 25)
+  const broadSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+    name: "code_search_tools",
+    arguments: {},
+  })).content[0].text);
+  assert.equal(broadSearch.totalMatched, 25);
+  assert.equal(broadSearch.returned, 20);
+  assert.equal(broadSearch.truncated, true);
+  assert.match(broadSearch.hint, /20 of 25/);
+  assert.match(broadSearch.hint, /detail: "full"/);
+  const broadComplex = broadSearch.tools.find((x) => x.tool === "complex_tool");
+  assert.equal(broadComplex.description.endsWith("…"), true);
+  assert.ok(broadComplex.description.length <= 240);
+  assert.equal(broadComplex.description.isWellFormed(), true);
+  assert.equal(Object.hasOwn(broadComplex, "inputSchema"), false);
+
+  const fullLimitSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+    name: "code_search_tools",
+    arguments: { limit: 25 },
+  })).content[0].text);
+  assert.equal(fullLimitSearch.returned, 25);
+
+  // 1b. Brief detail mode returns <=160-char summaries without call signatures or inputSchema
+  const briefSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+    name: "code_search_tools",
+    arguments: { query: "complex_tool", detail: "brief" },
+  })).content[0].text);
+  assert.equal(briefSearch.returned, 1);
+  assert.equal(briefSearch.truncated, true);
+  assert.match(briefSearch.hint, /detail: "full"/);
+  assert.equal(Object.hasOwn(briefSearch.tools[0], "call"), false);
+  assert.equal(Object.hasOwn(briefSearch.tools[0], "inputSchema"), false);
+  assert.ok(briefSearch.tools[0].description.length <= 160);
+  assert.equal(briefSearch.tools[0].description.endsWith("…"), true);
+
+  // 1c. Focused default search (<=3 matches) auto-returns full description up to 4,000 chars without needing includeSchema
+  const focusedSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
     name: "code_search_tools",
     arguments: { query: "complex_tool" },
   })).content[0].text);
-  assert.equal(previewSearch.tools[0].description.endsWith("…"), true);
-  assert.ok(previewSearch.tools[0].description.length <= 240);
-  assert.equal(previewSearch.tools[0].description.isWellFormed(), true);
-  assert.equal(Object.hasOwn(previewSearch.tools[0], "inputSchema"), false);
+  assert.equal(focusedSearch.returned, 1);
+  assert.equal(Object.hasOwn(focusedSearch, "truncated"), false, "untruncated focused result must not emit truncated flag");
+  assert.equal(Object.hasOwn(focusedSearch, "hint"), false);
+  assert.equal(focusedSearch.tools[0].description, longDesc);
+  assert.match(focusedSearch.tools[0].description, /CRITICAL_CONSTRAINT: timestamps must be milliseconds/);
+  assert.equal(Object.hasOwn(focusedSearch.tools[0], "inputSchema"), false);
 
-  const fullSearch = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+  // 1d. Focused default search caps >4,000-char monster manuals at 4,000 chars, while detail="full" & includeSchema=true return 100% untruncated
+  const focusedHuge = JSON.parse((await rpc("/mcp/docs", "tools/call", {
     name: "code_search_tools",
-    arguments: { query: "complex_tool", includeSchema: true },
+    arguments: { query: "huge_manual_tool" },
   })).content[0].text);
-  assert.equal(fullSearch.tools[0].description, longDesc);
-  assert.match(fullSearch.tools[0].description, /CRITICAL_CONSTRAINT: timestamps must be milliseconds/);
-  assert.equal(fullSearch.tools[0].inputSchema.properties.ts.description, "Unix timestamp in milliseconds");
+  assert.ok(focusedHuge.tools[0].description.length <= 4000);
+  assert.equal(focusedHuge.tools[0].description.endsWith("…"), true);
+  assert.equal(focusedHuge.truncated, true);
+  assert.match(focusedHuge.hint, /detail: "full"/);
 
-  // 2. Unified lazy mode (`hub_search_tools`): same truncation preview vs full description when includeSchema=true
+  for (const args of [{ query: "huge_manual_tool", detail: "full" }, { query: "huge_manual_tool", includeSchema: true }]) {
+    const res = JSON.parse((await rpc("/mcp/docs", "tools/call", {
+      name: "code_search_tools",
+      arguments: args,
+    })).content[0].text);
+    assert.equal(Object.hasOwn(res, "truncated"), false);
+    assert.equal(res.tools[0].description, hugeDesc);
+    assert.match(res.tools[0].description, /TAIL_RULE_PAST_4000/);
+    assert.equal(res.tools[0].inputSchema.properties.mode.description, "Execution mode");
+  }
+
+  // 2. Unified lazy mode (`hub_search_tools`): same default limit 20, brief/detailed/full & focused auto-full behavior
   await gw.reconcile({
     gatewayConfig: {
       enabled: true,
@@ -1586,18 +1650,39 @@ test("tool description truncation appends ellipsis safely and includeSchema retu
     },
     servers: [server],
   });
-  const hubPreview = JSON.parse((await rpc("/mcp", "tools/call", {
+  const hubBroad = JSON.parse((await rpc("/mcp", "tools/call", {
+    name: "hub_search_tools",
+    arguments: {},
+  })).content[0].text);
+  assert.equal(hubBroad.totalMatched, 25);
+  assert.equal(hubBroad.returned, 20);
+  assert.equal(hubBroad.truncated, true);
+  assert.match(hubBroad.hint, /hub_describe_tool/);
+  const hubBroadComplex = hubBroad.tools.find((x) => x.tool === "complex_tool");
+  assert.equal(hubBroadComplex.description.endsWith("…"), true);
+  assert.ok(hubBroadComplex.description.length <= 240);
+  assert.equal(hubBroadComplex.description.isWellFormed(), true);
+
+  const hubBrief = JSON.parse((await rpc("/mcp", "tools/call", {
+    name: "hub_search_tools",
+    arguments: { query: "complex_tool", detail: "brief" },
+  })).content[0].text);
+  assert.equal(Object.hasOwn(hubBrief.tools[0], "params"), false);
+  assert.ok(hubBrief.tools[0].description.length <= 160);
+
+  const hubFocused = JSON.parse((await rpc("/mcp", "tools/call", {
     name: "hub_search_tools",
     arguments: { query: "complex_tool" },
   })).content[0].text);
-  assert.equal(hubPreview.tools[0].description.endsWith("…"), true);
-  assert.ok(hubPreview.tools[0].description.length <= 240);
-  assert.equal(hubPreview.tools[0].description.isWellFormed(), true);
+  assert.equal(Object.hasOwn(hubFocused, "truncated"), false);
+  assert.equal(hubFocused.tools[0].description, longDesc);
+  assert.equal(Object.hasOwn(hubFocused.tools[0], "inputSchema"), false);
 
   const hubFull = JSON.parse((await rpc("/mcp", "tools/call", {
     name: "hub_search_tools",
-    arguments: { query: "complex_tool", includeSchema: true },
+    arguments: { query: "huge_manual_tool", detail: "full" },
   })).content[0].text);
-  assert.equal(hubFull.tools[0].description, longDesc);
-  assert.equal(hubFull.tools[0].inputSchema.properties.ts.description, "Unix timestamp in milliseconds");
+  assert.equal(Object.hasOwn(hubFull, "truncated"), false);
+  assert.equal(hubFull.tools[0].description, hugeDesc);
+  assert.equal(hubFull.tools[0].inputSchema.properties.mode.description, "Execution mode");
 });

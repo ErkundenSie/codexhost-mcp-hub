@@ -37,6 +37,48 @@ import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-o
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
 const MAX_CODE_MODE_CALLS = 50;
+const DEFAULT_CODE_SEARCH_LIMIT = 20;
+const DEFAULT_UNIFIED_SEARCH_LIMIT = 20;
+const FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES = 3;
+const FOCUSED_SEARCH_DESC_MAX_CHARS = 4000;
+const BRIEF_SEARCH_DESC_MAX_CHARS = 160;
+const DETAILED_LIST_DESC_MAX_CHARS = 240;
+
+function resolveSearchDetail(args = {}) {
+  if (args?.includeSchema === true) return "full";
+  const raw = String(args?.detail || "").trim().toLowerCase();
+  if (raw === "brief" || raw === "detailed" || raw === "full") return raw;
+  return "detailed";
+}
+
+function isSearchDescriptionTruncated(rawDesc, detail, matchCount) {
+  if (detail === "full") return false;
+  if (detail === "brief") {
+    return String(rawDesc || "").replace(/\s+/g, " ").trim().length > BRIEF_SEARCH_DESC_MAX_CHARS;
+  }
+  const limit = matchCount <= FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES
+    ? FOCUSED_SEARCH_DESC_MAX_CHARS
+    : DETAILED_LIST_DESC_MAX_CHARS;
+  return String(rawDesc || "").length > limit;
+}
+
+function buildSearchTruncationMeta({ totalMatched, returned, descriptionsTruncated, isUnified = false }) {
+  const resultsTruncated = totalMatched > returned;
+  if (!resultsTruncated && !descriptionsTruncated) return {};
+  let hint;
+  if (resultsTruncated && descriptionsTruncated) {
+    hint = isUnified
+      ? `Results capped at ${returned} of ${totalMatched} and some descriptions were truncated. Narrow \`query\`, pass \`detail: "full"\`, or call \`hub_describe_tool\` for complete descriptions and schemas.`
+      : `Results capped at ${returned} of ${totalMatched} and some descriptions were truncated. Narrow \`query\` (<=${FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES} matches auto-expand descriptions) or pass \`detail: "full"\` / \`limit\` for complete descriptions and schemas.`;
+  } else if (resultsTruncated) {
+    hint = `Results capped at ${returned} of ${totalMatched}. Narrow \`query\` or increase \`limit\` to see more tools.`;
+  } else {
+    hint = isUnified
+      ? 'Some tool descriptions were truncated. Pass `detail: "full"` or call `hub_describe_tool` for full descriptions and JSON inputSchema.'
+      : `Some tool descriptions were truncated. Pass \`detail: "full"\` (or narrow \`query\` to <=${FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES} tools) for full descriptions and JSON inputSchema.`;
+  }
+  return { truncated: true, hint };
+}
 // Default total character budget for a per-server Code Mode `code_execute` description.
 // Aligned with Claude Code's default upfront MCP description limit (4,096 chars) minus headroom.
 export const DEFAULT_PER_SERVER_DESC_BUDGET_CHARS = 4000;
@@ -2520,8 +2562,14 @@ export class LocalMcpGateway {
         ? {}
         : { server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." } }),
       query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
-      includeSchema: { type: "boolean", description: "Set true to include full untruncated description and JSON inputSchema for matched tools." },
-      limit: { type: "integer", minimum: 1, maximum: 200, description: "Max tools to return (default 40)." },
+      detail: {
+        type: "string",
+        enum: ["brief", "detailed", "full"],
+        description:
+          "Result verbosity: \"brief\" (names + 160-char summaries), \"detailed\" (default; compact signatures, full descriptions up to 4,000 chars when <=3 tools match, 240-char summaries otherwise), or \"full\" (untruncated descriptions + full JSON inputSchema).",
+      },
+      includeSchema: { type: "boolean", description: "Shorthand for detail: \"full\" (includes full untruncated description and JSON inputSchema)." },
+      limit: { type: "integer", minimum: 1, maximum: 200, description: `Max tools to return (default ${DEFAULT_CODE_SEARCH_LIMIT}).` },
     };
     const inlineBlock = catalogBlock ? catalogBlock.block : "";
     return [
@@ -2564,7 +2612,18 @@ export class LocalMcpGateway {
     ];
   }
 
-  #formatToolSummaryForCodeMode(server, slug, tool, includeSchema, { singleServer = false } = {}) {
+  #formatToolSummaryForCodeMode(server, slug, tool, detail = "detailed", { singleServer = false, matchCount = 1 } = {}) {
+    const rawDesc = String(tool.description || "");
+    if (detail === "brief") {
+      return {
+        server: slug,
+        serverName: server.name,
+        transport: server.transport?.type || "stdio",
+        tool: tool.name,
+        description: truncateToolDescription(rawDesc, BRIEF_SEARCH_DESC_MAX_CHARS, { collapseWhitespace: true }),
+      };
+    }
+    const isFull = detail === "full";
     const paramsSig = formatCompactParamsSignature(tool?.inputSchema, 12);
     const safeProp = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
     const argsExpr = paramsSig ? `{ ${paramsSig} }` : "{}";
@@ -2573,16 +2632,19 @@ export class LocalMcpGateway {
       : safeProp.test(slug) && safeProp.test(tool.name)
         ? `mcp.${slug}.${tool.name}(${argsExpr})`
         : `mcp[${JSON.stringify(slug)}][${JSON.stringify(tool.name)}](${argsExpr})`;
+    const description = isFull
+      ? rawDesc
+      : matchCount <= FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES
+        ? truncateToolDescription(rawDesc, FOCUSED_SEARCH_DESC_MAX_CHARS)
+        : truncateToolDescription(rawDesc, DETAILED_LIST_DESC_MAX_CHARS);
     return {
       server: slug,
       serverName: server.name,
       transport: server.transport?.type || "stdio",
       tool: tool.name,
       call: callExpr,
-      description: includeSchema
-        ? String(tool.description || "")
-        : truncateToolDescription(tool.description, 240),
-      ...(includeSchema ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
+      description,
+      ...(isFull ? { inputSchema: tool.inputSchema || { type: "object" } } : {}),
     };
   }
 
@@ -2590,8 +2652,8 @@ export class LocalMcpGateway {
     await this.#ensureCatalogForServers(scopeServers, signal);
     const serverFilter = singleServerSlug ? "" : String(args?.server || "").trim().toLowerCase();
     const rawQuery = String(args?.query || "").trim();
-    const includeSchema = Boolean(args?.includeSchema);
-    const limit = Math.max(1, Math.min(200, Number(args?.limit) || 40));
+    const detail = resolveSearchDetail(args);
+    const limit = Math.max(1, Math.min(200, Number(args?.limit) || DEFAULT_CODE_SEARCH_LIMIT));
 
     const readOnly = Boolean(this.config.codeModeReadOnly);
     const serversSummary = [];
@@ -2639,9 +2701,22 @@ export class LocalMcpGateway {
     }
 
     const { totalMatched, selected } = searchScopedTools(candidates, rawQuery, limit);
-    const matches = selected.map((c) =>
-      this.#formatToolSummaryForCodeMode(c.server, c.slug, c.tool, includeSchema, { singleServer: Boolean(singleServerSlug) }),
-    );
+    let descriptionsTruncated = false;
+    const matches = selected.map((c) => {
+      if (isSearchDescriptionTruncated(c.description, detail, selected.length)) {
+        descriptionsTruncated = true;
+      }
+      return this.#formatToolSummaryForCodeMode(c.server, c.slug, c.tool, detail, {
+        singleServer: Boolean(singleServerSlug),
+        matchCount: selected.length,
+      });
+    });
+    const truncationMeta = buildSearchTruncationMeta({
+      totalMatched,
+      returned: matches.length,
+      descriptionsTruncated,
+      isUnified: false,
+    });
 
     return {
       content: [
@@ -2653,6 +2728,7 @@ export class LocalMcpGateway {
               servers: serversSummary,
               totalMatched,
               returned: matches.length,
+              ...truncationMeta,
               tools: matches,
             },
             null,
@@ -3186,8 +3262,14 @@ export class LocalMcpGateway {
           properties: {
             server: { type: "string", description: "Optional server slug filter (e.g. \"dbx\" or \"figma-console\")." },
             query: { type: "string", description: "Optional keyword filter across tool names and descriptions." },
-            includeSchema: { type: "boolean", description: "Set true to include full untruncated description and JSON inputSchema in search results." },
-            limit: { type: "integer", minimum: 1, maximum: 100, description: "Max tools to return (default 25)." },
+            detail: {
+              type: "string",
+              enum: ["brief", "detailed", "full"],
+              description:
+                "Result verbosity: \"brief\" (names + 160-char summaries), \"detailed\" (default; compact params, full descriptions up to 4,000 chars when <=3 tools match, 240-char summaries otherwise), or \"full\" (untruncated descriptions + full JSON inputSchema).",
+            },
+            includeSchema: { type: "boolean", description: "Shorthand for detail: \"full\" (includes full untruncated description and JSON inputSchema)." },
+            limit: { type: "integer", minimum: 1, maximum: 100, description: `Max tools to return (default ${DEFAULT_UNIFIED_SEARCH_LIMIT}).` },
           },
         },
       },
@@ -3250,8 +3332,8 @@ export class LocalMcpGateway {
     await this.#ensureCatalogForServers(scopeServers);
     const serverFilter = String(args?.server || "").trim().toLowerCase();
     const rawQuery = String(args?.query || "").trim();
-    const includeSchema = Boolean(args?.includeSchema);
-    const limit = Math.max(1, Math.min(100, Number(args?.limit) || 25));
+    const detail = resolveSearchDetail(args);
+    const limit = Math.max(1, Math.min(100, Number(args?.limit) || DEFAULT_UNIFIED_SEARCH_LIMIT));
 
     const serversSummary = [];
     const candidates = [];
@@ -3290,18 +3372,40 @@ export class LocalMcpGateway {
     }
 
     const { totalMatched, selected } = searchScopedTools(candidates, rawQuery, limit);
+    const isFull = detail === "full";
+    let descriptionsTruncated = false;
     const matches = selected.map((c) => {
+      if (isSearchDescriptionTruncated(c.description, detail, selected.length)) {
+        descriptionsTruncated = true;
+      }
+      if (detail === "brief") {
+        return {
+          server: c.slug,
+          name: `${c.slug}__${c.toolName}`,
+          tool: c.toolName,
+          description: truncateToolDescription(c.description, BRIEF_SEARCH_DESC_MAX_CHARS, { collapseWhitespace: true }),
+        };
+      }
       const paramsSig = formatCompactParamsSignature(c.tool?.inputSchema, 12);
+      const description = isFull
+        ? c.description
+        : selected.length <= FOCUSED_SEARCH_FULL_DESC_MAX_MATCHES
+          ? truncateToolDescription(c.description, FOCUSED_SEARCH_DESC_MAX_CHARS)
+          : truncateToolDescription(c.description, DETAILED_LIST_DESC_MAX_CHARS);
       return {
         server: c.slug,
         name: `${c.slug}__${c.toolName}`,
         tool: c.toolName,
         ...(paramsSig ? { params: `{ ${paramsSig} }` } : {}),
-        description: includeSchema
-          ? c.description
-          : truncateToolDescription(c.description, 240),
-        ...(includeSchema ? { inputSchema: c.tool.inputSchema || { type: "object" } } : {}),
+        description,
+        ...(isFull ? { inputSchema: c.tool.inputSchema || { type: "object" } } : {}),
       };
+    });
+    const truncationMeta = buildSearchTruncationMeta({
+      totalMatched,
+      returned: matches.length,
+      descriptionsTruncated,
+      isUnified: true,
     });
 
     return {
@@ -3313,6 +3417,7 @@ export class LocalMcpGateway {
               servers: serversSummary,
               totalMatched,
               returned: matches.length,
+              ...truncationMeta,
               tools: matches,
             },
             null,
