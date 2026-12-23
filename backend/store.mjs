@@ -88,6 +88,18 @@ export function normalizeGatewayConfig(raw) {
   const perServerCodeMode = Boolean(raw.perServerCodeMode);
   const codeModeCoexist =
     routingMode === "per-server" && perServerCodeMode ? false : Boolean(raw.codeModeCoexist);
+  const rawOverrides =
+    raw.perServerCodeOverrides && typeof raw.perServerCodeOverrides === "object" && !Array.isArray(raw.perServerCodeOverrides)
+      ? raw.perServerCodeOverrides
+      : null;
+  const perServerCodeOverrides = rawOverrides
+    ? Object.fromEntries(
+        Object.entries(rawOverrides)
+          .map(([k, v]) => [String(k).trim(), String(v || "").trim().toLowerCase()])
+          .filter(([k, v]) => Boolean(k) && (v === "code" || v === "direct")),
+      )
+    : {};
+  const hasPerServerOverrides = Object.keys(perServerCodeOverrides).length > 0;
   return {
     enabled: Boolean(raw.enabled),
     featureEnabled: raw.featureEnabled !== false,
@@ -104,6 +116,7 @@ export function normalizeGatewayConfig(raw) {
     codeModeReadOnly: Boolean(raw.codeModeReadOnly),
     outputMaxChars,
     ...(perServerDescBudgetChars !== undefined ? { perServerDescBudgetChars } : {}),
+    ...(hasPerServerOverrides ? { perServerCodeOverrides } : {}),
     token: typeof raw.token === "string" && /^[A-Za-z0-9._~+/-]+=*$/.test(raw.token.trim())
       ? raw.token.trim()
       : "",

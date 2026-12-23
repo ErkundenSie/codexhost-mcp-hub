@@ -6815,6 +6815,30 @@
   gap:8px;
   flex-wrap:wrap
 }
+.mh-gw-tools-mode-bar {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:10px 24px;
+  background:var(--mh-surface-subtle);
+  border-bottom:1px solid var(--mh-border-subtle)
+}
+.mh-gw-tools-mode-copy {
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+  min-width:0
+}
+.mh-gw-tools-mode-title {
+  font-size:12.5px;
+  font-weight:500;
+  color:var(--mh-text)
+}
+.mh-gw-tools-mode-sub {
+  font-size:11.5px;
+  color:var(--mh-text-muted)
+}
 .mh-gw-tools-search-bar {
   display:flex;
   align-items:center;
@@ -6981,7 +7005,7 @@
   .mh-gw-coexist-sub-control {
     width:100%
   }
-  .mh-gw-dr-head,.mh-gw-dr-body,.mh-gw-dr-foot,.mh-gw-dr-security,.mh-gw-tools-search-bar,.mh-gw-tools-list {
+  .mh-gw-dr-head,.mh-gw-dr-body,.mh-gw-dr-foot,.mh-gw-dr-security,.mh-gw-tools-mode-bar,.mh-gw-tools-search-bar,.mh-gw-tools-list {
     padding-left:16px;
     padding-right:16px
   }

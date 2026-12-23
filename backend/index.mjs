@@ -1353,6 +1353,12 @@ export function createHubController({
       }
       state.servers = state.servers.filter((s) => s.id !== id);
       state.gateway.hostedServerIds = state.gateway.hostedServerIds.filter((serverId) => serverId !== id);
+      if (state.gateway.perServerCodeOverrides && Object.hasOwn(state.gateway.perServerCodeOverrides, id)) {
+        delete state.gateway.perServerCodeOverrides[id];
+        if (Object.keys(state.gateway.perServerCodeOverrides).length === 0) {
+          delete state.gateway.perServerCodeOverrides;
+        }
+      }
       for (const [tid, members] of Object.entries(state.gatewayMembersByTarget ?? {})) {
         if (Array.isArray(members) && members.includes(id)) {
           state.gatewayMembersByTarget[tid] = members.filter((serverId) => serverId !== id);

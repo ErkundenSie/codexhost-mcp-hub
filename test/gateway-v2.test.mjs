@@ -1002,3 +1002,164 @@ test("drawer exposes per-server Code Mode switch only under per-server mode, unl
   srvState.overview.gateway.perServerCodeMode = true;
   assert.equal(renderServersTab(srvCtx).querySelector(".mh-cell-transport").getAttribute("title"), "/mcp/echo (Code · tools.*)");
 });
+
+test("tools drawer exposes per-server Code Mode override switch under per-server routing and updates overrides cleanly", async t => {
+  const h = setup(t, (_method, params, overview) => {
+    overview.gateway = { ...overview.gateway, ...normalizeGatewayConfig({ ...overview.gateway, ...params }) };
+    if (params.perServerCodeOverrides && Object.keys(params.perServerCodeOverrides).length === 0) {
+      delete overview.gateway.perServerCodeOverrides;
+    }
+    return structuredClone(overview);
+  });
+  h.overview.gateway.routingMode = "per-server";
+  h.overview.gateway.perServerCodeMode = true;
+  h.overview.gateway.codeModeCoexist = false;
+
+  await h.render().querySelector(".mh-gw-tools-btn").fire("click");
+  const toggle = () => h.render().querySelector('[data-keep-focus="gateway-tool-server-code"]');
+  assert.ok(toggle(), "per-server override switch should appear in tools drawer");
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+
+  // Toggle OFF -> saves per-server direct exemption
+  await toggle().fire("click");
+  await h.state._gwQueue;
+  assert.deepEqual(h.calls.at(-1).params.perServerCodeOverrides, { s: "direct" });
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  assert.ok(h.render().querySelector(".mh-gw-tools-drawer").querySelector(".mh-gw-dr-sub").textContent.endsWith("/mcp/echo"));
+
+  // Toggle back ON (matches global default) -> clears override entry
+  await toggle().fire("click");
+  await h.state._gwQueue;
+  assert.deepEqual(h.calls.at(-1).params.perServerCodeOverrides, {});
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+
+  // Hidden when codeModeCoexist is active or routingMode is not per-server
+  h.state.overview.gateway.perServerCodeMode = false;
+  h.state.overview.gateway.codeModeCoexist = true;
+  assert.equal(toggle(), null);
+  h.state.overview.gateway.codeModeCoexist = false;
+  h.state.overview.gateway.routingMode = "code";
+  assert.equal(toggle(), null);
+});
+
+test("servers tab route tooltip syncs perServerCodeOverrides and runtime perServerCodeActive in both locales", t => {
+  installFixtureDom(t);
+  const makeServer = (id, name) => ({
+    id,
+    name,
+    enabled: true,
+    isGatewayHosted: true,
+    gatewaySlug: name,
+    transport: { type: "stdio", command: "node" },
+    targets: [],
+    targetStatuses: {},
+  });
+
+  const renderTitles = ({ perServerCodeMode, perServerCodeOverrides, codeModeCoexist = false, upstreams, locale }) => {
+    const state = {
+      overview: {
+        revision: 1,
+        revisionEpoch: "test",
+        platform: "win32",
+        features: { gatewayEnabled: true },
+        targets: [],
+        servers: [makeServer("s1", "figma"), makeServer("s2", "github")],
+        gateway: {
+          ...createDefaultGateway(),
+          enabled: true,
+          routingMode: "per-server",
+          perServerCodeMode,
+          codeModeCoexist,
+          ...(perServerCodeOverrides ? { perServerCodeOverrides } : {}),
+          hostedServerIds: ["s1", "s2"],
+          runtime: {
+            listening: true,
+            port: 18766,
+            upstreams,
+          },
+        },
+      },
+      selectedServerIds: new Set(),
+      probingIds: new Set(),
+      applyingServerIds: new Set(),
+      expandedGroups: new Set(),
+      probes: {},
+      oauthPendingById: {},
+      search: "",
+      transportFilter: "all",
+      statusFilter: "all",
+    };
+    const root = renderServersTab({
+      state,
+      api: { backend: { invoke: async () => state.overview } },
+      t: createTranslator(locale),
+      render() {},
+      showToast() {},
+      managedTargets: () => [],
+    });
+    const rows = root.querySelectorAll(".mh-server-row");
+    return Object.fromEntries(rows.map((r) => [
+      r.querySelector(".mh-service-name").textContent,
+      r.querySelector(".mh-cell-transport").getAttribute("title"),
+    ]));
+  };
+
+  for (const locale of ["en", "zh-CN"]) {
+    // 1. Global perServerCodeMode ON + s1 exempted to direct (via config overrides without runtime boolean)
+    assert.deepEqual(
+      renderTitles({
+        perServerCodeMode: true,
+        perServerCodeOverrides: { s1: "direct" },
+        upstreams: [
+          { serverId: "s1", slug: "figma", status: "sleeping" },
+          { serverId: "s2", slug: "github", status: "sleeping" },
+        ],
+        locale,
+      }),
+      { figma: "/mcp/figma", github: "/mcp/github (Code · tools.*)" },
+    );
+
+    // 2. Global perServerCodeMode OFF + s2 opted into code (via config overrides without runtime boolean)
+    assert.deepEqual(
+      renderTitles({
+        perServerCodeMode: false,
+        perServerCodeOverrides: { s2: "code" },
+        upstreams: [
+          { serverId: "s1", slug: "figma", status: "sleeping" },
+          { serverId: "s2", slug: "github", status: "sleeping" },
+        ],
+        locale,
+      }),
+      { figma: "/mcp/figma", github: "/mcp/github (Code · tools.*)" },
+    );
+
+    // 3. Runtime perServerCodeActive boolean takes precedence when provided
+    assert.deepEqual(
+      renderTitles({
+        perServerCodeMode: false,
+        perServerCodeOverrides: undefined,
+        upstreams: [
+          { serverId: "s1", slug: "figma", status: "sleeping", perServerCodeActive: false },
+          { serverId: "s2", slug: "github", status: "sleeping", perServerCodeActive: true },
+        ],
+        locale,
+      }),
+      { figma: "/mcp/figma", github: "/mcp/github (Code · tools.*)" },
+    );
+
+    // 4. codeModeCoexist prevents per-server "code" override fallback from showing per-server Code hint
+    assert.deepEqual(
+      renderTitles({
+        perServerCodeMode: false,
+        codeModeCoexist: true,
+        perServerCodeOverrides: { s2: "code" },
+        upstreams: [
+          { serverId: "s1", slug: "figma", status: "sleeping" },
+          { serverId: "s2", slug: "github", status: "sleeping" },
+        ],
+        locale,
+      }),
+      { figma: "/mcp/figma", github: "/mcp/github" },
+    );
+  }
+});

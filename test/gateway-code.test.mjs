@@ -665,7 +665,10 @@ test("code_search_tools and hub_search_tools support tokenized multi-word, camel
   assert.equal(lazyPr.tools[0].params, '{ state: "open" | "closed" | "all", branch?: string, labels?: string[] }');
 });
 
-test("Code Mode runner isolates VM-realm RPC promises and enforces Node Permission Model when supported", async (t) => {
+test("Code Mode runner isolates VM-realm RPC promises, Web APIs, sleep/structuredClone, and enforces Node Permission Model", async (t) => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const execFileAsync = promisify(execFile);
   const args = buildCodeRunnerNodeArgs();
   const supportsPerm = process.allowedNodeEnvironmentFlags?.has("--permission")
     || process.allowedNodeEnvironmentFlags?.has("--experimental-permission");
@@ -675,26 +678,80 @@ test("Code Mode runner isolates VM-realm RPC promises and enforces Node Permissi
   }
 
   const h = await fixture(t);
-  // RPC Promise and returned objects belong to VM realm, so constructor.constructor is blocked by codeGeneration: { strings: false }
-  const blocked = await h.execute(`const F = listTools().constructor.constructor; return F("return process")();`);
-  assert.equal(blocked.isError, true);
-  assert.match(blocked.content[0].text, /Code generation from strings disallowed/);
+  // RPC Promise, URL, URLSearchParams, TextEncoder, and TextDecoder all belong to VM realm,
+  // so constructor.constructor is blocked by codeGeneration: { strings: false }
+  for (const snippet of [
+    `const F = listTools().constructor.constructor; return F("return process")();`,
+    `return URL.constructor("return process")();`,
+    `return URLSearchParams.constructor("return process")();`,
+    `return TextEncoder.constructor("return process")();`,
+    `return TextDecoder.constructor("return process")();`,
+  ]) {
+    const blocked = await h.execute(snippet);
+    assert.equal(blocked.isError, true, `expected snippet to be blocked: ${snippet}`);
+    assert.match(blocked.content[0].text, /Code generation from strings disallowed/);
+  }
 
-  // Even if a host global constructor is accessed, Node's Permission Model blocks arbitrary fs.read, fs.write, and child_process
+  // VM-realm URL, URLSearchParams, TextEncoder/TextDecoder, sleep, and structuredClone work accurately
+  const utilsRes = await h.execute(`
+    const u = new URL("/items?b=2&a=1#top", "https://example.test:8443");
+    u.searchParams.append("c", "3");
+    const encoded = new TextEncoder().encode("你好");
+    const decoded = new TextDecoder().decode(encoded);
+    const circular = { d: new Date("2026-01-02T03:04:05.000Z"), r: /abc/gi, s: new Set([1, 2]), m: new Map([["k", "v"]]) };
+    circular.self = circular;
+    const cloned = structuredClone(circular);
+    const t0 = Date.now();
+    await sleep(30);
+    const slept = Date.now() - t0;
+    return {
+      href: u.href,
+      a: u.searchParams.get("a"),
+      isUint8: encoded instanceof Uint8Array,
+      decoded,
+      cloneDate: cloned.d.toISOString(),
+      cloneRegex: cloned.r.source + "/" + cloned.r.flags,
+      cloneSet: [...cloned.s],
+      cloneMap: [...cloned.m.entries()],
+      circularOk: cloned.self === cloned && cloned !== circular,
+      sleptOk: slept >= 20,
+    };
+  `);
+  assert.notEqual(utilsRes.isError, true);
+  assert.deepEqual(JSON.parse(utilsRes.content[0].text), {
+    href: "https://example.test:8443/items?b=2&a=1&c=3#top",
+    a: "1",
+    isUint8: true,
+    decoded: "你好",
+    cloneDate: "2026-01-02T03:04:05.000Z",
+    cloneRegex: "abc/gi",
+    cloneSet: [1, 2],
+    cloneMap: [["k", "v"]],
+    circularOk: true,
+    sleptOk: true,
+  });
+
+  // sleep() exceeding remaining execution timeout rejects immediately with RangeError
+  const badSleep = await h.execute(`await sleep(60000);`, { timeoutMs: 2000 });
+  assert.equal(badSleep.isError, true);
+  assert.match(badSleep.content[0].text, /exceeds remaining execution timeout/i);
+
+  // Verify Node Permission Model flags enforce fs/child denial on a spawned child process
   if (supportsPerm) {
     const probeTarget = path.join(h.dir, "secret.txt");
     await writeFile(probeTarget, "secret");
-    const permCheck = await h.execute(`
-      const p = URL.constructor("return process")();
-      return {
-        hasPermissionModel: Boolean(p.permission),
-        canReadArbitrary: p.permission ? p.permission.has("fs.read", ${JSON.stringify(probeTarget)}) : null,
-        canWrite: p.permission ? p.permission.has("fs.write", ${JSON.stringify(probeTarget)}) : null,
-        canSpawn: p.permission ? p.permission.has("child") : null,
-      };
-    `);
-    const parsed = JSON.parse(permCheck.content[0].text);
-    assert.deepEqual(parsed, {
+    const permFlags = args.slice(0, -1);
+    const { stdout } = await execFileAsync(process.execPath, [
+      ...permFlags,
+      "-e",
+      `console.log(JSON.stringify({
+        hasPermissionModel: Boolean(process.permission),
+        canReadArbitrary: process.permission ? process.permission.has("fs.read", ${JSON.stringify(probeTarget)}) : null,
+        canWrite: process.permission ? process.permission.has("fs.write", ${JSON.stringify(probeTarget)}) : null,
+        canSpawn: process.permission ? process.permission.has("child") : null,
+      }))`,
+    ]);
+    assert.deepEqual(JSON.parse(stdout.trim()), {
       hasPermissionModel: true,
       canReadArbitrary: false,
       canWrite: false,
@@ -1685,4 +1742,1437 @@ test("tool search applies default limit 20, detail tiers (brief/detailed/full), 
   assert.equal(Object.hasOwn(hubFull, "truncated"), false);
   assert.equal(hubFull.tools[0].description, hugeDesc);
   assert.equal(hubFull.tools[0].inputSchema.properties.mode.description, "Execution mode");
+});
+
+test("Code Mode normalizes markdown fences, standalone async arrows, export default, bare expressions, and TypeScript types", async (t) => {
+  const h = await fixture(t, {
+    onTool: ({ msg, reply }) => reply({ content: [{ type: "text", text: JSON.stringify({ ok: true, got: msg.params.arguments }) }] }),
+  });
+
+  // 1. Markdown fenced JS + Cloudflare-style standalone async arrow function
+  const fencedArrow = await h.execute("```js\nasync () => {\n  const r = await mcp.one.read({ k: 1 });\n  return r.json;\n}\n```");
+  assert.notEqual(fencedArrow.isError, true);
+  assert.deepEqual(JSON.parse(fencedArrow.content[0].text), { ok: true, got: { k: 1 } });
+
+  // 2. export default async function
+  const exportDefault = await h.execute("export default async function () { const r = await mcp.one.read({ k: 2 }); return r.json; }");
+  assert.notEqual(exportDefault.isError, true);
+  assert.deepEqual(JSON.parse(exportDefault.content[0].text), { ok: true, got: { k: 2 } });
+
+  // 3. Bare single expression without explicit `return`
+  const bareExpr = await h.execute("(await mcp.one.read({ k: 3 })).json;");
+  assert.notEqual(bareExpr.isError, true);
+  assert.deepEqual(JSON.parse(bareExpr.content[0].text), { ok: true, got: { k: 3 } });
+
+  // 4. TypeScript type annotations & interfaces (zero-dependency native stripping on Node 22.13+/24+)
+  const nodeMod = await import("node:module");
+  if (typeof nodeMod.stripTypeScriptTypes === "function") {
+    const tsCode = "```ts\ninterface Payload { k: number }\nconst arg: Payload = { k: 4 };\nconst r = await mcp.one.read(arg as Record<string, unknown>);\nreturn r.json;\n```";
+    const tsRes = await h.execute(tsCode);
+    assert.notEqual(tsRes.isError, true);
+    assert.deepEqual(JSON.parse(tsRes.content[0].text), { ok: true, got: { k: 4 } });
+  }
+});
+
+test("Code Mode returnContent passes through native image/media MCP content blocks intact across output compression", async (t) => {
+  const pngData = Buffer.from("fake-png-bytes-12345").toString("base64");
+  const h = await fixture(t, {
+    config: { outputMaxChars: 2000 },
+    onTool: ({ reply }) => reply({
+      content: [
+        { type: "image", data: pngData, mimeType: "image/png" },
+        { type: "text", text: "summary:" + "Z".repeat(6000) },
+      ],
+    }),
+  });
+
+  const res = await h.execute(`
+    console.log("captured");
+    const shot = await mcp.one.read({});
+    return returnContent(shot);
+  `);
+  assert.notEqual(res.isError, true);
+  assert.equal(res.structuredContent.execution.status, "completed");
+  const imgBlock = res.content.find((b) => b.type === "image");
+  assert.ok(imgBlock, "image content block must pass through natively");
+  assert.equal(imgBlock.mimeType, "image/png");
+  assert.equal(imgBlock.data, pngData);
+  assert.ok(res.content.some((b) => b.type === "text" && b.text.includes("[console]\ncaptured")));
+});
+
+test("MCP initialize advertises tools.listChanged and returns mode-aware instructions including upstream instructions", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-init-inst-"));
+  const token = generateGatewayToken();
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const reply = (result) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    };
+    if (msg.method === "initialize") {
+      reply({
+        protocolVersion: "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "alpha-srv", version: "1.0.0" },
+        instructions: "UPSTREAM_RULE: Always pass projectId for alpha queries.",
+      });
+    } else if (msg.method === "tools/list") {
+      reply({ tools: [{ name: "alpha_query", description: "Query alpha", inputSchema: { type: "object" } }] });
+    } else {
+      res.writeHead(202).end();
+    }
+  });
+  const gateway = new LocalMcpGateway({ home: dir });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((r) => { upstream.close(r); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "alpha", name: "alpha", enabled: true, targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  const initAt = async (endpoint) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+
+  // Probe once so upstream instructions are cached
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", perServerCodeMode: true, hostedServerIds: ["alpha"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("alpha", { force: true });
+
+  // 1. Per-server Code Mode initialize includes capabilities.tools.listChanged + Code Mode guidance + upstream instructions
+  const perServerCodeInit = await initAt("/mcp/alpha");
+  assert.equal(perServerCodeInit.capabilities.tools.listChanged, true);
+  assert.match(perServerCodeInit.instructions, /Per-Server Code Mode for "alpha"/);
+  assert.match(perServerCodeInit.instructions, /UPSTREAM_RULE: Always pass projectId/);
+
+  // 2. Per-server direct initialize forwards upstream instructions cleanly
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", perServerCodeMode: false, hostedServerIds: ["alpha"] },
+    servers,
+  });
+  const perServerDirectInit = await initAt("/mcp/alpha");
+  assert.equal(perServerDirectInit.instructions, "UPSTREAM_RULE: Always pass projectId for alpha queries.");
+
+  // 3. Global Code Mode initialize lists hosted servers
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "code", hostedServerIds: ["alpha"] },
+    servers,
+  });
+  const globalCodeInit = await initAt("/mcp/code?target=codex");
+  assert.equal(globalCodeInit.capabilities.tools.listChanged, true);
+  assert.match(globalCodeInit.instructions, /alpha\(1\)/);
+  assert.match(globalCodeInit.instructions, /code_search_tools/);
+
+  // 4. Unified lazy mode initialize lists hosted servers
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "unified", unifiedLazyLoad: true, hostedServerIds: ["alpha"] },
+    servers,
+  });
+  const unifiedLazyInit = await initAt("/mcp?target=codex");
+  assert.match(unifiedLazyInit.instructions, /hub_search_tools/);
+  assert.match(unifiedLazyInit.instructions, /alpha\(1\)/);
+});
+
+test("Per-server Code Mode overrides support individual server exemptions and opt-ins", async (t) => {
+  const { normalizeGatewayConfig } = await import("../backend/store.mjs");
+  const { transportSignature } = await import("../shared/models.mjs");
+
+  assert.equal(Object.hasOwn(normalizeGatewayConfig({ perServerCodeOverrides: { a: "bogus" } }), "perServerCodeOverrides"), false);
+  assert.deepEqual(normalizeGatewayConfig({ perServerCodeOverrides: { a: "direct", b: "code", c: "invalid" } }).perServerCodeOverrides, {
+    a: "direct",
+    b: "code",
+  });
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-per-server-override-"));
+  const token = generateGatewayToken();
+  const s1 = { id: "s1", name: "figma", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/figma" } };
+  const s2 = { id: "s2", name: "github", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/github" } };
+  const servers = [s1, s2];
+  const catalog = {
+    s1: { transportSig: transportSignature(s1.transport), tools: [{ name: "take_screenshot", description: "Capture image", inputSchema: { type: "object" } }], probedAt: new Date().toISOString() },
+    s2: { transportSig: transportSignature(s2.transport), tools: [{ name: "list_issues", description: "List issues", inputSchema: { type: "object" } }], probedAt: new Date().toISOString() },
+  };
+  const port = await freePort();
+  const gw = new LocalMcpGateway({ home: dir, loadCatalog: async () => catalog, saveCatalog: async () => {} });
+  t.after(async () => {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const listToolsAt = async (slug) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/${slug}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    return (await res.json()).result.tools.map((x) => x.name);
+  };
+
+  // Global perServerCodeMode: true, but s1 ("figma") exempted to "direct"
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true, port, token, routingMode: "per-server",
+      perServerCodeMode: true,
+      perServerCodeOverrides: { s1: "direct" },
+      hostedServerIds: ["s1", "s2"],
+    },
+    servers,
+  });
+  assert.deepEqual(await listToolsAt("figma"), ["take_screenshot"]);
+  assert.deepEqual(await listToolsAt("github"), ["code_search_tools", "code_execute"]);
+  const snap1 = await gw.getRuntimeSnapshot();
+  assert.equal(snap1.upstreams.find((u) => u.serverId === "s1").perServerCodeActive, false);
+  assert.equal(snap1.upstreams.find((u) => u.serverId === "s2").perServerCodeActive, true);
+
+  // Global perServerCodeMode: false, but s2 ("github") opted into "code"
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true, port, token, routingMode: "per-server",
+      perServerCodeMode: false,
+      perServerCodeOverrides: { s2: "code" },
+      hostedServerIds: ["s1", "s2"],
+    },
+    servers,
+  });
+  assert.deepEqual(await listToolsAt("figma"), ["take_screenshot"]);
+  assert.deepEqual(await listToolsAt("github"), ["code_search_tools", "code_execute"]);
+  assert.equal(gw.isCodeModeEnabled(), true);
+});
+
+test("Tool search supports batch exact tools[] lookup, English plural stemming, IDF ranking, script listTools options, and call error hints", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-search-v2-"));
+  const token = generateGatewayToken();
+  const catalogTools = [
+    { name: "get_user", description: "Get user details", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    { name: "get_order", description: "Get order details", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    { name: "get_item", description: "Get item details", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    {
+      name: "query_database",
+      description: "Run SQL query on a database",
+      inputSchema: { type: "object", required: ["sql"], properties: { sql: { type: "string" } } },
+    },
+    { name: "list_repositories", description: "List git repositories", inputSchema: { type: "object" } },
+  ];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const reply = (result) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    };
+    if (msg.method === "initialize") reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+    else if (msg.method === "tools/list") reply({ tools: catalogTools });
+    else if (msg.method === "tools/call") {
+      if (msg.params.name === "query_database" && !msg.params.arguments?.sql) {
+        reply({ isError: true, content: [{ type: "text", text: "Invalid param: sql is required" }] });
+      } else {
+        reply({ isError: true, content: [{ type: "text", text: `Unknown tool: ${msg.params.name}` }] });
+      }
+    } else res.writeHead(202).end();
+  });
+  const gateway = new LocalMcpGateway({ home: dir });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((r) => { upstream.close(r); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{ id: "svc", name: "svc", enabled: true, targets: ["codex"], transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` } }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "unified", unifiedLazyLoad: true, codeModeCoexist: true, hostedServerIds: ["svc"] },
+    servers,
+  });
+
+  const callToolAt = async (endpoint, name, args) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}?target=codex`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    return (await res.json()).result;
+  };
+
+  // 1. Batch exact tools[] lookup returns exact matches in order + notFoundTools
+  const exact = JSON.parse((await callToolAt("/mcp/code", "code_search_tools", {
+    tools: ["query_database", "get_user", "does_not_exist"],
+    detail: "full",
+  })).content[0].text);
+  assert.deepEqual(exact.tools.map((x) => x.tool), ["query_database", "get_user"]);
+  assert.deepEqual(exact.notFoundTools, ["does_not_exist"]);
+  assert.ok(exact.tools[0].inputSchema.properties.sql);
+
+  // 2. Unified hub_search_tools also supports tools[] with prefixed names
+  const hubExact = JSON.parse((await callToolAt("/mcp", "hub_search_tools", { tools: ["svc__list_repositories"] })).content[0].text);
+  assert.deepEqual(hubExact.tools.map((x) => x.name), ["svc__list_repositories"]);
+
+  // 3. Plural stemming matches singular tool name ("databases" -> "query_database", "repository" -> "list_repositories")
+  const pluralHit = JSON.parse((await callToolAt("/mcp/code", "code_search_tools", { query: "databases" })).content[0].text);
+  assert.equal(pluralHit.tools[0].tool, "query_database");
+  const singularHit = JSON.parse((await callToolAt("/mcp/code", "code_search_tools", { query: "repository" })).content[0].text);
+  assert.equal(singularHit.tools[0].tool, "list_repositories");
+
+  // 4. Script listTools({ tools, detail: "full" }) exposes full schema inside code_execute
+  const scriptList = await callToolAt("/mcp/code", "code_execute", {
+    code: `const res = await listTools({ tools: ["query_database"], detail: "full" }); return res.tools[0].inputSchema.required;`,
+  });
+  assert.deepEqual(JSON.parse(scriptList.content[0].text), ["sql"]);
+
+  // 5. Call error hints: typo -> "Did you mean", invalid param on known tool -> expected signature
+  const hintsExec = await callToolAt("/mcp/code", "code_execute", {
+    code: `
+      const typo = await mcp.svc.query_databases({});
+      const badParam = await mcp.svc.query_database({});
+      return { typo: typo.text, badParam: badParam.text };
+    `,
+  });
+  const hints = JSON.parse(hintsExec.content[0].text);
+  assert.match(hints.typo, /Did you mean:.*query_database/);
+  assert.match(hints.badParam, /expected signature:.*query_database\(\{ sql: string \}\)/);
+});
+
+test("outputSchema renders compact return types in inline catalog, code_search_tools, hub_search_tools, and hub_describe_tool", async (t) => {
+  const { formatCompactOutputType } = await import("../backend/gateway-core.mjs");
+  const { transportSignature } = await import("../shared/models.mjs");
+
+  const userOutputSchema = {
+    type: "object",
+    required: ["id", "roles"],
+    properties: {
+      id: { type: "string" },
+      name: { type: "string" },
+      roles: { type: "array", items: { enum: ["admin", "member"] } },
+    },
+  };
+  assert.equal(
+    formatCompactOutputType(userOutputSchema),
+    '{ id: string, name?: string, roles: ("admin" | "member")[] }',
+  );
+  assert.equal(formatCompactOutputType({ type: "object" }), "");
+  assert.equal(formatCompactOutputType(null), "");
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-output-schema-"));
+  const token = generateGatewayToken();
+  const server = { id: "s-out", name: "crm", enabled: true, transport: { type: "http", url: "http://127.0.0.1:9/crm" } };
+  const catalog = {
+    [server.id]: {
+      transportSig: transportSignature(server.transport),
+      probedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "get_user",
+          description: "Fetch user profile by ID",
+          inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+          outputSchema: userOutputSchema,
+        },
+        {
+          name: "ping",
+          description: "Health check",
+          inputSchema: { type: "object" },
+        },
+      ],
+    },
+  };
+  const port = await freePort();
+  const gw = new LocalMcpGateway({ home: dir, loadCatalog: async () => catalog, saveCatalog: async () => {} });
+  t.after(async () => {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const rpc = async (endpoint, method, params = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await res.json()).result;
+  };
+
+  // 1. Per-server Code Mode inline catalog includes `=> <ReturnType>` for tools with outputSchema
+  await gw.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", perServerCodeMode: true, hostedServerIds: [server.id] },
+    servers: [server],
+  });
+  const listed = await rpc("/mcp/crm", "tools/list");
+  const execDesc = listed.tools.find((x) => x.name === "code_execute").description;
+  assert.match(execDesc, /tools\.get_user\(\{ id: string \}\) => \{ id: string, name\?: string, roles: \("admin" \| "member"\)\[\] \}/);
+  assert.doesNotMatch(execDesc, /tools\.ping\(\{\}\) =>/);
+
+  // 2. code_search_tools: brief omits returns/outputSchema; detailed includes returns; full includes both returns + outputSchema
+  const brief = JSON.parse((await rpc("/mcp/crm", "tools/call", { name: "code_search_tools", arguments: { query: "get_user", detail: "brief" } })).content[0].text);
+  assert.equal(Object.hasOwn(brief.tools[0], "returns"), false);
+  assert.equal(Object.hasOwn(brief.tools[0], "outputSchema"), false);
+
+  const detailed = JSON.parse((await rpc("/mcp/crm", "tools/call", { name: "code_search_tools", arguments: { query: "get_user" } })).content[0].text);
+  assert.equal(detailed.tools[0].call, "tools.get_user({ id: string })");
+  assert.equal(detailed.tools[0].returns, '{ id: string, name?: string, roles: ("admin" | "member")[] }');
+  assert.equal(Object.hasOwn(detailed.tools[0], "outputSchema"), false);
+
+  const full = JSON.parse((await rpc("/mcp/crm", "tools/call", { name: "code_search_tools", arguments: { query: "get_user", detail: "full" } })).content[0].text);
+  assert.equal(full.tools[0].returns, '{ id: string, name?: string, roles: ("admin" | "member")[] }');
+  assert.deepEqual(full.tools[0].outputSchema, userOutputSchema);
+
+  // 3. Unified lazy mode: hub_search_tools & hub_describe_tool surface returns + outputSchema
+  await gw.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "unified", unifiedLazyLoad: true, perServerCodeMode: false, hostedServerIds: [server.id] },
+    servers: [server],
+  });
+  const hubDetailed = JSON.parse((await rpc("/mcp", "tools/call", { name: "hub_search_tools", arguments: { query: "get_user" } })).content[0].text);
+  assert.equal(hubDetailed.tools[0].returns, '{ id: string, name?: string, roles: ("admin" | "member")[] }');
+  const hubFull = JSON.parse((await rpc("/mcp", "tools/call", { name: "hub_search_tools", arguments: { query: "get_user", detail: "full" } })).content[0].text);
+  assert.deepEqual(hubFull.tools[0].outputSchema, userOutputSchema);
+  const described = JSON.parse((await rpc("/mcp", "tools/call", { name: "hub_describe_tool", arguments: { name: "crm__get_user" } })).content[0].text);
+  assert.deepEqual(described.outputSchema, userOutputSchema);
+});
+
+test("Code Mode host bridges never leak host exceptions that bypass VM codeGeneration.strings: false", async (t) => {
+  const h = await fixture(t);
+  const res = await h.execute(`
+    const cases = [
+      ["atob", () => atob("!!!")],
+      ["btoa", () => btoa("你好")],
+      ["URL-ctor", () => new URL("not a valid url")],
+      ["URL-href-setter", () => { const u = new URL("https://example.com"); u.href = "not valid"; }],
+      ["URLSearchParams", () => new URLSearchParams([["only-one"]])],
+      ["TextDecoder-label", () => new TextDecoder("unsupported-encoding-xyz")],
+      ["TextDecoder-fatal", () => new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff, 0xfe]))],
+    ];
+    const results = [];
+    for (const [name, fn] of cases) {
+      let caught = null;
+      try { fn(); } catch (e) { caught = e; }
+      let blocked = false;
+      let blockedMsg = "";
+      try {
+        caught.constructor.constructor("return 7")();
+      } catch (e2) {
+        blocked = true;
+        blockedMsg = String(e2 && e2.message || e2);
+      }
+      results.push({
+        name,
+        threw: caught !== null,
+        isError: caught instanceof Error,
+        blocked,
+        blockedMsg,
+      });
+    }
+    return results;
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  const results = JSON.parse(res.content[0].text);
+  for (const item of results) {
+    assert.equal(item.threw, true, `${item.name} must throw`);
+    assert.equal(item.isError, true, `${item.name} must throw a VM-realm Error`);
+    assert.equal(item.blocked, true, `${item.name} error constructor must not bypass codeGeneration.strings`);
+    assert.match(item.blockedMsg, /Code generation from strings disallowed/, `${item.name}: ${item.blockedMsg}`);
+  }
+});
+
+test("Code Mode VM URL setters, pathname escaping, and searchParams sync match native URL", async (t) => {
+  const h = await fixture(t);
+  const mutateAndSnapshot = (UrlCtor) => {
+    const u = new UrlCtor("https://user:pass@old.example.com:8080/init?k=1#old");
+    u.hostname = "api.example.org";
+    u.port = "9443";
+    u.pathname = "/a?b#c";
+    const afterPath = { href: u.href, pathname: u.pathname, search: u.search, hash: u.hash };
+    u.searchParams.append("x", "hello world");
+    u.searchParams.set("k", "2");
+    const afterParams = { href: u.href, search: u.search, entries: [...u.searchParams.entries()] };
+    u.search = "?m=9&n=10";
+    const afterSearch = {
+      href: u.href,
+      search: u.search,
+      m: u.searchParams.get("m"),
+      k: u.searchParams.get("k"),
+      size: u.searchParams.size,
+      entries: [...u.searchParams.entries()],
+    };
+    u.hash = "sec/1";
+    u.port = "443";
+    const finalSnap = {
+      href: u.href,
+      origin: u.origin,
+      protocol: u.protocol,
+      username: u.username,
+      password: u.password,
+      host: u.host,
+      hostname: u.hostname,
+      port: u.port,
+      pathname: u.pathname,
+      search: u.search,
+      hash: u.hash,
+      entries: [...u.searchParams.entries()],
+    };
+    return { afterPath, afterParams, afterSearch, finalSnap };
+  };
+
+  const expected = mutateAndSnapshot(URL);
+  const res = await h.execute(`
+    const mutateAndSnapshot = ${mutateAndSnapshot.toString()};
+    return mutateAndSnapshot(URL);
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  assert.deepEqual(JSON.parse(res.content[0].text), expected);
+});
+
+test("Code Mode structuredClone preserves own __proto__ data and shared references for Date, RegExp, and ArrayBuffer views", async (t) => {
+  const h = await fixture(t);
+  const res = await h.execute(`
+    const protoPayload = JSON.parse('{"__proto__":{"admin":true},"normal":1}');
+    const clonedProto = structuredClone(protoPayload);
+
+    const sharedDate = new Date("2026-06-07T08:09:10.000Z");
+    const sharedRegex = /foo\\d+/gi;
+    const buf = new ArrayBuffer(16);
+    const v1 = new Uint8Array(buf, 4, 8);
+    const i32 = new Int32Array(buf, 4, 2);
+    const dv = new DataView(buf, 4, 8);
+    v1[0] = 0x11;
+    v1[1] = 0x22;
+    const orig = {
+      d1: sharedDate,
+      d2: sharedDate,
+      r1: sharedRegex,
+      r2: sharedRegex,
+      buf,
+      v1,
+      v1Again: v1,
+      i32,
+      dv,
+    };
+    const cloned = structuredClone(orig);
+    cloned.v1[0] = 0x5a;
+    return {
+      hasOwnProto: Object.hasOwn(clonedProto, "__proto__"),
+      protoValue: clonedProto["__proto__"],
+      protoClonedFresh: clonedProto["__proto__"] !== protoPayload["__proto__"],
+      inheritedAdmin: clonedProto.admin === undefined,
+      normalProto: Object.getPrototypeOf(clonedProto) === Object.prototype,
+      sharedDateRef: cloned.d1 === cloned.d2 && cloned.d1 !== sharedDate && cloned.d1.toISOString() === "2026-06-07T08:09:10.000Z",
+      sharedRegexRef: cloned.r1 === cloned.r2 && cloned.r1 !== sharedRegex && cloned.r1.source === "foo\\\\d+" && cloned.r1.flags === "gi",
+      sharedViewRef: cloned.v1 === cloned.v1Again && cloned.v1 !== v1,
+      sharedBufferRef: cloned.v1.buffer === cloned.buf && cloned.i32.buffer === cloned.buf && cloned.dv.buffer === cloned.buf && cloned.buf !== buf,
+      viewLayoutOk: cloned.v1.byteOffset === 4 && cloned.v1.byteLength === 8 && cloned.i32.byteOffset === 4 && cloned.i32.length === 2 && cloned.dv.byteOffset === 4 && cloned.dv.byteLength === 8,
+      mutationVisibleAcrossViews: cloned.dv.getUint8(0) === 0x5a && (cloned.i32[0] & 0xff) === 0x5a,
+      originalUntouched: v1[0] === 0x11,
+    };
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  assert.deepEqual(JSON.parse(res.content[0].text), {
+    hasOwnProto: true,
+    protoValue: { admin: true },
+    protoClonedFresh: true,
+    inheritedAdmin: true,
+    normalProto: true,
+    sharedDateRef: true,
+    sharedRegexRef: true,
+    sharedViewRef: true,
+    sharedBufferRef: true,
+    viewLayoutOk: true,
+    mutationVisibleAcrossViews: true,
+    originalUntouched: true,
+  });
+});
+
+test("Code Mode TextDecoder preserves streaming UTF-8 state across chunks and throws VM-realm TypeError on fatal invalid bytes", async (t) => {
+  const h = await fixture(t);
+  const res = await h.execute(`
+    const d1 = new TextDecoder("utf-8");
+    const c1 = d1.decode(new Uint8Array([0xe4, 0xbd]), { stream: true });
+    const c2 = d1.decode(new Uint8Array([0xa0]), { stream: true });
+    const c3 = d1.decode();
+
+    const d2 = new TextDecoder("utf-8");
+    const e1 = d2.decode(new Uint8Array([0xf0, 0x9f]), { stream: true });
+    const e2 = d2.decode(new Uint8Array([0x98]), { stream: true });
+    const e3 = d2.decode(new Uint8Array([0x80]), { stream: true });
+    const e4 = d2.decode();
+
+    const fatalDec = new TextDecoder("utf-8", { fatal: true });
+    let fatalErr = null;
+    try {
+      fatalDec.decode(new Uint8Array([0xff, 0xfe]));
+    } catch (e) {
+      fatalErr = e;
+    }
+    let fatalEscapeBlocked = false;
+    try {
+      fatalErr.constructor.constructor("return 7")();
+    } catch (e2) {
+      fatalEscapeBlocked = /Code generation from strings disallowed/.test(String(e2));
+    }
+
+    const fatalStreamDec = new TextDecoder("utf-8", { fatal: true });
+    const streamPrefix = fatalStreamDec.decode(new Uint8Array([0xe4, 0xbd]), { stream: true });
+    let flushThrewTypeError = false;
+    try {
+      fatalStreamDec.decode();
+    } catch (e) {
+      flushThrewTypeError = e instanceof TypeError;
+    }
+
+    let badLabelRangeError = false;
+    try {
+      new TextDecoder("definitely-not-an-encoding");
+    } catch (e) {
+      badLabelRangeError = e instanceof RangeError;
+    }
+
+    return {
+      ni: c1 + c2 + c3,
+      niChunks: [c1, c2, c3],
+      emoji: e1 + e2 + e3 + e4,
+      fatalIsTypeError: fatalErr instanceof TypeError,
+      fatalIsError: fatalErr instanceof Error,
+      fatalEscapeBlocked,
+      streamPrefix,
+      flushThrewTypeError,
+      badLabelRangeError,
+    };
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  assert.deepEqual(JSON.parse(res.content[0].text), {
+    ni: "你",
+    niChunks: ["", "你", ""],
+    emoji: "😀",
+    fatalIsTypeError: true,
+    fatalIsError: true,
+    fatalEscapeBlocked: true,
+    streamPrefix: "",
+    flushThrewTypeError: true,
+    badLabelRangeError: true,
+  });
+});
+
+test("Code Mode returnContent validates MCP content block schemas strictly and rejects malformed blocks", async (t) => {
+  const h = await fixture(t);
+  const invalidCases = [
+    [`return returnContent([{ type: "image", data: 123 }]);`, /"data" must be a non-empty string/],
+    [`return returnContent([{ type: "image", data: "", mimeType: "image/png" }]);`, /"data" must be a non-empty string/],
+    [`return returnContent([{ type: "image", data: "YWJj" }]);`, /"mimeType" must be a non-empty string/],
+    [`return returnContent([{ type: "audio", data: "YWJj", mimeType: "" }]);`, /"mimeType" must be a non-empty string/],
+    [`return returnContent([{ type: "text", text: 123 }]);`, /"text" must be a string/],
+    [`return returnContent([{ type: "resource", resource: { uri: "file:///a" } }]);`, /"resource\.text" or "resource\.blob" must be a string/],
+    [`return returnContent([{ type: "resource_link", uri: "https://example.com" }]);`, /"name" must be a string/],
+    [`return returnContent([{ type: "video", data: "YWJj" }]);`, /unsupported content block type/],
+    [`return { __mcpContent: [{ type: "image", data: 123 }] };`, /"data" must be a non-empty string/],
+  ];
+  for (const [code, pattern] of invalidCases) {
+    const bad = await h.execute(code);
+    assert.equal(bad.isError, true, `expected error for: ${code}`);
+    assert.equal(bad.structuredContent.execution.status, "failed", `expected failed status for: ${code}`);
+    assert.match(bad.content[0].text, pattern, `unexpected message for: ${code}`);
+  }
+
+  const valid = await h.execute(`
+    return returnContent([
+      { type: "text", text: "ok" },
+      { type: "image", data: "YWJj", mimeType: "image/png" },
+      { type: "audio", data: "YWJj", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///doc.txt", text: "hello" } },
+      { type: "resource_link", uri: "https://example.com/doc", name: "doc" },
+    ]);
+  `);
+  assert.notEqual(valid.isError, true, valid.content[0]?.text);
+  assert.equal(valid.structuredContent.execution.status, "completed");
+  assert.deepEqual(valid.content.map((b) => b.type), ["text", "image", "audio", "resource", "resource_link"]);
+});
+
+test("Cold-start per-server initialize probes once to forward upstream instructions and sleeps stdio worker while cached servers stay 0-spawn", async (t) => {
+  const { transportSignature } = await import("../shared/models.mjs");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-cold-init-inst-"));
+  const spawnLogCold = path.join(dir, "spawns-cold.log");
+  const spawnLogCached = path.join(dir, "spawns-cached.log");
+  const writeStdioServer = async (name, spawnLog, instructions) => {
+    const scriptPath = path.join(dir, `${name}.mjs`);
+    await writeFile(scriptPath, `
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+      appendFileSync(${JSON.stringify(spawnLog)}, String(process.pid) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.id === undefined || msg.id === null) return;
+        const send = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
+        if (msg.method === "initialize") {
+          send({
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: ${JSON.stringify(name)}, version: "1.0.0" },
+            ${instructions ? `instructions: ${JSON.stringify(instructions)},` : ""}
+          });
+        } else if (msg.method === "tools/list") {
+          send({ tools: [{ name: "ping_tool", description: "Ping", inputSchema: { type: "object" } }] });
+        }
+      });
+    `);
+    return scriptPath;
+  };
+  const readSpawns = async (logPath) => {
+    const text = await readFile(logPath, "utf8").catch(() => "");
+    return text.trim() ? text.trim().split(/\r?\n/) : [];
+  };
+
+  const coldScript = await writeStdioServer("cold", spawnLogCold, "COLD_START_RULE: Always include tenantId.");
+  const cachedScript = await writeStdioServer("cached", spawnLogCached, "");
+  const coldServer = { id: "srv-cold", name: "cold", enabled: true, transport: { type: "stdio", command: process.execPath, args: [coldScript] } };
+  const cachedServer = { id: "srv-cached", name: "cached", enabled: true, transport: { type: "stdio", command: process.execPath, args: [cachedScript] } };
+
+  let persistedCatalog = {
+    [cachedServer.id]: {
+      transportSig: transportSignature(cachedServer.transport),
+      tools: [{ name: "ping_tool", description: "Ping", inputSchema: { type: "object" } }],
+      probedAt: new Date().toISOString(),
+    },
+  };
+  const token = generateGatewayToken();
+  const port = await freePort();
+  const gw = new LocalMcpGateway({
+    home: dir,
+    loadCatalog: async () => persistedCatalog,
+    saveCatalog: async (c) => { persistedCatalog = c; },
+  });
+  t.after(async () => {
+    await gw.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true, port, token,
+      routingMode: "per-server", perServerCodeMode: false,
+      hostedServerIds: [coldServer.id, cachedServer.id],
+    },
+    servers: [coldServer, cachedServer],
+  });
+
+  const initAt = async (slug) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/${slug}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+
+  // 1. Cold-start direct per-server initialize (no pre-probe, no cache) returns upstream instructions immediately
+  const coldDirect = await initAt("cold");
+  assert.equal(coldDirect.instructions, "COLD_START_RULE: Always include tenantId.");
+  assert.equal((await readSpawns(spawnLogCold)).length, 1);
+  assert.equal(persistedCatalog[coldServer.id]?.instructions, "COLD_START_RULE: Always include tenantId.");
+  assert.equal((await gw.getRuntimeSnapshot()).activeProcesses, 0, "cold-start stdio probe must sleep after probing");
+
+  // 2. Subsequent initialize uses cached instructions with 0 additional spawns (including in Per-Server Code Mode)
+  await gw.reconcile({
+    gatewayConfig: {
+      enabled: true, port, token,
+      routingMode: "per-server", perServerCodeMode: true,
+      hostedServerIds: [coldServer.id, cachedServer.id],
+    },
+    servers: [coldServer, cachedServer],
+  });
+  const coldCode = await initAt("cold");
+  assert.match(coldCode.instructions, /Per-Server Code Mode for "cold"/);
+  assert.match(coldCode.instructions, /COLD_START_RULE: Always include tenantId\./);
+  assert.equal((await readSpawns(spawnLogCold)).length, 1, "cached server must not respawn on initialize");
+
+  // 3. Cached server WITHOUT instructions stays strictly 0-spawn on initialize
+  const cachedInit = await initAt("cached");
+  assert.match(cachedInit.instructions, /Per-Server Code Mode for "cached"/);
+  assert.equal((await readSpawns(spawnLogCached)).length, 0, "already-cached server without instructions must keep 0 spawns");
+});
+
+test("Code Mode blocks global builtin tampering and hostile Proxy traps across all host bridges", async (t) => {
+  const { serializeHostError } = await import("../backend/code-mode-runner.mjs");
+  const hostileProxy = new Proxy({}, {
+    getPrototypeOf() { return 1; },
+    get() { throw new Error("boom"); },
+  });
+  const serializedHostile = JSON.parse(serializeHostError(hostileProxy, "safe fallback", "TypeError"));
+  assert.equal(serializedHostile.ok, false);
+  assert.equal(serializedHostile.errorType, "TypeError");
+  assert.equal(typeof serializedHostile.error, "string");
+
+  const h = await fixture(t);
+  // 1. Exact Codex round-2 repro: overwriting globalThis.String to return a hostile Proxy
+  const repro = await h.execute(`
+    const S = String;
+    String = () => ({
+      [Symbol.toPrimitive]() {
+        throw new Proxy({}, { getPrototypeOf() { return 1; } });
+      }
+    });
+    let caught = null;
+    let blocked = false;
+    let blockedMsg = "";
+    try {
+      atob("!");
+    } catch (e) {
+      caught = e;
+    } finally {
+      String = S;
+    }
+    try {
+      caught.constructor.constructor("return 7")();
+    } catch (e2) {
+      blocked = true;
+      blockedMsg = String(e2 && e2.message || e2);
+    }
+    return {
+      isError: caught instanceof Error,
+      blocked,
+      blockedMsg,
+    };
+  `);
+  assert.notEqual(repro.isError, true, repro.content[0]?.text);
+  const reproData = JSON.parse(repro.content[0].text);
+  assert.equal(reproData.isError, true);
+  assert.equal(reproData.blocked, true);
+  assert.match(reproData.blockedMsg, /Code generation from strings disallowed/);
+
+  // 2. Tampering global String/Number/Boolean/JSON + corrupting internal bridge fields never leaks host errors
+  const multi = await h.execute(`
+    const orig = { String, Number, Boolean, Error, TypeError, RangeError, stringify: JSON.stringify, parse: JSON.parse };
+    const hostile = new Proxy({}, {
+      getPrototypeOf() { return 1; },
+      get() { return () => { throw new Proxy({}, { getPrototypeOf() { return 1; } }); }; },
+    });
+    String = () => hostile;
+    Number = () => hostile;
+    Boolean = () => hostile;
+    JSON.stringify = () => hostile;
+    JSON.parse = () => hostile;
+    const cases = [
+      ["atob", () => atob("!!!")],
+      ["btoa", () => btoa("你好")],
+      ["URL-ctor", () => new URL("http://[::1")],
+      ["URL-tampered-href", () => { const u = new URL("https://a.test"); u._parts.href = hostile; u.pathname = "/x"; }],
+      ["URLSearchParams-tampered", () => { const p = new URLSearchParams("a=1"); p._entries = { toJSON() { return undefined; } }; p.toString(); }],
+      ["URLSearchParams-bad-tuple", () => { const p = new URLSearchParams("a=1"); p._entries = [["a", 123]]; p.toString(); }],
+      ["TextEncoder", () => new TextEncoder().encode("ok")],
+      ["TextDecoder-label", () => new TextDecoder("no-such-encoding")],
+      ["TextDecoder-tampered-id", () => { const d = new TextDecoder("utf-8"); d._id = hostile; d.decode(new Uint8Array([65])); }],
+      ["TextDecoder-fatal", () => new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff]))],
+    ];
+    const out = [];
+    for (const [name, fn] of cases) {
+      if (name === "TextEncoder") {
+        // TextEncoder succeeds despite global tampering
+        const bytes = fn();
+        out.push({ name, ok: bytes instanceof Uint8Array && bytes.length === 2 });
+        continue;
+      }
+      let caught = null;
+      try { fn(); } catch (e) { caught = e; }
+      let blocked = false;
+      try { caught.constructor.constructor("return 7")(); }
+      catch (e2) { blocked = /Code generation from strings disallowed/.test(orig.String(e2)); }
+      out.push({ name, threw: caught !== null, isError: caught instanceof orig.Error, blocked });
+    }
+    String = orig.String;
+    Number = orig.Number;
+    Boolean = orig.Boolean;
+    JSON.stringify = orig.stringify;
+    JSON.parse = orig.parse;
+    return out;
+  `);
+  assert.notEqual(multi.isError, true, multi.content[0]?.text);
+  for (const item of JSON.parse(multi.content[0].text)) {
+    if (item.name === "TextEncoder") {
+      assert.equal(item.ok, true);
+    } else {
+      assert.equal(item.threw, true, `${item.name} must throw`);
+      assert.equal(item.isError, true, `${item.name} must throw VM-realm Error`);
+      assert.equal(item.blocked, true, `${item.name} must block code generation from strings`);
+    }
+  }
+});
+
+test("Code Mode returnContent validates MCP 2025-06-18 optional fields and rejects toJSON() tampering", async (t) => {
+  const h = await fixture(t);
+  const invalidCases = [
+    [`return returnContent([{ type: "text", text: "ok", annotations: { audience: [123] } }]);`, /annotations\.audience\[0\]/],
+    [`return returnContent([{ type: "text", text: "ok", annotations: { priority: 2 } }]);`, /annotations\.priority/],
+    [`return returnContent([{ type: "text", text: "ok", annotations: { priority: -0.1 } }]);`, /annotations\.priority/],
+    [`return returnContent([{ type: "text", text: "ok", annotations: { lastModified: 123 } }]);`, /annotations\.lastModified/],
+    [`return returnContent([{ type: "text", text: "ok", _meta: "bad" }]);`, /"_meta" must be an object/],
+    [`return returnContent([{ type: "resource", resource: { uri: "file:///a", text: "hi", mimeType: 42 } }]);`, /resource\.mimeType/],
+    [`return returnContent([{ type: "resource", resource: { uri: "file:///a", text: "hi", annotations: { priority: 5 } } }]);`, /annotations\.priority/],
+    [`return returnContent([{ type: "resource_link", uri: "https://a.test", name: "a", size: "bad" }]);`, /"size" must be a non-negative integer/],
+    [`return returnContent([{ type: "resource_link", uri: "https://a.test", name: "a", size: -1 }]);`, /"size" must be a non-negative integer/],
+    [`return returnContent([{ type: "resource_link", uri: "https://a.test", name: "a", size: 1.5 }]);`, /"size" must be a non-negative integer/],
+    [`return returnContent([{ type: "resource_link", uri: "https://a.test", name: "a", description: 42 }]);`, /"description" must be a string/],
+    [
+      `return returnContent([{ type: "text", text: "ok", toJSON() { return { type: "text", text: "ok", annotations: { priority: 2 } }; } }]);`,
+      /annotations\.priority/,
+    ],
+  ];
+  for (const [code, pattern] of invalidCases) {
+    const res = await h.execute(code);
+    assert.equal(res.isError, true, `expected error for: ${code}`);
+    assert.equal(res.structuredContent.execution.status, "failed", `expected failed status for: ${code}`);
+    assert.match(res.content[0].text, pattern, `unexpected error text for: ${code}`);
+  }
+
+  const valid = await h.execute(`
+    return returnContent([
+      {
+        type: "text",
+        text: "annotated",
+        annotations: { audience: ["user", "assistant"], priority: 0.75, lastModified: "2026-01-01T00:00:00Z" },
+        _meta: { source: "unit-test" },
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "file:///doc.md",
+          text: "# Title",
+          mimeType: "text/markdown",
+          annotations: { audience: ["assistant"], priority: 1 },
+        },
+      },
+      {
+        type: "resource_link",
+        uri: "https://a.test/file.bin",
+        name: "file.bin",
+        title: "Binary File",
+        description: "Sample link",
+        mimeType: "application/octet-stream",
+        size: 1024,
+        annotations: { priority: 0 },
+      },
+    ]);
+  `);
+  assert.notEqual(valid.isError, true, valid.content[0]?.text);
+  assert.equal(valid.structuredContent.execution.status, "completed");
+  assert.deepEqual(valid.content.map((b) => b.type), ["text", "resource", "resource_link"]);
+});
+
+test("Code Mode URLSearchParams live iteration matches native URLSearchParams across mutations", async (t) => {
+  const h = await fixture(t);
+  const runScenario = (UrlCtor) => {
+    const appendCase = (() => {
+      const u = new UrlCtor("https://a.test/?a=1&b=2");
+      const it = u.searchParams.entries();
+      const first = it.next().value;
+      u.searchParams.append("c", "3");
+      return { first, rest: [...it] };
+    })();
+    const deleteCase = (() => {
+      const u = new UrlCtor("https://a.test/?a=1&b=2&c=3");
+      const it = u.searchParams.entries();
+      const first = it.next().value;
+      u.searchParams.delete("a");
+      return { first, rest: [...it] };
+    })();
+    const setCase = (() => {
+      const u = new UrlCtor("https://a.test/?a=1&b=2&b=3&c=4");
+      const it = u.searchParams.keys();
+      const first = it.next().value;
+      u.searchParams.set("b", "9");
+      return { first, rest: [...it] };
+    })();
+    const sortCase = (() => {
+      const u = new UrlCtor("https://a.test/?c=1&a=2&b=3");
+      const it = u.searchParams.values();
+      const first = it.next().value;
+      u.searchParams.sort();
+      return { first, rest: [...it] };
+    })();
+    const searchAssignCase = (() => {
+      const u = new UrlCtor("https://a.test/?a=1&b=2");
+      const it = u.searchParams.entries();
+      const first = it.next().value;
+      u.search = "?x=9&y=8&z=7";
+      return { first, rest: [...it] };
+    })();
+    const forEachCase = (() => {
+      const u = new UrlCtor("https://a.test/?a=1&b=2&c=3");
+      const seen = [];
+      u.searchParams.forEach((v, k) => {
+        seen.push([k, v]);
+        if (k === "a") u.searchParams.delete("a");
+      });
+      return seen;
+    })();
+    return { appendCase, deleteCase, setCase, sortCase, searchAssignCase, forEachCase };
+  };
+
+  const expected = runScenario(URL);
+  const res = await h.execute(`
+    const runScenario = ${runScenario.toString()};
+    return runScenario(URL);
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  assert.deepEqual(JSON.parse(res.content[0].text), expected);
+});
+
+test("Code Mode URLSearchParams matches native behavior for iterator resumption, iterables, USVString surrogates, and 2-arg has/delete", async (t) => {
+  const h = await fixture(t);
+  const runDifferential = (UrlCtor, ParamsCtor) => {
+    const captureStep = (step) => ({ value: step.value ?? null, done: step.done });
+
+    // 1. Exhausted iterator resumes after append and after u.search replacement
+    const exhaustAppend = (() => {
+      const p = new ParamsCtor("a=1");
+      const it = p.keys();
+      const s1 = captureStep(it.next());
+      const s2 = captureStep(it.next());
+      p.append("b", "2");
+      const s3 = captureStep(it.next());
+      const s4 = captureStep(it.next());
+      return [s1, s2, s3, s4];
+    })();
+    const exhaustSearch = (() => {
+      const u = new UrlCtor("https://a.test/?a=1");
+      const it = u.searchParams.entries();
+      const s1 = captureStep(it.next());
+      const s2 = captureStep(it.next());
+      u.search = "?x=1&y=2";
+      const s3 = captureStep(it.next());
+      const s4 = captureStep(it.next());
+      return [s1, s2, s3, s4];
+    })();
+
+    // 2. General iterables: Map, Generator, custom Iterable, and error cases
+    const fromMap = [...new ParamsCtor(new Map([["a", "1"], ["b", 2]])).entries()];
+    const fromGen = [...new ParamsCtor((function* () {
+      yield ["g1", "v1"];
+      yield new Set(["g2", "v2"]);
+    })()).entries()];
+    const customIterable = {
+      [Symbol.iterator]() {
+        const pairs = [["c1", "x"], ["c2", "y"]];
+        let i = 0;
+        return {
+          next() {
+            if (i >= pairs.length) return { value: undefined, done: true };
+            return { value: pairs[i++], done: false };
+          },
+        };
+      },
+    };
+    const fromCustom = [...new ParamsCtor(customIterable).entries()];
+    const checkErr = (fn) => {
+      try {
+        fn();
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, isTypeError: e instanceof TypeError, isError: e instanceof Error, msg: String(e.message || e) };
+      }
+    };
+    const badEntries = {
+      stringEntry: checkErr(() => new ParamsCtor(["ab"])),
+      shortTuple: checkErr(() => new ParamsCtor([["only"]])),
+      longTuple: checkErr(() => new ParamsCtor([["a", "b", "c"]])),
+      nonIterableEntry: checkErr(() => new ParamsCtor([123])),
+      throwingIter: checkErr(() => new ParamsCtor({
+        [Symbol.iterator]() {
+          return { next() { throw new Error("custom-iter-boom"); } };
+        },
+      })),
+    };
+
+    // 3. USVString surrogate normalization across constructor, append, set, get, getAll, has, delete, toString
+    const surrogates = (() => {
+      const p = new ParamsCtor();
+      p.append("\ud800", "\ud800");
+      p.append("\udc00", "\udc00");
+      p.append("😀", "ok😀");
+      const snap1 = {
+        getReplacement: p.get("\ufffd"),
+        getLoneHigh: p.get("\ud800"),
+        getLoneLow: p.get("\udc00"),
+        getAllReplacement: p.getAll("\ufffd"),
+        hasHigh: p.has("\ud800"),
+        hasHighValLow: p.has("\ud800", "\udc00"),
+        hasEmoji: p.has("😀", "ok😀"),
+        str: p.toString(),
+      };
+      p.set("\ud800", "replaced-\udc00");
+      const snap2 = {
+        entries: [...p.entries()],
+        get: p.get("\ufffd"),
+        str: p.toString(),
+      };
+      p.delete("\udc00", "wrong");
+      const afterWrongDelete = [...p.entries()];
+      p.delete("\udc00", "replaced-\ud800");
+      const afterExactDelete = [...p.entries()];
+
+      const fromRecord = [...new ParamsCtor({ "\ud800": "first", "\ufffd": "second", "😀": "smile" }).entries()];
+      const fromMapSurrogate = [...new ParamsCtor(new Map([["\ud800", "\udc00"], ["😀", "1"]])).entries()];
+      return { snap1, snap2, afterWrongDelete, afterExactDelete, fromRecord, fromMapSurrogate };
+    })();
+
+    // 4. Two-argument has(name, value) and delete(name, value)
+    const twoArgOps = (() => {
+      const p = new ParamsCtor("k=1&k=2&k=1&other=3");
+      const before = {
+        hasAny: p.has("k"),
+        has1: p.has("k", "1"),
+        has2: p.has("k", "2"),
+        has9: p.has("k", "9"),
+      };
+      p.delete("k", "1");
+      const afterDelete1 = {
+        entries: [...p.entries()],
+        has1: p.has("k", "1"),
+        has2: p.has("k", "2"),
+      };
+      p.delete("k", "2");
+      const afterDelete2 = {
+        entries: [...p.entries()],
+        hasAny: p.has("k"),
+      };
+      return { before, afterDelete1, afterDelete2 };
+    })();
+
+    return {
+      exhaustAppend,
+      exhaustSearch,
+      fromMap,
+      fromGen,
+      fromCustom,
+      badEntries: {
+        stringEntry: badEntries.stringEntry.isTypeError,
+        shortTuple: badEntries.shortTuple.isTypeError,
+        longTuple: badEntries.longTuple.isTypeError,
+        nonIterableEntry: badEntries.nonIterableEntry.isTypeError,
+        throwingIter: badEntries.throwingIter.isError && badEntries.throwingIter.msg === "custom-iter-boom",
+      },
+      surrogates,
+      twoArgOps,
+    };
+  };
+
+  const expected = runDifferential(URL, URLSearchParams);
+  const res = await h.execute(`
+    const runDifferential = ${runDifferential.toString()};
+    const diff = runDifferential(URL, URLSearchParams);
+    // Also ensure throwing iterator error stays inside VM realm
+    let escapeBlocked = false;
+    try {
+      new URLSearchParams({ [Symbol.iterator]() { return { next() { throw new Error("boom"); } }; } });
+    } catch (e) {
+      try { e.constructor.constructor("return 7")(); }
+      catch (e2) { escapeBlocked = /Code generation from strings disallowed/.test(String(e2)); }
+    }
+    return { diff, escapeBlocked };
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  const actual = JSON.parse(res.content[0].text);
+  assert.equal(actual.escapeBlocked, true);
+  assert.deepEqual(actual.diff, expected);
+});
+
+test("Code Mode Web APIs match native WebIDL Symbol rejection and function-object classification without leaking host errors", async (t) => {
+  const h = await fixture(t);
+  const runWebIdlDiff = (UrlCtor, ParamsCtor, EncCtor, DecCtor, atobFn, btoaFn) => {
+    const probe = (fn) => {
+      try {
+        return { ok: true, value: fn() };
+      } catch (e) {
+        return { ok: false, isTypeError: e instanceof TypeError, isError: e instanceof Error };
+      }
+    };
+
+    const sym = Symbol("x");
+    const symToPrim = { [Symbol.toPrimitive]() { return Symbol("p"); } };
+    const objWithNonEnumSym = { a: "1" };
+    Object.defineProperty(objWithNonEnumSym, Symbol("hidden"), { value: "ignored", enumerable: false });
+
+    const fnIterable = function () {};
+    fnIterable[Symbol.iterator] = function* () { yield ["token", "value"]; };
+
+    const fnTuple = function () {};
+    fnTuple[Symbol.iterator] = function* () { yield "k"; yield "v"; };
+
+    const fnPlain = function () {};
+    fnPlain.foo = "bar";
+
+    const iterNullNonEnum = { a: "1" };
+    Object.defineProperty(iterNullNonEnum, Symbol.iterator, { value: null, enumerable: false });
+    const iterUndefNonEnum = { a: "1" };
+    Object.defineProperty(iterUndefNonEnum, Symbol.iterator, { value: undefined, enumerable: false });
+    const iterBadNonEnum = { a: "1" };
+    Object.defineProperty(iterBadNonEnum, Symbol.iterator, { value: 123, enumerable: false });
+
+    const toStringVsValueOf = { valueOf() { return "fromValueOf"; }, toString() { return "fromToString"; } };
+
+    return {
+      symCtor: probe(() => [...new ParamsCtor(sym)]),
+      symAppendKey: probe(() => { const p = new ParamsCtor(); p.append(sym, "1"); }),
+      symAppendVal: probe(() => { const p = new ParamsCtor(); p.append("a", sym); }),
+      symToPrimAppend: probe(() => { const p = new ParamsCtor(); p.append("a", symToPrim); }),
+      symSet: probe(() => { const p = new ParamsCtor(); p.set("a", sym); }),
+      symGet: probe(() => new ParamsCtor("a=1").get(sym)),
+      symGetAll: probe(() => new ParamsCtor("a=1").getAll(sym)),
+      symHasKey: probe(() => new ParamsCtor("a=1").has(sym)),
+      symHasVal: probe(() => new ParamsCtor("a=1").has("a", sym)),
+      symDeleteKey: probe(() => new ParamsCtor("a=1").delete(sym)),
+      symDeleteVal: probe(() => new ParamsCtor("a=1").delete("a", sym)),
+      symEnumKey: probe(() => [...new ParamsCtor({ a: "1", [Symbol("s")]: "value" })]),
+      symNonEnumKey: probe(() => [...new ParamsCtor(objWithNonEnumSym)]),
+      fnIterable: probe(() => [...new ParamsCtor(fnIterable)]),
+      fnTuple: probe(() => [...new ParamsCtor([fnTuple])]),
+      fnPlain: probe(() => [...new ParamsCtor(fnPlain)]),
+      iterNullEnum: probe(() => [...new ParamsCtor({ a: "1", [Symbol.iterator]: null })]),
+      iterUndefEnum: probe(() => [...new ParamsCtor({ a: "1", [Symbol.iterator]: undefined })]),
+      iterBadEnum: probe(() => [...new ParamsCtor({ a: "1", [Symbol.iterator]: 123 })]),
+      iterNullNonEnum: probe(() => [...new ParamsCtor(iterNullNonEnum)]),
+      iterUndefNonEnum: probe(() => [...new ParamsCtor(iterUndefNonEnum)]),
+      iterBadNonEnum: probe(() => [...new ParamsCtor(iterBadNonEnum)]),
+      toStringOrder: probe(() => { const p = new ParamsCtor(); p.append("a", toStringVsValueOf); return p.get("a"); }),
+      urlSymCtor: probe(() => new UrlCtor(sym).href),
+      urlSymBase: probe(() => new UrlCtor("/a", sym).href),
+      urlSymSetter: probe(() => { const u = new UrlCtor("https://a.test/"); u.pathname = sym; return u.href; }),
+      encSym: probe(() => [...new EncCtor().encode(sym)]),
+      decSym: probe(() => new DecCtor(sym).encoding),
+      atobSym: probe(() => atobFn(sym)),
+      btoaSym: probe(() => btoaFn(sym)),
+    };
+  };
+
+  const expected = runWebIdlDiff(URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa);
+  const res = await h.execute(`
+    const runWebIdlDiff = ${runWebIdlDiff.toString()};
+    const diff = runWebIdlDiff(URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa);
+    const escapeChecks = [];
+    for (const [name, fn] of [
+      ["sym-append", () => new URLSearchParams().append("a", Symbol("x"))],
+      ["sym-enum-key", () => new URLSearchParams({ a: "1", [Symbol("s")]: "v" })],
+      ["iter-null", () => new URLSearchParams({ a: "1", [Symbol.iterator]: null })],
+      ["iter-123", () => new URLSearchParams({ a: "1", [Symbol.iterator]: 123 })],
+      ["url-sym-setter", () => { const u = new URL("https://a.test/"); u.pathname = Symbol("x"); }],
+      ["atob-sym", () => atob(Symbol("x"))],
+    ]) {
+      let caught = null;
+      try { fn(); } catch (e) { caught = e; }
+      let blocked = false;
+      try { caught.constructor.constructor("return 7")(); }
+      catch (e2) { blocked = /Code generation from strings disallowed/.test(String(e2)); }
+      escapeChecks.push({ name, isTypeError: caught instanceof TypeError, blocked });
+    }
+    return { diff, escapeChecks };
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  const actual = JSON.parse(res.content[0].text);
+  assert.deepEqual(actual.diff, expected);
+  for (const item of actual.escapeChecks) {
+    assert.equal(item.isTypeError, true, `${item.name} must throw VM-realm TypeError`);
+    assert.equal(item.blocked, true, `${item.name} must remain isolated from host Function`);
+  }
+});
+
+test("Code Mode URLSearchParams matches native side-effect order for eager yield conversion, iterator close, and stateful Symbol.iterator getters", async (t) => {
+  const h = await fixture(t);
+  const runSideEffectDiff = (ParamsCtor) => {
+    const run = (fn) => {
+      const log = [];
+      try {
+        return { ok: true, value: fn(log), log };
+      } catch (e) {
+        return { ok: false, errName: e.name, isError: e instanceof Error, log };
+      }
+    };
+
+    return {
+      yieldMutate: run(() => {
+        const key = { text: "before", toString() { return this.text; } };
+        const pair = {
+          *[Symbol.iterator]() {
+            yield key;
+            key.text = "after";
+            yield "value";
+          },
+        };
+        return new ParamsCtor([pair]).toString();
+      }),
+      len0Finally: run((log) => {
+        const pair = { *[Symbol.iterator]() { try { log.push("enter"); } finally { log.push("finally"); } } };
+        return [...new ParamsCtor([pair])];
+      }),
+      len1Finally: run((log) => {
+        const pair = {
+          *[Symbol.iterator]() {
+            try { yield { toString() { log.push("toStr1"); return "a"; } }; }
+            finally { log.push("finally"); }
+          },
+        };
+        return [...new ParamsCtor([pair])];
+      }),
+      len3Finally: run((log) => {
+        const inner = {
+          *[Symbol.iterator]() {
+            try {
+              yield { toString() { log.push("toStr1"); return "a"; } };
+              yield { toString() { log.push("toStr2"); return "b"; } };
+              yield { toString() { log.push("toStr3"); return "c"; } };
+              log.push("inner-after3");
+              yield { toString() { log.push("toStr4"); return "d"; } };
+            } finally { log.push("inner-finally"); }
+          },
+        };
+        const outer = {
+          *[Symbol.iterator]() {
+            try { yield inner; log.push("outer-after1"); }
+            finally { log.push("outer-finally"); }
+          },
+        };
+        return [...new ParamsCtor(outer)];
+      }),
+      throwElem1Close: run((log) => {
+        const inner = {
+          *[Symbol.iterator]() {
+            try { yield Symbol("s"); log.push("after1"); yield "b"; }
+            finally { log.push("inner-finally"); }
+          },
+        };
+        const outer = {
+          *[Symbol.iterator]() {
+            try { yield inner; }
+            finally { log.push("outer-finally"); }
+          },
+        };
+        return [...new ParamsCtor(outer)];
+      }),
+      throwElem2Close: run((log) => {
+        const inner = {
+          *[Symbol.iterator]() {
+            try { yield "a"; yield Symbol("s"); log.push("after2"); }
+            finally { log.push("inner-finally"); }
+          },
+        };
+        const outer = {
+          *[Symbol.iterator]() {
+            try { yield inner; }
+            finally { log.push("outer-finally"); }
+          },
+        };
+        return [...new ParamsCtor(outer)];
+      }),
+      initGetterReads: run((log) => {
+        let reads = 0;
+        const input = {
+          get [Symbol.iterator]() {
+            log.push(`init-${++reads}`);
+            return function* () { yield ["a", "1"]; };
+          },
+        };
+        return new ParamsCtor(input).toString();
+      }),
+      initGetter2ndNonFn: run((log) => {
+        let reads = 0;
+        const input = {
+          get [Symbol.iterator]() {
+            log.push(`init-${++reads}`);
+            return reads === 1 ? function* () { yield ["a", "1"]; } : 123;
+          },
+        };
+        return new ParamsCtor(input).toString();
+      }),
+      initGetter2ndNull: run((log) => {
+        let reads = 0;
+        const input = {
+          get [Symbol.iterator]() {
+            log.push(`init-${++reads}`);
+            return reads === 1 ? function* () { yield ["a", "1"]; } : null;
+          },
+        };
+        return new ParamsCtor(input).toString();
+      }),
+      initGetter2ndThrow: run((log) => {
+        let reads = 0;
+        const input = {
+          get [Symbol.iterator]() {
+            log.push(`init-${++reads}`);
+            if (reads === 2) throw new RangeError("init-second-boom");
+            return function* () { yield ["a", "1"]; };
+          },
+        };
+        return new ParamsCtor(input).toString();
+      }),
+      pairGetterReads: run((log) => {
+        let reads = 0;
+        const pair = {
+          get [Symbol.iterator]() {
+            log.push(`pair-${++reads}`);
+            return function* () { yield "a"; yield "1"; };
+          },
+        };
+        return new ParamsCtor([pair]).toString();
+      }),
+      pairGetter2ndNonFn: run((log) => {
+        let reads = 0;
+        const pair = {
+          get [Symbol.iterator]() {
+            log.push(`pair-${++reads}`);
+            return reads === 1 ? function* () { yield "a"; yield "1"; } : 123;
+          },
+        };
+        return new ParamsCtor([pair]).toString();
+      }),
+      pairGetter2ndThrow: run((log) => {
+        let reads = 0;
+        const pair = {
+          get [Symbol.iterator]() {
+            log.push(`pair-${++reads}`);
+            if (reads === 2) throw new RangeError("pair-second-boom");
+            return function* () { yield "a"; yield "1"; };
+          },
+        };
+        return new ParamsCtor([pair]).toString();
+      }),
+      initGetter1stNullEnum: run((log) => {
+        let reads = 0;
+        const input = {
+          a: "1",
+          get [Symbol.iterator]() {
+            log.push(`init-${++reads}`);
+            return null;
+          },
+        };
+        return new ParamsCtor(input).toString();
+      }),
+    };
+  };
+
+  const expected = runSideEffectDiff(URLSearchParams);
+  const res = await h.execute(`
+    const runSideEffectDiff = ${runSideEffectDiff.toString()};
+    const diff = runSideEffectDiff(URLSearchParams);
+    let blocked = false;
+    try {
+      let reads = 0;
+      new URLSearchParams({ get [Symbol.iterator]() { return ++reads === 1 ? function* () { yield ["a", "1"]; } : 123; } });
+    } catch (e) {
+      try { e.constructor.constructor("return 7")(); }
+      catch (e2) { blocked = /Code generation from strings disallowed/.test(String(e2)); }
+    }
+    return { diff, blocked };
+  `);
+  assert.notEqual(res.isError, true, res.content[0]?.text);
+  const actual = JSON.parse(res.content[0].text);
+  assert.equal(actual.blocked, true);
+  assert.deepEqual(actual.diff, expected);
 });

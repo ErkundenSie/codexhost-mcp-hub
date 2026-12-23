@@ -247,6 +247,15 @@ export class GatewayDaemonClient {
             : [],
           probedAt: hasValidCache ? cached.probedAt : null,
           lastError: null,
+          perServerCodeOverride: cfg?.perServerCodeOverrides?.[s.id] || null,
+          perServerCodeActive: Boolean(
+            cfg?.routingMode === "per-server" &&
+            (cfg?.perServerCodeOverrides?.[s.id] === "code"
+              ? !cfg?.codeModeCoexist
+              : cfg?.perServerCodeOverrides?.[s.id] === "direct"
+                ? false
+                : cfg?.perServerCodeMode),
+          ),
         };
       });
     const hostedStdioCount = upstreams.filter((u) => !u.isRemote).length;
@@ -261,7 +270,8 @@ export class GatewayDaemonClient {
       codeModeActive: Boolean(
         cfg?.routingMode === "code" ||
           cfg?.codeModeCoexist ||
-          (cfg?.routingMode === "per-server" && cfg?.perServerCodeMode),
+          (cfg?.routingMode === "per-server" &&
+            (cfg?.perServerCodeMode || upstreams.some((u) => u.perServerCodeActive))),
       ),
       listenError: errorMessage,
       activeProcesses: 0,

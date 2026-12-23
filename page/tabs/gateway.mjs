@@ -1520,7 +1520,12 @@ export function renderGatewayTab(ctx) {
     const previewUnifiedUrl = `http://127.0.0.1:${previewPort}/mcp`;
     const previewCodeUrl = `http://127.0.0.1:${previewPort}/mcp/code`;
     const codeEndpointVisible = draftRoutingMode === "code" || draftCodeModeCoexist;
-    const anyCodeModeEnabled = codeEndpointVisible || (draftRoutingMode === "per-server" && draftPerServerCodeMode);
+    const hasServerCodeOverride =
+      !draftCodeModeCoexist &&
+      Object.values(gw.perServerCodeOverrides || {}).some((mode) => mode === "code");
+    const anyCodeModeEnabled =
+      codeEndpointVisible ||
+      (draftRoutingMode === "per-server" && (draftPerServerCodeMode || hasServerCodeOverride));
 
     const showScriptEditor = Boolean(state.gatewayShowScriptInput || draftScriptPath.trim() || !daemonScript.exists);
     const scriptSummaryName = draftScriptPath.trim() ? draftScriptPath.trim() : t("gatewayScriptDefault");
@@ -2242,7 +2247,30 @@ export function renderGatewayTab(ctx) {
       const query = String(state.gatewayToolsQuery || "");
       const needle = query.trim().toLowerCase();
       const totalToolCount = typeof rt?.cachedToolCount === "number" ? rt.cachedToolCount : toolsList.length;
-      const isPerServerCodeWrapped = Boolean(routingMode === "per-server" && perServerCodeMode);
+      const serverCodeOverride = gw.perServerCodeOverrides?.[toolServer.id] || null;
+      const isPerServerCodeWrapped = Boolean(
+        routingMode === "per-server" &&
+        (serverCodeOverride === "code" ? !codeModeCoexist : serverCodeOverride === "direct" ? false : perServerCodeMode),
+      );
+      const canTogglePerServerCode = Boolean(
+        routingMode === "per-server" && !codeModeCoexist && hosted && gw.enabled && toolServer.enabled,
+      );
+      const togglePerServerCodeOverride = () => {
+        if (!canTogglePerServerCode || featureDisabled || configBusy) return;
+        const nextWrapped = !isPerServerCodeWrapped;
+        const nextOverrides = { ...(gw.perServerCodeOverrides || {}) };
+        if (nextWrapped === perServerCodeMode) {
+          delete nextOverrides[toolServer.id];
+        } else {
+          nextOverrides[toolServer.id] = nextWrapped ? "code" : "direct";
+        }
+        void patchGateway({ perServerCodeOverrides: nextOverrides });
+      };
+      const perServerCodeStateText = serverCodeOverride === "code"
+        ? t("gatewayToolsPerServerCodeOverrideOn")
+        : serverCodeOverride === "direct"
+          ? t("gatewayToolsPerServerCodeOverrideOff")
+          : t(perServerCodeMode ? "gatewayToolsPerServerCodeDefaultOn" : "gatewayToolsPerServerCodeDefaultOff");
       const displayToolName = (tool) => {
         const name = String(tool?.name || "").trim();
         if (routingMode === "code") return formatCodeToolCall(slug, name);
@@ -2322,6 +2350,28 @@ export function renderGatewayTab(ctx) {
                 [icon("close", 16)],
               ),
             ]),
+            canTogglePerServerCode
+              ? el("div", { className: "mh-gw-tools-mode-bar" }, [
+                  el("div", { className: "mh-gw-tools-mode-copy" }, [
+                    el("span", { className: "mh-gw-tools-mode-title", text: t("gatewayToolsPerServerCodeLabel") }),
+                    el("span", { className: "mh-gw-tools-mode-sub", text: perServerCodeStateText }),
+                  ]),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      role: "switch",
+                      className: `mh-toggle-btn ${isPerServerCodeWrapped ? "is-on" : ""}`,
+                      disabled: featureDisabled || configBusy,
+                      "aria-checked": String(isPerServerCodeWrapped),
+                      "aria-label": t("gatewayToolsPerServerCodeLabel"),
+                      "data-keep-focus": "gateway-tool-server-code",
+                      onClick: togglePerServerCodeOverride,
+                    },
+                    [el("span", { className: "mh-toggle-thumb" })],
+                  ),
+                ])
+              : null,
             el("div", { className: "mh-gw-tools-search-bar" }, [
               el("span", { className: "mh-gw-tools-search-icon", "aria-hidden": "true" }, [icon("search", 14)]),
               el("input", {

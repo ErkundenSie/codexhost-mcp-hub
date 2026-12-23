@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v2.10.2] - 2026-12-23
+
+### ✨ Code Mode、搜索与协议体验升级
+- **分服务描述字符预算与四档自适应降级**：`perServerCodeMode` 新增可配置描述字符预算（默认 `4,000` 字符，对齐 Claude Code `4,096` 截断线；UI 预设 `2K / 4K / 8K / 16K`，配置支持 `1,024–16,384`），按 `签名+短描述 → 纯紧凑签名 → 全量工具名 → 前缀分组计数` 四档降级，并优先附带 `outputSchema` 紧凑返回类型而不挤占输入签名。
+- **按服务粒度 Code 覆盖 / 豁免**：支持在「缓存工具列表」抽屉按单个托管服务随时切换 Code 包装或豁免直通（`gateway.perServerCodeOverrides`），同步联动服务列表路由提示与删除清理。
+- **代码规范化、零依赖 TS 剥离与原生多模态透传**：`code_execute` 自动剥离 Markdown 围栏与 `export default`、自动调用独立 `async () => {}` 函数与裸单表达式，并在 Node 22.13+/24+ 下零依赖自动剥离 TypeScript 类型注解；新增 `await sleep(ms)`、`returnContent(r.content)` 原生多模态（`image`/`audio`/`resource`/`resource_link`）透传与 MCP `2025-06-18` 严格内容块校验（VM / runner / gateway 三层同源）。
+- **高召回搜索与 `initialize` 协议引导**：`code_search_tools` / `hub_search_tools` 默认上限调整为 20，新增 `brief` / `detailed` / `full` 三档详细度、命中 ≤ 3 自动展开 4,000 字符完整描述、`tools: [...]` 批量精确查名、英文词干与 IDF 权重排序、`outputSchema` 返回签名与截断提示；`initialize` 声明 `tools.listChanged: true` 并返回分模式 `instructions`（冷启动分服务在受限超时内透传上游 `instructions`，已有缓存继续保持 0 spawn）；`code_execute` 报错附带拼写建议或紧凑签名提示。
+
+### 🛡️ 沙箱隔离加固、文档重构与测试
+- **VM-realm 隔离与 Web API 兼容加固**：将 `URL`、`URLSearchParams`、`TextEncoder`、`TextDecoder`、`structuredClone` 全部收口至 VM-realm 包装与 no-throw 宿主桥接边界，封堵宿主构造函数与宿主异常泄露，并补齐流式 UTF-8 解码、自有 `__proto__` 数据保留、共享引用、USVString、Symbol 校验与实时迭代等原生一致行为。
+- **双语 README 与全套最新预览图**：按主流开源规范重构中英文双语文档（`README.md` 英文 + `README.zh-CN.md` 简体中文互跳），刷新全部 10 张 1280×984 真实界面预览图并同步更新 `manifest.json` 双语介绍。
+- **稳定性与回归覆盖**：稳定文件监听 CI 时序测试，自动化测试扩展至 **334 项**（含多模态、沙箱对抗与原生差分测试）。
+
 ## [v2.10.1] - 2026-12-23
 
 ### 问题修复

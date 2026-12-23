@@ -78,6 +78,10 @@ export function renderServersTab(ctx) {
         listening: Boolean(gwRuntime?.listening),
         routingMode: gw.routingMode || "per-server",
         perServerCodeMode: Boolean(gw.perServerCodeMode),
+        codeModeCoexist: Boolean(gw.codeModeCoexist),
+        perServerCodeOverrides: gw.perServerCodeOverrides && typeof gw.perServerCodeOverrides === "object"
+          ? gw.perServerCodeOverrides
+          : null,
         port: gwRuntime?.port || gw.port || 18766,
         upstreamsById: new Map((gwRuntime?.upstreams ?? []).map((u) => [u.serverId, u])),
       }
@@ -247,9 +251,19 @@ export function renderServersTab(ctx) {
     const busy = state.probingIds.has(s.id) || Boolean(state.batchProbe?.ids.has(s.id)) || state.applyingServerIds.has(s.id) || state.oauthStartingIds?.has(s.id) || oauthBusy || Boolean(pending);
     const name = child ? s.alias || t("variantDefaultLabel") : s.name;
     const gwUp = s.isGatewayHosted ? gatewayCtx?.upstreamsById?.get(s.id) : null;
+    const isPerServerCodeActive =
+      gatewayCtx?.routingMode === "per-server"
+        ? typeof gwUp?.perServerCodeActive === "boolean"
+          ? gwUp.perServerCodeActive
+          : gatewayCtx?.perServerCodeOverrides?.[s.id] === "direct"
+            ? false
+            : gatewayCtx?.perServerCodeOverrides?.[s.id] === "code"
+              ? !Boolean(gatewayCtx?.codeModeCoexist)
+              : Boolean(gatewayCtx?.perServerCodeMode)
+        : false;
     const gwRouteLabel = s.isGatewayHosted
       ? gatewayCtx?.routingMode === "per-server"
-        ? gatewayCtx?.perServerCodeMode
+        ? isPerServerCodeActive
           ? `/mcp/${gwUp?.slug || s.gatewaySlug || s.name} (Code · tools.*)`
           : `/mcp/${gwUp?.slug || s.gatewaySlug || s.name}`
         : gatewayCtx?.routingMode === "code"
