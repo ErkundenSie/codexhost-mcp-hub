@@ -381,6 +381,9 @@ export function renderGatewayTab(ctx) {
         force: true,
         sleepAfterProbe: true,
       });
+      if (res?.ok === false) {
+        throw new Error(res.error || t("statusFailed"));
+      }
       if (res?.overview) acceptOverview(state, res.overview);
       showToast(t("gatewayToastProbed", { name: server.name, count: res?.toolCount ?? 0 }));
     } catch (err) {

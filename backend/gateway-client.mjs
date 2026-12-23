@@ -322,11 +322,15 @@ export class GatewayDaemonClient {
     return res.json;
   }
 
-  async probeUpstream(cfg, serverId, { force = true, sleepAfterProbe = true } = {}) {
+  async probeUpstream(cfg, serverId, { force = true, sleepAfterProbe = true, timeoutMs = 55_000, deferSleep = false } = {}) {
+    const rawTimeout = Number(timeoutMs);
+    const effectiveTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.max(1000, Math.min(55_000, Math.round(rawTimeout)))
+      : 55_000;
     const res = await this.#requestDaemon(cfg, "probe", {
       method: "POST",
-      body: { serverId, force, sleepAfterProbe },
-      timeoutMs: 55_000,
+      body: { serverId, force, sleepAfterProbe, timeoutMs: effectiveTimeout, deferSleep: Boolean(deferSleep) },
+      timeoutMs: effectiveTimeout,
     });
     if (!res.ok) {
       throw new Error(res.json?.error || "Gateway daemon is not running");

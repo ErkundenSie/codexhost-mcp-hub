@@ -50,6 +50,17 @@ import { HubStore, normalizeAutoSyncConfig, normalizeGatewayConfig } from "./sto
 import { McpFileWatcher } from "./watcher.mjs";
 
 const MAX_AUTOSYNC_LOGS = 40;
+// Keep gateway-backed probes safely below CodexHost's 10s backend IPC hard timeout.
+const GATEWAY_PROBE_DEFAULT_TIMEOUT_MS = 6500;
+const GATEWAY_PROBE_MAX_TIMEOUT_MS = 7000;
+
+function resolveGatewayProbeTimeoutMs(settings) {
+  const configured = Number(settings?.httpProbeTimeoutMs);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.max(1000, Math.min(GATEWAY_PROBE_MAX_TIMEOUT_MS, Math.round(configured)));
+  }
+  return GATEWAY_PROBE_DEFAULT_TIMEOUT_MS;
+}
 
 // Match saveServer's alias normalization before checking collisions, including suffixes.
 function normalizeServerAlias(alias) {
@@ -2518,6 +2529,7 @@ export function createHubController({
     if (isGatewayActive && target.id && hostedSlugById.has(target.id)) {
       const slug = hostedSlugById.get(target.id);
       const kind = target.transport?.type || "stdio";
+      const gatewayProbeTimeoutMs = resolveGatewayProbeTimeoutMs(settings);
       try {
         let entryTools = [];
         let probedAt = null;
@@ -2525,6 +2537,8 @@ export function createHubController({
           const entry = await builtinGateway.probeUpstreamTools(target.id, {
             force: true,
             sleepAfterProbe: true,
+            timeoutMs: gatewayProbeTimeoutMs,
+            deferSleep: true,
           });
           entryTools = Array.isArray(entry?.tools) ? entry.tools : [];
           probedAt = entry?.probedAt || null;
@@ -2532,6 +2546,8 @@ export function createHubController({
           const res = await gatewayClient.probeUpstream(gwCfg, target.id, {
             force: true,
             sleepAfterProbe: true,
+            timeoutMs: gatewayProbeTimeoutMs,
+            deferSleep: true,
           });
           entryTools = Array.isArray(res?.tools) ? res.tools : [];
           probedAt = res?.probedAt || null;
@@ -4000,12 +4016,18 @@ export function createHubController({
 
   async function gatewayProbeUpstream({ id, force = true, sleepAfterProbe = true } = {}) {
     if (!id) throw new Error("Missing server ID");
-    const { gatewayEnabled } = await readFeatureFlags();
+    const { gatewayEnabled, settings } = await readFeatureFlags();
     const state = await store.load();
     const { cfg } = resolveEffectiveGateway(state, gatewayEnabled);
     if (!gatewayEnabled || !cfg.enabled) throw new Error("Local gateway is disabled");
+    const gatewayProbeTimeoutMs = resolveGatewayProbeTimeoutMs(settings);
     if (cfg.runtimeMode === "builtin" && builtinGateway.listening) {
-      const entry = await builtinGateway.probeUpstreamTools(id, { force, sleepAfterProbe });
+      const entry = await builtinGateway.probeUpstreamTools(id, {
+        force,
+        sleepAfterProbe,
+        timeoutMs: gatewayProbeTimeoutMs,
+        deferSleep: sleepAfterProbe,
+      });
       return {
         ok: true,
         toolCount: entry.tools.length,
@@ -4015,7 +4037,12 @@ export function createHubController({
       };
     }
     if (cfg.runtimeMode !== "daemon") throw new Error("Local gateway is not listening");
-    const res = await gatewayClient.probeUpstream(cfg, id, { force, sleepAfterProbe });
+    const res = await gatewayClient.probeUpstream(cfg, id, {
+      force,
+      sleepAfterProbe,
+      timeoutMs: gatewayProbeTimeoutMs,
+      deferSleep: sleepAfterProbe,
+    });
     return {
       ok: true,
       toolCount: res?.toolCount ?? 0,
@@ -4122,7 +4149,16 @@ export async function activate(ctx) {
   ctx.handle("gateway/set-config", (params) => controller.setGatewayConfig(params ?? {}));
   ctx.handle("gateway/sleep", (params) => controller.gatewaySleep(params ?? {}));
   ctx.handle("gateway/sleep-all", () => controller.gatewaySleepAll());
-  ctx.handle("gateway/probe-upstream", (params) => controller.gatewayProbeUpstream(params ?? {}));
+  ctx.handle("gateway/probe-upstream", async (params) => {
+    try {
+      return await controller.gatewayProbeUpstream(params ?? {});
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
   ctx.handle("gateway/rotate-token", (params) => controller.gatewayRotateToken(params ?? {}));
   ctx.handle("gateway/runtime", (params) => controller.gatewayRuntime(params ?? {}));
   ctx.handle("servers/save", (params) => controller.saveServer(params));
@@ -4152,7 +4188,17 @@ export async function activate(ctx) {
     }
   };
 
-  ctx.handle("servers/probe", (params) => controller.probeServer(params ?? {}));
+  ctx.handle("servers/probe", async (params) => {
+    try {
+      return await controller.probeServer(params ?? {});
+    } catch (err) {
+      return {
+        ok: false,
+        kind: params?.server?.transport?.type || "invalid",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
   ctx.handle("oauth/start", wrapOAuthRpc((params) => controller.oauthStart(params)));
   ctx.handle("oauth/status", (params) => controller.oauthStatus(params ?? {}));
   ctx.handle("oauth/cancel", (params) => controller.oauthCancel(params ?? {}));

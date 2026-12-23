@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [v2.10.1] - 2026-12-23
+
+### 问题修复
+- 修复网关托管模式下 `servers/probe` 与 `gateway/probe-upstream` 未限制探测超时，导致单个慢服务触发 CodexHost 10 秒 IPC 硬超时并强杀后端进程（`Backend exited (1)`）的问题。
+- `probeUpstreamTools` 支持显式 `timeoutMs` 预算（含并发复用 `probeInFlight` 场景、启动初始化与目录持久化等待）及 `deferSleep` 异步回收；后端 IPC 探测默认限制为 6.5 秒（最大 7 秒），避免 `sleepAfterProbe` 同步等待 `taskkill` 拖超宿主超时线。
+- `gatewayClient.probeUpstream` 与 `/admin/probe` 透传超时与 `deferSleep` 参数，守护进程模式保持一致。
+- 为 `servers/probe` 与 `gateway/probe-upstream` IPC 入口补充结构化错误返回，并在网关页同步检查 `res.ok === false`，避免真实错误被宿主屏蔽为 `Extension backend could not complete the call`。
+
 ## [v2.10.0] - 2026-12-23
 
 ### 新功能与会话可靠性

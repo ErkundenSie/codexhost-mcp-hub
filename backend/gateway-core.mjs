@@ -689,20 +689,20 @@ class StdioUpstreamWorker {
     });
   }
 
-  async ensureStarted() {
+  async ensureStarted(initTimeoutMs = DEFAULT_INIT_TIMEOUT_MS) {
     if (this.stopPromise) await this.stopPromise;
     if (this.retired) throw new Error("Upstream is no longer hosted");
     if (this.status === "running" && this.child && this.child.exitCode === null && this.child.signalCode === null) {
       return;
     }
     if (this.startPromise) return this.startPromise;
-    this.startPromise = this.#doStart().finally(() => {
+    this.startPromise = this.#doStart(initTimeoutMs).finally(() => {
       this.startPromise = null;
     });
     return this.startPromise;
   }
 
-  async #doStart() {
+  async #doStart(initTimeoutMs = DEFAULT_INIT_TIMEOUT_MS) {
     this.#clearIdleTimer();
     const tr = this.server?.transport;
     if (!tr || tr.type !== "stdio" || !tr.command) {
@@ -770,6 +770,10 @@ class StdioUpstreamWorker {
     });
 
     try {
+      const effectiveInitTimeout =
+        Number.isFinite(Number(initTimeoutMs)) && Number(initTimeoutMs) > 0
+          ? Math.max(100, Math.min(DEFAULT_INIT_TIMEOUT_MS, Math.round(Number(initTimeoutMs))))
+          : DEFAULT_INIT_TIMEOUT_MS;
       const initResult = await Promise.race([
         this.#sendRequestRaw(
           "initialize",
@@ -778,7 +782,7 @@ class StdioUpstreamWorker {
             capabilities: {},
             clientInfo: { name: "mcp-sync-hub-gateway", version: GATEWAY_VERSION },
           },
-          DEFAULT_INIT_TIMEOUT_MS,
+          effectiveInitTimeout,
         ),
         spawnFailure,
       ]);
@@ -804,14 +808,14 @@ class StdioUpstreamWorker {
     }
   }
 
-  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null } = {}) {
+  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, initTimeoutMs = DEFAULT_INIT_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null } = {}) {
     if (signal?.aborted) throw requestCancelledError();
     const generation = this.generation;
     this.#clearIdleTimer();
     this.inFlight++;
     if (countCall) this.callCount++;
     try {
-      await waitWithSignal(this.ensureStarted(), signal);
+      await waitWithSignal(this.ensureStarted(initTimeoutMs), signal);
       if (this.generation !== generation) throw new Error("Upstream request interrupted");
       beforeDispatch?.();
       this.lastActivityAt = Date.now();
@@ -1908,78 +1912,128 @@ export class LocalMcpGateway {
     ]);
   }
 
-  async probeUpstreamTools(serverId, { force = false, sleepAfterProbe = false } = {}) {
-    await this.ensureCatalogLoaded();
-    const worker = this.workers.get(serverId);
-    if (!worker) throw new Error("Server is not hosted by the local gateway");
+  async probeUpstreamTools(serverId, { force = false, sleepAfterProbe = false, timeoutMs = null, deferSleep = false } = {}) {
+    const rawTimeout = Number(timeoutMs);
+    const hasExplicitTimeout = timeoutMs !== null && timeoutMs !== undefined && Number.isFinite(rawTimeout) && rawTimeout > 0;
+    const probeBudgetMs = hasExplicitTimeout
+      ? Math.max(100, Math.min(25_000, Math.round(rawTimeout)))
+      : 25_000;
+    const deadline = Date.now() + probeBudgetMs;
+    const timeoutController = hasExplicitTimeout ? new AbortController() : null;
+    const timeoutSignal = timeoutController?.signal ?? null;
+    const timeoutTimer = timeoutController
+      ? setTimeout(() => {
+        timeoutController.abort(new Error(`Upstream tool discovery timed out after ${probeBudgetMs}ms`));
+      }, probeBudgetMs)
+      : null;
+    timeoutTimer?.unref?.();
+    const toTimeoutError = (err) => {
+      if (timeoutSignal?.aborted) {
+        return new Error(`Upstream tool discovery timed out after ${probeBudgetMs}ms`);
+      }
+      return err;
+    };
 
-    const sig = transportSignature(worker.server.transport);
-    const cached = this.catalog[serverId];
-    if (!force && cached && cached.transportSig === sig && Array.isArray(cached.tools)) {
-      return cached;
-    }
+    try {
+      if (timeoutSignal) {
+        await waitWithSignal(this.ensureCatalogLoaded(), timeoutSignal);
+      } else {
+        await this.ensureCatalogLoaded();
+      }
+      const worker = this.workers.get(serverId);
+      if (!worker) throw new Error("Server is not hosted by the local gateway");
 
-    const pending = this.probeInFlight.get(serverId);
-    if (pending?.sig === sig && pending.worker === worker) {
-      return pending.promise;
-    }
+      const sig = transportSignature(worker.server.transport);
+      const cached = this.catalog[serverId];
+      if (!force && cached && cached.transportSig === sig && Array.isArray(cached.tools)) {
+        return cached;
+      }
 
-    const promise = (async () => {
-      const wasActive = worker.status === "running" || worker.status === "starting" || worker.inFlight > 0;
-      const callsBeforeProbe = worker.callCount;
-      const allTools = [];
-      const deadline = Date.now() + 25_000;
-      let cursor = undefined;
-      try {
-        for (let page = 0; page < 10; page++) {
-          if (Date.now() >= deadline) throw new Error("Upstream tool discovery timed out");
-          const res = await worker.request(
-            "tools/list",
-            cursor ? { cursor } : {},
-            { timeoutMs: Math.min(DEFAULT_INIT_TIMEOUT_MS, deadline - Date.now()), countCall: false },
-          );
-          const batch = Array.isArray(res?.tools) ? res.tools : [];
-          for (const tool of batch) {
-            if (tool && typeof tool.name === "string" && tool.name.trim()) {
-              allTools.push(tool);
+      const pending = this.probeInFlight.get(serverId);
+      if (pending?.sig === sig && pending.worker === worker) {
+        return timeoutSignal ? await waitWithSignal(pending.promise, timeoutSignal) : await pending.promise;
+      }
+
+      const promise = (async () => {
+        const wasActive = worker.status === "running" || worker.status === "starting" || worker.inFlight > 0;
+        const callsBeforeProbe = worker.callCount;
+        const allTools = [];
+        let cursor = undefined;
+        try {
+          for (let page = 0; page < 10; page++) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0 || timeoutSignal?.aborted) {
+              throw new Error(
+                hasExplicitTimeout
+                  ? `Upstream tool discovery timed out after ${probeBudgetMs}ms`
+                  : "Upstream tool discovery timed out",
+              );
             }
+            const reqTimeoutMs = Math.min(DEFAULT_INIT_TIMEOUT_MS, remainingMs);
+            const res = await worker.request(
+              "tools/list",
+              cursor ? { cursor } : {},
+              {
+                timeoutMs: reqTimeoutMs,
+                initTimeoutMs: reqTimeoutMs,
+                countCall: false,
+                signal: timeoutSignal,
+              },
+            );
+            const batch = Array.isArray(res?.tools) ? res.tools : [];
+            for (const tool of batch) {
+              if (tool && typeof tool.name === "string" && tool.name.trim()) {
+                allTools.push(tool);
+              }
+            }
+            cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined;
+            if (!cursor) break;
           }
-          cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined;
-          if (!cursor) break;
+          if (cursor) throw new Error("Upstream tool catalog exceeds the page limit");
+        } catch (err) {
+          throw toTimeoutError(err);
+        } finally {
+          // A failed discovery must also release a live worker started just for probing.
+          // Never overwrite a startup error state or interrupt an active process/new transport.
+          if (sleepAfterProbe && !wasActive && worker.child && worker.inFlight === 0 &&
+              worker.callCount === callsBeforeProbe && worker.transportSig === sig) {
+            const sleepPromise = worker.sleep().catch(() => {});
+            if (!deferSleep) await sleepPromise;
+          }
         }
-        if (cursor) throw new Error("Upstream tool catalog exceeds the page limit");
-      } finally {
-        // A failed discovery must also release a live worker started just for probing.
-        // Never overwrite a startup error state or interrupt an active process/new transport.
-        if (sleepAfterProbe && !wasActive && worker.child && worker.inFlight === 0 &&
-            worker.callCount === callsBeforeProbe && worker.transportSig === sig) {
-          await worker.sleep();
+
+        const prevTools = Array.isArray(this.catalog[serverId]?.tools) ? this.catalog[serverId].tools : null;
+        const entry = {
+          transportSig: sig,
+          tools: allTools,
+          probedAt: new Date().toISOString(),
+        };
+        if (this.disposed || !this.listening || this.workers.get(serverId) !== worker || worker.transportSig !== sig) {
+          throw new Error("Upstream configuration changed during probe");
         }
-      }
+        if (!this.hostedServers.some((s) => s.id === serverId)) return entry;
+        this.catalog = { ...this.catalog, [serverId]: entry };
+        if (timeoutSignal) {
+          await waitWithSignal(this.#persistCatalog(), timeoutSignal);
+        } else {
+          await this.#persistCatalog();
+        }
+        if (prevTools && !isDeepStrictEqual(prevTools, allTools)) {
+          this.#notifyToolsListChanged();
+        }
+        this.onChange?.();
+        return entry;
+      })().finally(() => {
+        if (this.probeInFlight.get(serverId)?.promise === promise) this.probeInFlight.delete(serverId);
+      });
 
-      const prevTools = Array.isArray(this.catalog[serverId]?.tools) ? this.catalog[serverId].tools : null;
-      const entry = {
-        transportSig: sig,
-        tools: allTools,
-        probedAt: new Date().toISOString(),
-      };
-      if (this.disposed || !this.listening || this.workers.get(serverId) !== worker || worker.transportSig !== sig) {
-        throw new Error("Upstream configuration changed during probe");
-      }
-      if (!this.hostedServers.some((s) => s.id === serverId)) return entry;
-      this.catalog = { ...this.catalog, [serverId]: entry };
-      await this.#persistCatalog();
-      if (prevTools && !isDeepStrictEqual(prevTools, allTools)) {
-        this.#notifyToolsListChanged();
-      }
-      this.onChange?.();
-      return entry;
-    })().finally(() => {
-      if (this.probeInFlight.get(serverId)?.promise === promise) this.probeInFlight.delete(serverId);
-    });
-
-    this.probeInFlight.set(serverId, { sig, worker, promise });
-    return promise;
+      this.probeInFlight.set(serverId, { sig, worker, promise });
+      return await promise;
+    } catch (err) {
+      throw toTimeoutError(err);
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+    }
   }
 
   async getRuntimeSnapshot({ includeMemory = false } = {}) {
@@ -3628,6 +3682,8 @@ export class LocalMcpGateway {
         const entry = await this.probeUpstreamTools(body.serverId, {
           force: body.force !== false,
           sleepAfterProbe: body.sleepAfterProbe !== false,
+          timeoutMs: body.timeoutMs,
+          deferSleep: Boolean(body.deferSleep),
         });
         return sendJson(200, {
           ok: true,

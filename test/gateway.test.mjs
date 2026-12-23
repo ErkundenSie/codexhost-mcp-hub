@@ -10,7 +10,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHubController as createRealHubController } from "../backend/index.mjs";
+import { activate as activateHub, createHubController as createRealHubController } from "../backend/index.mjs";
 import { buildDaemonLaunchCommand, resolveDaemonScriptPath } from "../backend/gateway-client.mjs";
 import { generateGatewayToken, LocalMcpGateway } from "../backend/gateway-core.mjs";
 import { compressTextPayload, compressToolCallResult, compressToolCallResultWithSpill } from "../backend/gateway-output.mjs";
@@ -2888,4 +2888,133 @@ test("Signed MCP sessions self-heal across gateway restarts and hot reloads whil
     if (gw2) await gw2.dispose();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("probeUpstreamTools bounds slow probes below IPC timeout, defers sleep, and handles in-flight join timeout", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-probe-timeout-"));
+  let releaseList;
+  let serverDelayMs = 1500;
+  const httpServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const msg = JSON.parse(body || "{}");
+      res.setHeader("Content-Type", "application/json");
+      if (msg.method === "initialize") {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }));
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202).end();
+        return;
+      }
+      if (msg.method === "tools/list") {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "slow_tool", inputSchema: { type: "object" } }] } }));
+          }
+        }, serverDelayMs);
+        releaseList = () => { clearTimeout(timer); if (!res.writableEnded) res.end(); };
+        req.on("close", () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
+  const slowPort = httpServer.address().port;
+
+  const fastStdioScript = path.join(dir, "fast-stdio.mjs");
+  await writeFile(fastStdioScript, `
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }) + "\\n");
+        } else if (msg.method === "tools/list") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping_tool", inputSchema: { type: "object" } }] } }) + "\\n");
+        }
+      }
+    });
+  `, "utf8");
+
+  const gw = new LocalMcpGateway({ home: dir });
+  const gwPort = await getFreePort();
+  const slowServer = {
+    id: "srv-slow",
+    name: "slow-http",
+    enabled: true,
+    transport: { type: "http", url: `http://127.0.0.1:${slowPort}/mcp` },
+  };
+  const stdioServer = {
+    id: "srv-fast-stdio",
+    name: "fast-stdio",
+    enabled: true,
+    transport: { type: "stdio", command: process.execPath, args: [fastStdioScript], env: {} },
+  };
+  t.after(async () => {
+    releaseList?.();
+    await gw.dispose();
+    httpServer.closeAllConnections?.();
+    await new Promise((r) => httpServer.close(r));
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  await gw.reconcile({
+    gatewayConfig: { enabled: true, port: gwPort, token: generateGatewayToken(), routingMode: "per-server", hostedServerIds: [slowServer.id, stdioServer.id] },
+    servers: [slowServer, stdioServer],
+  });
+
+  // 1. Bounded probeUpstreamTools times out promptly instead of waiting 25s
+  const t0 = Date.now();
+  await assert.rejects(
+    gw.probeUpstreamTools(slowServer.id, { force: true, sleepAfterProbe: true, timeoutMs: 250, deferSleep: true }),
+    /timed out after 250ms/i,
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 1000, `Expected bounded timeout < 1000ms, got ${elapsed}ms`);
+
+  // 2. Joining an already in-flight slow probe with a shorter timeout still returns promptly
+  const longProbe = gw.probeUpstreamTools(slowServer.id, { force: true, sleepAfterProbe: false, timeoutMs: 3000 });
+  const tJoin = Date.now();
+  await assert.rejects(
+    gw.probeUpstreamTools(slowServer.id, { force: true, sleepAfterProbe: true, timeoutMs: 180, deferSleep: true }),
+    /timed out after 180ms/i,
+  );
+  assert.ok(Date.now() - tJoin < 900, "Joined probe must honor its own tighter timeout");
+  releaseList?.();
+  await longProbe.catch(() => {});
+
+  // 3. deferSleep immediately transitions stdio worker to sleeping without blocking on process teardown
+  const stdioEntry = await gw.probeUpstreamTools(stdioServer.id, {
+    force: true,
+    sleepAfterProbe: true,
+    timeoutMs: 3000,
+    deferSleep: true,
+  });
+  assert.equal(stdioEntry.tools.length, 1);
+  assert.equal(gw.workers.get(stdioServer.id).status, "sleeping");
+  assert.equal(gw.workers.get(stdioServer.id).child, null);
+
+  // 4. Backend IPC handlers return structured { ok: false, error } instead of throwing
+  const handlers = new Map();
+  const dispose = await activateHub({
+    dataDir: path.join(dir, "ext-data"),
+    readSettings: async () => ({ enableLocalGateway: false, enableAutoSync: false, enableBuiltinOAuth: false }),
+    handle: (name, fn) => { handlers.set(name, fn); },
+  });
+  t.after(async () => { await dispose?.(); });
+  const missingProbe = await handlers.get("servers/probe")({ id: "non-existent" });
+  assert.equal(missingProbe.ok, false);
+  assert.match(missingProbe.error, /Server not found/i);
+  const disabledGwProbe = await handlers.get("gateway/probe-upstream")({ id: "non-existent" });
+  assert.equal(disabledGwProbe.ok, false);
+  assert.match(disabledGwProbe.error, /disabled/i);
 });
