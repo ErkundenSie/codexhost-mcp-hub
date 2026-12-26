@@ -357,11 +357,15 @@ test("HTTP client disconnect cancels the Code runner and its upstream wait", asy
 });
 
 test("Unawaited Code calls are reported as incomplete and cannot dispatch after the runner finishes", async (t) => {
-  const h = await fixture(t);
+  const gate = deferred();
+  const h = await fixture(t, { initialize: () => gate.promise });
+  t.after(() => gate.resolve());
   const result = await h.execute(`void mcp.one.write({}); return 42;`);
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent.execution.status, "incomplete");
   assert.match(result.content.map((block) => block.text).join("\n"), /unawaited/);
+  gate.resolve();
+  await h.gateway.workers.get("one").initPromise?.catch(() => {});
   await waitFor(() => h.gateway.workers.get("one").inFlight === 0);
   assert.deepEqual(h.tools, []);
 });
