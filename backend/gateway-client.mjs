@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildDaemonLaunchCommand as formatDaemonLaunchCommand } from "../shared/gateway-command.mjs";
 import { expandVscodeUserHome, gatewaySlugForServer, isGatewayHostableServer, transportSignature } from "../shared/models.mjs";
+import { summarizeGatewayStats } from "./gateway-stats.mjs";
 
 const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -177,8 +178,9 @@ async function fetchJson(url, { method = "GET", token = "", body = undefined, ti
 }
 
 export class GatewayDaemonClient {
-  constructor({ loadCatalog } = {}) {
+  constructor({ loadCatalog, loadStats = null } = {}) {
     this.loadCatalog = loadCatalog || (async () => ({}));
+    this.loadStats = typeof loadStats === "function" ? loadStats : null;
   }
 
   getBaseUrl(cfg) {
@@ -216,6 +218,14 @@ export class GatewayDaemonClient {
       catalog = (await this.loadCatalog()) || {};
     } catch {
       catalog = {};
+    }
+    let statsSummary = summarizeGatewayStats(null);
+    if (this.loadStats) {
+      try {
+        statsSummary = summarizeGatewayStats(await this.loadStats());
+      } catch {
+        statsSummary = summarizeGatewayStats(null);
+      }
     }
     const hostedSet = new Set(cfg?.hostedServerIds ?? []);
     const upstreams = (servers ?? [])
@@ -278,11 +288,12 @@ export class GatewayDaemonClient {
       hostedCount: upstreams.length,
       hostedStdioCount,
       hostedRemoteCount,
-      codeSavedCharsTotal: 0,
-      upstreamCharsTotal: 0,
-      savedCharsTotal: 0,
-      compressedCallCount: 0,
-      codeExecutionsCount: 0,
+      codeSavedCharsTotal: statsSummary.all.codeSavedChars,
+      upstreamCharsTotal: statsSummary.all.upstreamChars,
+      savedCharsTotal: statsSummary.all.savedChars,
+      compressedCallCount: statsSummary.all.compressedCallCount,
+      codeExecutionsCount: statsSummary.all.codeExecutionsCount,
+      stats: statsSummary,
       gatewayMemoryBytes: 0,
       upstreamsMemoryBytes: 0,
       upstreams,
@@ -325,6 +336,17 @@ export class GatewayDaemonClient {
     const res = await this.#requestDaemon(cfg, "sleep-all", {
       method: "POST",
       timeoutMs: 10_000,
+    });
+    if (!res.ok) {
+      throw new Error(res.json?.error || "Gateway daemon is not running");
+    }
+    return res.json;
+  }
+
+  async resetStats(cfg) {
+    const res = await this.#requestDaemon(cfg, "reset-stats", {
+      method: "POST",
+      timeoutMs: 5_000,
     });
     if (!res.ok) {
       throw new Error(res.json?.error || "Gateway daemon is not running");

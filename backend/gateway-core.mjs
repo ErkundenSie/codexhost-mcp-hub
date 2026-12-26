@@ -34,6 +34,15 @@ import {
 } from "../shared/models.mjs";
 import { validateMcpContentBlock } from "./code-mode-runner.mjs";
 import { compressToolCallResultWithSpill, readOverflowOutput } from "./gateway-output.mjs";
+import {
+  addStatsBucket,
+  createEmptyGatewayStats,
+  createEmptyStatsBucket,
+  isStatsBucketEmpty,
+  normalizeGatewayStats,
+  recordGatewayStats,
+  summarizeGatewayStats,
+} from "./gateway-stats.mjs";
 
 const execFileAsync = promisify(execFile);
 const CODE_MODE_RUNNER_PATH = fileURLToPath(new URL("./code-mode-runner.mjs", import.meta.url));
@@ -673,11 +682,12 @@ async function measureProcessTreeMemory(rootPids) {
 }
 
 class StdioUpstreamWorker {
-  constructor({ server, home, getIdleSleepSeconds, onStateChange }) {
+  constructor({ server, home, getIdleSleepSeconds, onStateChange, onCallCounted }) {
     this.server = server;
     this.home = home;
     this.getIdleSleepSeconds = getIdleSleepSeconds;
     this.onStateChange = onStateChange;
+    this.onCallCounted = onCallCounted || null;
     this.child = null;
     this.status = "sleeping";
     this.startPromise = null;
@@ -975,7 +985,10 @@ class StdioUpstreamWorker {
     const generation = this.generation;
     this.#clearIdleTimer();
     this.inFlight++;
-    if (countCall) this.callCount++;
+    if (countCall) {
+      this.callCount++;
+      this.onCallCounted?.();
+    }
     try {
       await waitWithSignal(this.ensureStarted(initTimeoutMs), signal);
       if (this.generation !== generation) throw new Error("Upstream request interrupted");
@@ -1140,11 +1153,12 @@ async function readBoundedResponseText(resp, maxBytes = MAX_HTTP_UPSTREAM_BYTES)
  * Spawns zero child processes and consumes 0 MB of local worker memory.
  */
 class HttpUpstreamWorker {
-  constructor({ server, home, resolveAuthHeaders, onStateChange }) {
+  constructor({ server, home, resolveAuthHeaders, onStateChange, onCallCounted }) {
     this.server = server;
     this.home = home;
     this.resolveAuthHeaders = resolveAuthHeaders || null;
     this.onStateChange = onStateChange;
+    this.onCallCounted = onCallCounted || null;
     this.isRemoteProxy = true;
     this.child = null;
     this.status = "ready";
@@ -1564,7 +1578,10 @@ class HttpUpstreamWorker {
     if (!url) throw new Error(`Upstream "${this.server?.name || "unknown"}" is missing URL`);
     if (signal?.aborted) throw requestCancelledError();
     this.inFlight++;
-    if (countCall) this.callCount++;
+    if (countCall) {
+      this.callCount++;
+      this.onCallCounted?.();
+    }
     try {
       let result;
       if (this.server.transport.type === "sse") {
@@ -1629,6 +1646,10 @@ export class LocalMcpGateway {
     home = os.homedir(),
     loadCatalog,
     saveCatalog,
+    loadStats = null,
+    saveStats = null,
+    statsFlushDelayMs = 5000,
+    statsNow = () => new Date(),
     resolveAuthHeaders,
     overflowDir = "",
     onReloadRequest,
@@ -1641,6 +1662,11 @@ export class LocalMcpGateway {
     this.home = home;
     this.loadCatalog = loadCatalog || (async () => ({}));
     this.saveCatalog = saveCatalog || (async () => {});
+    this.loadStats = typeof loadStats === "function" ? loadStats : null;
+    this.saveStats = typeof saveStats === "function" ? saveStats : null;
+    this.statsFlushDelayMs =
+      Number.isFinite(statsFlushDelayMs) && statsFlushDelayMs >= 0 ? Math.round(statsFlushDelayMs) : 5000;
+    this.statsNow = typeof statsNow === "function" ? statsNow : () => new Date();
     this.resolveAuthHeaders = resolveAuthHeaders || null;
     this.overflowDir = typeof overflowDir === "string" ? overflowDir.trim() : "";
     this.onReloadRequest = onReloadRequest || null;
@@ -1698,8 +1724,127 @@ export class LocalMcpGateway {
     this.savedCharsTotal = 0;
     this.compressedCallCount = 0;
     this.codeExecutionsCount = 0;
+    this.stats = createEmptyGatewayStats();
+    this.statsLoaded = !this.loadStats;
+    this.statsLoad = null;
+    this.statsDirty = false;
+    this.statsFlushTimer = null;
+    this.statsWrites = Promise.resolve();
+    this.pendingStatsDelta = createEmptyStatsBucket();
     this.reconcileChain = Promise.resolve();
     this.disposed = false;
+  }
+
+  #syncStatMirrorFields() {
+    const totals = this.stats?.totals || createEmptyStatsBucket();
+    this.codeSavedCharsTotal = totals.codeSavedChars;
+    this.upstreamCharsTotal = totals.upstreamChars;
+    this.savedCharsTotal = totals.savedChars;
+    this.compressedCallCount = totals.compressedCallCount;
+    this.codeExecutionsCount = totals.codeExecutionsCount;
+  }
+
+  async ensureStatsLoaded() {
+    if (this.statsLoaded) return;
+    if (!this.loadStats) {
+      this.statsLoaded = true;
+      return;
+    }
+    this.statsLoad ??= (async () => {
+      const loaded = await Promise.resolve().then(() => this.loadStats()).catch(() => null);
+      const now = this.statsNow();
+      const nextStats = normalizeGatewayStats(loaded, now);
+      const hasPending = !isStatsBucketEmpty(this.pendingStatsDelta);
+      if (hasPending) {
+        recordGatewayStats(nextStats, this.pendingStatsDelta, now);
+        this.pendingStatsDelta = createEmptyStatsBucket();
+      }
+      this.stats = nextStats;
+      this.#syncStatMirrorFields();
+      this.statsLoaded = true;
+      if (hasPending && this.saveStats) {
+        this.statsDirty = true;
+        this.#scheduleStatsFlush();
+      }
+    })();
+    await this.statsLoad;
+  }
+
+  #scheduleStatsFlush() {
+    if (!this.saveStats || this.disposed) return;
+    if (this.statsFlushTimer) return;
+    if (this.statsFlushDelayMs <= 0) {
+      void this.flushStats();
+      return;
+    }
+    this.statsFlushTimer = setTimeout(() => {
+      this.statsFlushTimer = null;
+      void this.flushStats();
+    }, this.statsFlushDelayMs);
+    this.statsFlushTimer.unref?.();
+  }
+
+  #recordStats(delta) {
+    const now = this.statsNow();
+    if (!recordGatewayStats(this.stats, delta, now)) return;
+    if (!this.statsLoaded && this.loadStats) {
+      addStatsBucket(this.pendingStatsDelta, delta);
+    }
+    this.#syncStatMirrorFields();
+    if (this.saveStats) {
+      this.statsDirty = true;
+      this.#scheduleStatsFlush();
+    }
+  }
+
+  async flushStats() {
+    if (this.statsFlushTimer) {
+      clearTimeout(this.statsFlushTimer);
+      this.statsFlushTimer = null;
+    }
+    if (!this.saveStats) {
+      await this.statsWrites;
+      return;
+    }
+    if (!this.statsLoaded && this.loadStats) {
+      await this.ensureStatsLoaded();
+    }
+    while (this.statsDirty) {
+      const snapshot = structuredClone(this.stats);
+      this.statsDirty = false;
+      this.statsWrites = this.statsWrites.then(() => this.saveStats(snapshot)).catch(() => {});
+      await this.statsWrites;
+    }
+    await this.statsWrites;
+  }
+
+  async resetStats({ persist = true } = {}) {
+    if (this.statsFlushTimer) {
+      clearTimeout(this.statsFlushTimer);
+      this.statsFlushTimer = null;
+    }
+    if (this.statsLoad) {
+      await this.statsLoad.catch(() => {});
+    }
+    await this.statsWrites;
+    this.stats = createEmptyGatewayStats();
+    this.pendingStatsDelta = createEmptyStatsBucket();
+    this.statsDirty = false;
+    this.statsLoaded = persist || !this.loadStats;
+    this.statsLoad = null;
+    this.#syncStatMirrorFields();
+    for (const [id, worker] of this.workers.entries()) {
+      if (!this.probeInFlight.has(id)) {
+        worker.callCount = 0;
+      }
+    }
+    if (persist && this.saveStats) {
+      const snapshot = structuredClone(this.stats);
+      this.statsWrites = this.statsWrites.then(() => this.saveStats(snapshot)).catch(() => {});
+      await this.statsWrites;
+    }
+    this.onChange?.();
+    return summarizeGatewayStats(this.stats, this.statsNow());
   }
 
   async ensureCatalogLoaded() {
@@ -1811,12 +1956,14 @@ export class LocalMcpGateway {
                 home: this.home,
                 getIdleSleepSeconds: () => this.config.idleSleepSeconds,
                 onStateChange: () => this.onChange?.(),
+                onCallCounted: () => this.#recordStats({ callCount: 1 }),
               })
             : new HttpUpstreamWorker({
                 server: s,
                 home: this.home,
                 resolveAuthHeaders: this.resolveAuthHeaders,
                 onStateChange: () => this.onChange?.(),
+                onCallCounted: () => this.#recordStats({ callCount: 1 }),
               }),
         );
       }
@@ -1915,12 +2062,18 @@ export class LocalMcpGateway {
       await this.stopListening();
       await this.sleepAll();
       await this.catalogWrites;
+      await this.flushStats();
       this.catalogLoaded = false;
       this.catalogLoad = null;
+      if (this.loadStats) {
+        this.statsLoaded = false;
+        this.statsLoad = null;
+      }
       this.listenError = shouldListen ? "Gateway access token is missing" : null;
       return;
     }
     await this.ensureCatalogLoaded();
+    await this.ensureStatsLoaded();
     if (this.disposed) return;
 
     if (!this.listening) {
@@ -2082,6 +2235,7 @@ export class LocalMcpGateway {
     this.listening = false;
     this.boundPort = null;
     await this.#dropWarmRunner();
+    await this.flushStats();
     if (!srv) return;
     await new Promise((resolve) => {
       try {
@@ -2234,6 +2388,7 @@ export class LocalMcpGateway {
 
   async getRuntimeSnapshot({ includeMemory = false } = {}) {
     await this.ensureCatalogLoaded();
+    await this.ensureStatsLoaded();
     const runningPids = [];
     for (const w of this.workers.values()) {
       if (w.child?.pid && w.status === "running") runningPids.push(w.child.pid);
@@ -2283,6 +2438,7 @@ export class LocalMcpGateway {
     ).length;
     const hostedStdioCount = upstreams.filter((u) => !u.isRemote).length;
     const hostedRemoteCount = upstreams.filter((u) => u.isRemote).length;
+    const statsSummary = summarizeGatewayStats(this.stats, this.statsNow());
     return {
       listening: this.listening,
       daemonOnline: this.listening,
@@ -2296,11 +2452,12 @@ export class LocalMcpGateway {
       hostedCount: upstreams.length,
       hostedStdioCount,
       hostedRemoteCount,
-      codeSavedCharsTotal: this.codeSavedCharsTotal,
-      upstreamCharsTotal: this.upstreamCharsTotal,
-      savedCharsTotal: this.savedCharsTotal,
-      compressedCallCount: this.compressedCallCount,
-      codeExecutionsCount: this.codeExecutionsCount,
+      codeSavedCharsTotal: statsSummary.all.codeSavedChars,
+      upstreamCharsTotal: statsSummary.all.upstreamChars,
+      savedCharsTotal: statsSummary.all.savedChars,
+      compressedCallCount: statsSummary.all.compressedCallCount,
+      codeExecutionsCount: statsSummary.all.codeExecutionsCount,
+      stats: statsSummary,
       activeCodeExecutions: this.activeCodeRunners.size,
       lastCodeExecution: this.lastCodeExecution,
       gatewayMemoryBytes: process.memoryUsage().rss,
@@ -2407,8 +2564,7 @@ export class LocalMcpGateway {
       readerToolName,
     });
     if (out.compressed && out.savedChars > 0) {
-      this.savedCharsTotal += out.savedChars;
-      this.compressedCallCount += 1;
+      this.#recordStats({ savedChars: out.savedChars, compressedCallCount: 1 });
       this.onChange?.();
     }
     return out.result;
@@ -3209,7 +3365,7 @@ export class LocalMcpGateway {
       }
     }
 
-    this.codeExecutionsCount++;
+    this.#recordStats({ codeExecutionsCount: 1 });
     this.#clearWarmRunnerIdleTimer();
     const child = this.warmRunner || this.#spawnRunner();
     this.warmRunner = null;
@@ -3267,8 +3423,7 @@ export class LocalMcpGateway {
         const returnedChars = JSON.stringify(mcpResult).length;
         const codeSavedChars = status === "completed" && !diagnostics.outputTruncated && !diagnostics.logsTruncated
           ? Math.max(0, upstreamChars - returnedChars) : 0;
-        this.upstreamCharsTotal += upstreamChars;
-        this.codeSavedCharsTotal += codeSavedChars;
+        this.#recordStats({ upstreamChars, codeSavedChars });
         const execution = {
           upstreamChars, returnedChars, codeSavedChars,
           id: executionId,
@@ -4245,6 +4400,10 @@ export class LocalMcpGateway {
         await this.sleepAll();
         return sendJson(200, { ok: true, runtime: await this.getRuntimeSnapshot({ includeMemory: true }) });
       }
+      if (req.method === "POST" && pathname === "/admin/reset-stats") {
+        await this.resetStats();
+        return sendJson(200, { ok: true, runtime: await this.getRuntimeSnapshot({ includeMemory: false }) });
+      }
       if (req.method === "POST" && pathname === "/admin/sleep") {
         const body = JSON.parse((await this.#readBody(req)) || "{}");
         if (typeof body?.serverId !== "string" || !body.serverId) return sendJson(400, { error: "Missing serverId" });
@@ -4482,5 +4641,6 @@ export class LocalMcpGateway {
     ]);
     this.activeCodeRunners.clear();
     await this.catalogWrites;
+    await this.flushStats();
   }
 }

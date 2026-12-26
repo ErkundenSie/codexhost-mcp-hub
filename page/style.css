@@ -5312,6 +5312,15 @@
   display:flex;
   flex-direction:column;
   gap:4px;
+  min-width:0;
+  flex:1
+}
+.mh-gw-metric-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:4px 8px;
+  flex-wrap:wrap;
   min-width:0
 }
 .mh-gw-metric-label {
@@ -5322,6 +5331,62 @@
   font-weight:500;
   color:var(--mh-text-muted);
   line-height:1.2
+}
+.mh-gw-period-tabs {
+  display:inline-flex;
+  align-items:center;
+  padding:2px;
+  border-radius:6px;
+  background:var(--mh-hover);
+  border:1px solid var(--mh-border);
+  gap:1px;
+  flex-shrink:0
+}
+.mh-gw-period-btn {
+  height:18px;
+  padding:0 6px;
+  border:none;
+  border-radius:4px;
+  background:transparent;
+  color:var(--mh-text-muted);
+  font:inherit;
+  font-size:10.5px;
+  font-weight:500;
+  line-height:1;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  transition:background-color .14s ease,color .14s ease,box-shadow .14s ease
+}
+.mh-gw-period-btn:hover {
+  color:var(--mh-text)
+}
+.mh-gw-period-btn.is-active {
+  background:var(--mh-surface);
+  color:var(--mh-text);
+  font-weight:600;
+  box-shadow:0 1px 2px rgba(15,23,42,.08)
+}
+.mh-root.is-dark .mh-gw-period-btn.is-active {
+  box-shadow:0 1px 2px rgba(0,0,0,.32)
+}
+.mh-gw-stats-reset-row {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:8px 12px;
+  border-radius:8px;
+  border:1px solid var(--mh-border);
+  background:var(--mh-surface-subtle)
+}
+.mh-gw-stats-summary {
+  font-size:12px;
+  color:var(--mh-text-secondary);
+  line-height:1.4;
+  min-width:0;
+  flex:1
 }
 .mh-gw-metric-val-row {
   display:flex;

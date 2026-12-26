@@ -57,6 +57,8 @@ const gateway = new LocalMcpGateway({
   overflowDir: path.join(dataDir, "gateway-overflow"),
   loadCatalog: () => store.loadGatewayCatalog(),
   saveCatalog: (catalog) => store.saveGatewayCatalog(catalog),
+  loadStats: () => store.loadGatewayStats(),
+  saveStats: (stats) => store.saveGatewayStats(stats),
   resolveAuthHeaders: async (server) => {
     if (!server?.transport?.url || (server.transport.type !== "http" && server.transport.type !== "sse")) {
       return null;

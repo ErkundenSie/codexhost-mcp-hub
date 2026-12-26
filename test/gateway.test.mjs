@@ -1701,7 +1701,7 @@ test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, 
   assert.equal(node.querySelector('[data-keep-focus="gateway-filter-running"]').textContent, "运行中0", "No active stdio process means 运行中 0");
   assert.equal(node.querySelector('[data-keep-focus="gateway-filter-ready"]').textContent, "已就绪2", "Sleeping stdio and ready HTTP both count under 已就绪");
   assert.ok(text.includes("当前模式与入口"), "Mode & Endpoint metric renders");
-  assert.ok(text.includes("累计节省 Token"), "Saved Tokens metric renders");
+  assert.ok(text.includes("节省 Token"), "Saved Tokens metric renders");
   assert.ok(text.includes("复用与调用"), "AI Reuse & Calls metric renders");
   assert.ok(text.includes("进程与策略"), "Processes & Policy metric renders");
   assert.ok(text.includes("已压缩节省 ~24K 字符（~6K tokens）"), "Saved chars telemetry displays when > 0");
@@ -1711,7 +1711,7 @@ test("Gateway tab renders HTTP/SSE remote proxy rows, Code Mode coexist toggle, 
   assert.ok(splitText.includes("~8Ktokens"), "Total saved tokens sums Code Mode filter + compression");
   assert.ok(splitText.includes("过滤 ~2K · 压缩 ~6K"), "Saved metric splits Code filter and compression tokens");
   runtime.listening = false;
-  assert.ok(renderTab().textContent.includes("0tokens"), "Offline gateway reports 0 tokens saved");
+  assert.ok(renderTab().textContent.includes("~8Ktokens"), "Offline gateway preserves persisted saved token telemetry");
   Object.assign(runtime, { listening: true, upstreamCharsTotal: 0, codeSavedCharsTotal: 0 });
   assert.equal(node.querySelectorAll(".mh-gw-tr").length, 2);
 

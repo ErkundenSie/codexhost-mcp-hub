@@ -6,12 +6,14 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteText } from "./file-io.mjs";
+import { createEmptyGatewayStats, normalizeGatewayStats } from "./gateway-stats.mjs";
 import { isValidGatewayPort } from "../shared/models.mjs";
 import { BACKUPS_PER_CONFIG_FILE } from "../shared/backup-policy.mjs";
 
 const STATE_FILE = "hub-state.json";
 const AUTOSYNC_LOGS_FILE = "autosync-logs.json";
 const GATEWAY_CATALOG_FILE = "gateway-catalog.json";
+const GATEWAY_STATS_FILE = "gateway-stats.json";
 const BACKUPS_DIR = "backups";
 
 export const DEFAULT_GATEWAY_PORT = 18766;
@@ -204,8 +206,25 @@ export class HubStore {
     this.statePath = path.join(dataDir, STATE_FILE);
     this.autoSyncLogsPath = path.join(dataDir, AUTOSYNC_LOGS_FILE);
     this.gatewayCatalogPath = path.join(dataDir, GATEWAY_CATALOG_FILE);
+    this.gatewayStatsPath = path.join(dataDir, GATEWAY_STATS_FILE);
     this.backupsDir = path.join(dataDir, BACKUPS_DIR);
     this.lastBackupTime = 0;
+  }
+
+  async loadGatewayStats() {
+    try {
+      const text = await readFile(this.gatewayStatsPath, "utf8");
+      const parsed = JSON.parse(text);
+      return normalizeGatewayStats(parsed);
+    } catch {
+      return createEmptyGatewayStats();
+    }
+  }
+
+  async saveGatewayStats(stats) {
+    const safe = normalizeGatewayStats(stats);
+    await atomicWriteText(this.gatewayStatsPath, JSON.stringify(safe, null, 2) + "\n", { mode: 0o600 });
+    return safe;
   }
 
   async loadGatewayCatalog() {

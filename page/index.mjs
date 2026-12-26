@@ -124,6 +124,7 @@ export async function mount(root, api) {
       } else if (state.gatewayConfigOpen && !state.gatewayConfigBusy && !state.gatewayBusy) {
         state.gatewayConfigOpen = false;
         state.gatewayConfirmRotate = false;
+        state.gatewayConfirmResetStats = false;
         state.gatewayShowScriptInput = false;
         state.gatewayScriptComposing = false;
         state.gatewayDrawerDraft = null;
@@ -1056,6 +1057,7 @@ export async function mount(root, api) {
                   state.projectDirComposing = false;
                   state.gatewayConfigOpen = false;
                   state.gatewayConfirmRotate = false;
+                  state.gatewayConfirmResetStats = false;
                   state.gatewayShowScriptInput = false;
                   state.gatewayScriptComposing = false;
                   state.gatewayDrawerDraft = null;

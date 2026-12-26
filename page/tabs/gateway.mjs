@@ -235,6 +235,7 @@ export function renderGatewayTab(ctx) {
     state.gatewayToolsComposing = false;
     state.gatewayConfigOpen = true;
     state.gatewayConfirmRotate = false;
+    state.gatewayConfirmResetStats = false;
     state.gatewayShowScriptInput = false;
     state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = {
@@ -259,6 +260,7 @@ export function renderGatewayTab(ctx) {
     if (state.openDropdownId === "gateway-desc-budget") state.openDropdownId = null;
     state.gatewayConfigOpen = false;
     state.gatewayConfirmRotate = false;
+    state.gatewayConfirmResetStats = false;
     state.gatewayShowScriptInput = false;
     state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = null;
@@ -268,6 +270,7 @@ export function renderGatewayTab(ctx) {
   function openToolsDrawer(serverId) {
     state.gatewayConfigOpen = false;
     state.gatewayConfirmRotate = false;
+    state.gatewayConfirmResetStats = false;
     state.gatewayScriptComposing = false;
     state.gatewayDrawerDraft = null;
     state.gatewayToolsServerId = serverId;
@@ -301,6 +304,7 @@ export function renderGatewayTab(ctx) {
             if (closeDrawerOnSuccess) {
               state.gatewayConfigOpen = false;
               state.gatewayConfirmRotate = false;
+              state.gatewayConfirmResetStats = false;
               state.gatewayShowScriptInput = false;
               state.gatewayScriptComposing = false;
               state.gatewayDrawerDraft = null;
@@ -344,6 +348,23 @@ export function renderGatewayTab(ctx) {
     }
   }
 
+  async function resetStats() {
+    if (state.gatewayConfigBusy || state.gatewayBusy) return;
+    state.gatewayConfirmResetStats = false;
+    state.gatewayBusy = true;
+    render();
+    try {
+      const res = await api.backend.invoke("gateway/reset-stats");
+      if (res?.overview) acceptOverview(state, res.overview);
+      showToast(t("gatewayToastStatsReset"));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.gatewayBusy = false;
+      render();
+    }
+  }
+
   async function sleepAll() {
     if (state.gatewayConfigBusy || state.gatewayBusy || state.gatewayBusyIds?.size) return;
     state.gatewayBusy = true;
@@ -352,6 +373,23 @@ export function renderGatewayTab(ctx) {
       const res = await api.backend.invoke("gateway/sleep-all");
       if (res?.overview) acceptOverview(state, res.overview);
       showToast(t("gatewayToastSleptAll"));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.gatewayBusy = false;
+      render();
+    }
+  }
+
+  async function resetStats() {
+    if (state.gatewayConfigBusy || state.gatewayBusy) return;
+    state.gatewayConfirmResetStats = false;
+    state.gatewayBusy = true;
+    render();
+    try {
+      const res = await api.backend.invoke("gateway/reset-stats");
+      if (res?.overview) acceptOverview(state, res.overview);
+      showToast(t("gatewayToastStatsReset"));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -418,6 +456,23 @@ export function renderGatewayTab(ctx) {
         t(nextOverview.gatewayApply?.errorCount ? "gatewayAutoApplyPartial" : "gatewayToastTokenRotated"),
         Boolean(nextOverview.gatewayApply?.errorCount),
       );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.gatewayBusy = false;
+      render();
+    }
+  }
+
+  async function resetStats() {
+    if (state.gatewayConfigBusy || state.gatewayBusy) return;
+    state.gatewayConfirmResetStats = false;
+    state.gatewayBusy = true;
+    render();
+    try {
+      const res = await api.backend.invoke("gateway/reset-stats");
+      if (res?.overview) acceptOverview(state, res.overview);
+      showToast(t("gatewayToastStatsReset"));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -615,16 +670,72 @@ export function renderGatewayTab(ctx) {
   const addrCopyValue = routingMode === "code" ? codeUrl : routingMode === "unified" ? unifiedUrl : `http://127.0.0.1:${port}`;
   const addrCopied = state.gatewayCopiedId === "__addr__";
 
-  // Metric 2: Saved Tokens (Layer 1 Code Mode filter + Layer 2 output compression)
-  const codeUpstreamChars = isLive ? (Number(runtime.upstreamCharsTotal ?? 0) || 0) : 0;
-  const codeSavedChars = isLive ? (Number(runtime.codeSavedCharsTotal ?? 0) || 0) : 0;
-  const compressedSavedChars = isLive ? (Number(runtime.savedCharsTotal ?? 0) || 0) : 0;
+  // Metric 2: Saved Tokens (Layer 1 Code Mode filter + Layer 2 output compression; persisted across restarts)
+  const statsPeriod =
+    state.gatewayStatsPeriod === "7d" || state.gatewayStatsPeriod === "all"
+      ? state.gatewayStatsPeriod
+      : "30d";
+  const persistedStats = runtime.stats && typeof runtime.stats === "object" ? runtime.stats : null;
+  const activeStatsBucket = persistedStats
+    ? (statsPeriod === "7d"
+        ? persistedStats.last7d
+        : statsPeriod === "all"
+          ? persistedStats.all
+          : persistedStats.last30d)
+    : null;
+  const charsToTokens = (chars) => {
+    const n = Number(chars) || 0;
+    return n > 0 ? Math.max(1, Math.round(n / 4)) : 0;
+  };
+  const formatBucketTokensText = (bucket) => {
+    const totalChars = (Number(bucket?.codeSavedChars) || 0) + (Number(bucket?.savedChars) || 0);
+    const tokens = charsToTokens(totalChars);
+    return tokens > 0 ? `~${formatCompactChars(tokens)}` : "0";
+  };
+
+  const codeUpstreamChars = activeStatsBucket
+    ? (Number(activeStatsBucket.upstreamChars ?? 0) || 0)
+    : (Number(runtime.upstreamCharsTotal ?? 0) || 0);
+  const codeSavedChars = activeStatsBucket
+    ? (Number(activeStatsBucket.codeSavedChars ?? 0) || 0)
+    : (Number(runtime.codeSavedCharsTotal ?? 0) || 0);
+  const compressedSavedChars = activeStatsBucket
+    ? (Number(activeStatsBucket.savedChars ?? 0) || 0)
+    : (Number(runtime.savedCharsTotal ?? 0) || 0);
   const totalSavedChars = codeSavedChars + compressedSavedChars;
-  const codeSavedTokens = codeSavedChars > 0 ? Math.max(1, Math.round(codeSavedChars / 4)) : 0;
-  const compressedSavedTokens = compressedSavedChars > 0 ? Math.max(1, Math.round(compressedSavedChars / 4)) : 0;
-  const totalSavedTokens = totalSavedChars > 0 ? Math.max(1, Math.round(totalSavedChars / 4)) : 0;
+  const codeSavedTokens = charsToTokens(codeSavedChars);
+  const compressedSavedTokens = charsToTokens(compressedSavedChars);
+  const totalSavedTokens = charsToTokens(totalSavedChars);
   const codeSavedPct = codeUpstreamChars > 0 ? Math.min(100, Math.round((codeSavedChars / codeUpstreamChars) * 100)) : 0;
   const savedNumText = totalSavedTokens > 0 ? `~${formatCompactChars(totalSavedTokens)}` : "0";
+  const savedTooltipText = persistedStats
+    ? [
+        t("gatewayMetricSavedTooltip"),
+        "",
+        t("gatewayStatsTooltipToday", {
+          tokens: formatBucketTokensText(persistedStats.today),
+          calls: formatThousands(persistedStats.today?.callCount ?? 0),
+        }),
+        t("gatewayStatsTooltip7d", {
+          tokens: formatBucketTokensText(persistedStats.last7d),
+          calls: formatThousands(persistedStats.last7d?.callCount ?? 0),
+        }),
+        t("gatewayStatsTooltip30d", {
+          tokens: formatBucketTokensText(persistedStats.last30d),
+          calls: formatThousands(persistedStats.last30d?.callCount ?? 0),
+        }),
+        persistedStats.since
+          ? t("gatewayStatsTooltipAllSince", {
+              tokens: formatBucketTokensText(persistedStats.all),
+              calls: formatThousands(persistedStats.all?.callCount ?? 0),
+              since: persistedStats.since,
+            })
+          : t("gatewayStatsTooltipAll", {
+              tokens: formatBucketTokensText(persistedStats.all),
+              calls: formatThousands(persistedStats.all?.callCount ?? 0),
+            }),
+      ].join("\n")
+    : t("gatewayMetricSavedTooltip");
   let savedSubText;
   const showCompressHintLink = totalSavedTokens === 0 && (Number(gw.outputMaxChars) || 0) === 0;
   if (codeSavedTokens > 0 && compressedSavedTokens > 0) {
@@ -659,18 +770,23 @@ export function renderGatewayTab(ctx) {
           hostedActiveServers.some((s) => s.targetStatuses?.[tg.id] === "synced" || (s.targets ?? []).includes(tg.id)),
         ).length
       : 0;
-  const totalCallCount = isLive
-    ? (runtime.upstreams ?? []).reduce((sum, u) => sum + (Number(u?.callCount) || 0), 0)
-    : 0;
+  const totalCallCount = activeStatsBucket
+    ? (Number(activeStatsBucket.callCount) || 0)
+    : (runtime.upstreams ?? []).reduce((sum, u) => sum + (Number(u?.callCount) || 0), 0);
   const totalCachedTools = hostableServers.reduce((sum, s) => {
     if (!hostedSet.has(s.id) || !s.enabled) return sum;
     const count = runtimeById.get(s.id)?.cachedToolCount;
     return sum + (typeof count === "number" && count > 0 ? count : 0);
   }, 0);
   const reuseMainText = t("gatewayMetricReuseVal", { count: connectedAiCount });
-  const reuseSubText = totalCachedTools > 0
-    ? t("gatewayMetricReuseSubTools", { calls: totalCallCount, tools: totalCachedTools })
-    : t("gatewayMetricReuseSub", { calls: totalCallCount });
+  const reusePeriodLabel = statsPeriod === "7d" ? t("gatewayStatsPeriod7dLong") : t("gatewayStatsPeriod30dLong");
+  const reuseSubText = statsPeriod === "all" || !persistedStats
+    ? (totalCachedTools > 0
+        ? t("gatewayMetricReuseSubTools", { calls: totalCallCount, tools: totalCachedTools })
+        : t("gatewayMetricReuseSub", { calls: totalCallCount }))
+    : (totalCachedTools > 0
+        ? t("gatewayMetricReuseSubToolsPeriod", { period: reusePeriodLabel, calls: totalCallCount, tools: totalCachedTools })
+        : t("gatewayMetricReuseSubPeriod", { period: reusePeriodLabel, calls: totalCallCount }));
 
   // Metric 4: Processes, Memory & Policy
   const memText = formatMb(isLive ? (runtime.upstreamsMemoryBytes ?? 0) : 0);
@@ -768,12 +884,39 @@ export function renderGatewayTab(ctx) {
           [icon(addrCopied ? "check" : "copy", 12)],
         ),
       ]),
-      el("div", { className: "mh-gw-metric" }, [
+      el("div", { className: "mh-gw-metric mh-gw-metric-saved" }, [
         el("div", { className: "mh-gw-metric-left" }, [
-          el("span", { className: "mh-gw-metric-label" }, [
-            icon("gauge", 14),
-            el("span", { text: t("gatewayMetricSavedLabel") }),
-            renderGatewayHelpTip(t("gatewayMetricSavedLabel"), t("gatewayMetricSavedTooltip"), "left"),
+          el("div", { className: "mh-gw-metric-head" }, [
+            el("span", { className: "mh-gw-metric-label" }, [
+              icon("gauge", 14),
+              el("span", { text: t("gatewayMetricSavedLabel") }),
+              renderGatewayHelpTip(t("gatewayMetricSavedLabel"), savedTooltipText, "left"),
+            ]),
+            el(
+              "div",
+              { className: "mh-gw-period-tabs", role: "group", "aria-label": t("gatewayStatsPeriodAria") },
+              [
+                ["7d", t("gatewayStatsPeriod7d")],
+                ["30d", t("gatewayStatsPeriod30d")],
+                ["all", t("gatewayStatsPeriodAll")],
+              ].map(([periodId, periodLabel]) =>
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mh-gw-period-btn ${statsPeriod === periodId ? "is-active" : ""}`,
+                    "aria-pressed": String(statsPeriod === periodId),
+                    "data-keep-focus": `gateway-stats-period-${periodId}`,
+                    onClick: () => {
+                      if (statsPeriod === periodId) return;
+                      state.gatewayStatsPeriod = periodId;
+                      render();
+                    },
+                  },
+                  [el("span", { text: periodLabel })],
+                ),
+              ),
+            ),
           ]),
           el("span", { className: "mh-gw-metric-val-inline" }, [
             el("span", {
@@ -2188,6 +2331,95 @@ export function renderGatewayTab(ctx) {
                   ])
                 : null,
             ]),
+
+            // 5. Persisted Statistics Reset
+            (() => {
+              const allStats = persistedStats?.all || {
+                codeSavedChars: Number(runtime.codeSavedCharsTotal ?? 0) || 0,
+                savedChars: Number(runtime.savedCharsTotal ?? 0) || 0,
+                upstreamChars: Number(runtime.upstreamCharsTotal ?? 0) || 0,
+                compressedCallCount: Number(runtime.compressedCallCount ?? 0) || 0,
+                codeExecutionsCount: Number(runtime.codeExecutionsCount ?? 0) || 0,
+                callCount: (runtime.upstreams ?? []).reduce((sum, u) => sum + (Number(u?.callCount) || 0), 0),
+              };
+              const hasAnyStats =
+                (allStats.codeSavedChars || 0) +
+                  (allStats.savedChars || 0) +
+                  (allStats.upstreamChars || 0) +
+                  (allStats.compressedCallCount || 0) +
+                  (allStats.codeExecutionsCount || 0) +
+                  (allStats.callCount || 0) >
+                0;
+              const statsSummaryText = !hasAnyStats
+                ? t("gatewayStatsSectionEmpty")
+                : persistedStats?.since
+                  ? t("gatewayStatsSectionSummarySince", {
+                      since: persistedStats.since,
+                      tokens: formatBucketTokensText(allStats),
+                      calls: formatThousands(allStats.callCount || 0),
+                    })
+                  : t("gatewayStatsSectionSummary", {
+                      tokens: formatBucketTokensText(allStats),
+                      calls: formatThousands(allStats.callCount || 0),
+                    });
+              return el("div", { className: "mh-gw-field" }, [
+                el("div", { className: "mh-gw-field-head" }, [
+                  el("span", { className: "mh-gw-label", text: t("gatewayStatsSectionLabel") }),
+                  el("span", { className: "mh-gw-label-hint", text: t("gatewayStatsSectionHint") }),
+                ]),
+                el("div", { className: "mh-gw-stats-reset-row" }, [
+                  el("span", { className: "mh-gw-stats-summary", text: statsSummaryText }),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: `mh-gw-btn mh-gw-btn-md ${state.gatewayConfirmResetStats ? "mh-gw-btn-danger-outline" : "mh-gw-btn-outline"}`,
+                      disabled: featureDisabled || configBusy || state.gatewayBusy || !hasAnyStats,
+                      "aria-expanded": String(Boolean(state.gatewayConfirmResetStats)),
+                      "data-keep-focus": "gateway-reset-stats",
+                      onClick: () => {
+                        state.gatewayConfirmResetStats = !state.gatewayConfirmResetStats;
+                        render();
+                      },
+                    },
+                    [icon("trash", 13), el("span", { text: t("gatewayStatsResetBtn") })],
+                  ),
+                ]),
+                state.gatewayConfirmResetStats && hasAnyStats
+                  ? el("div", { className: "mh-gw-token-confirm", role: "alert" }, [
+                      el("div", { className: "mh-gw-confirm-text" }, [
+                        icon("alertTriangle", 14),
+                        el("span", { text: t("gatewayStatsResetConfirm") }),
+                      ]),
+                      el("div", { className: "mh-gw-confirm-actions" }, [
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-btn mh-gw-btn-outline mh-gw-btn-sm",
+                            onClick: () => {
+                              state.gatewayConfirmResetStats = false;
+                              render();
+                            },
+                          },
+                          [el("span", { text: t("btnCancel") })],
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "mh-gw-btn mh-gw-btn-danger-solid mh-gw-btn-sm",
+                            disabled: configBusy || featureDisabled || state.gatewayBusy,
+                            "data-keep-focus": "gateway-reset-stats-confirm",
+                            onClick: () => void resetStats(),
+                          },
+                          [icon("trash", 13), el("span", { text: t("gatewayStatsResetConfirmAction") })],
+                        ),
+                      ]),
+                    ])
+                  : null,
+              ]);
+            })(),
           ]),
           // Sticky Drawer Footer: status left, 取消 + 保存 right
           el("div", { className: "mh-gw-dr-foot" }, [

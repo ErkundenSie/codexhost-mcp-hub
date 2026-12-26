@@ -158,6 +158,7 @@ export function createHubController({
 
   const gatewayClient = new GatewayDaemonClient({
     loadCatalog: () => store.loadGatewayCatalog(),
+    loadStats: () => store.loadGatewayStats(),
   });
 
   const builtinGateway = new LocalMcpGateway({
@@ -165,6 +166,8 @@ export function createHubController({
     overflowDir: path.join(dataDir, "gateway-overflow"),
     loadCatalog: () => store.loadGatewayCatalog(),
     saveCatalog: (catalog) => store.saveGatewayCatalog(catalog),
+    loadStats: () => store.loadGatewayStats(),
+    saveStats: (stats) => store.saveGatewayStats(stats),
     resolveAuthHeaders: async (server) => {
       if (!server?.transport?.url || (server.transport.type !== "http" && server.transport.type !== "sse")) {
         return null;
@@ -4082,6 +4085,26 @@ export function createHubController({
     });
   }
 
+  async function gatewayResetStats() {
+    return serialize(async () => {
+      const { gatewayEnabled } = await readFeatureFlags();
+      const state = await store.load();
+      const { cfg, isActive } = resolveEffectiveGateway(state, gatewayEnabled);
+      let daemonReset = false;
+      if (isActive && cfg.runtimeMode === "daemon") {
+        try {
+          await gatewayClient.resetStats(cfg);
+          daemonReset = true;
+        } catch {
+          daemonReset = false;
+        }
+      }
+      await builtinGateway.resetStats({ persist: !daemonReset });
+      revision++;
+      return { ok: true, overview: await buildOverview() };
+    });
+  }
+
   function dispose() {
     disposed = true;
     pendingConfigEdits.clear();
@@ -4102,6 +4125,7 @@ export function createHubController({
     gatewayProbeUpstream,
     gatewayRotateToken,
     gatewayRuntime,
+    gatewayResetStats,
     getRevision,
     handleWatchedTargetChange,
     dispose,
@@ -4167,6 +4191,7 @@ export async function activate(ctx) {
   });
   ctx.handle("gateway/rotate-token", (params) => controller.gatewayRotateToken(params ?? {}));
   ctx.handle("gateway/runtime", (params) => controller.gatewayRuntime(params ?? {}));
+  ctx.handle("gateway/reset-stats", () => controller.gatewayResetStats());
   ctx.handle("servers/save", (params) => controller.saveServer(params));
   ctx.handle("servers/delete", (params) => controller.deleteServer(params ?? {}));
   ctx.handle("servers/toggle", (params) => controller.toggleServer(params ?? {}));
