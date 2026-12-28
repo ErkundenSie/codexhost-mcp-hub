@@ -59,7 +59,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t, { onTool, config = {}, stdio = false, legacySse = false, initialize = null, resolveAuthHeaders = null } = {}) {
+async function fixture(t, { onTool, listTools = null, config = {}, stdio = false, legacySse = false, initialize = null, resolveAuthHeaders = null } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mh-code-hardening-"));
   const token = generateGatewayToken();
   const tools = [];
@@ -92,7 +92,7 @@ async function fixture(t, { onTool, config = {}, stdio = false, legacySse = fals
     } else if (msg.method === "notifications/initialized") {
       res.writeHead(202).end();
     } else if (msg.method === "tools/list") {
-      reply({ tools: [{ name: "read", inputSchema: { type: "object" } }] });
+      reply({ tools: Array.isArray(listTools) ? listTools : [{ name: "read", inputSchema: { type: "object" } }] });
     } else if (msg.method === "tools/call") {
       tools.push(msg.params.name);
       if (onTool) await onTool({ msg, req, res, reply });
@@ -3179,4 +3179,1168 @@ test("Code Mode URLSearchParams matches native side-effect order for eager yield
   const actual = JSON.parse(res.content[0].text);
   assert.equal(actual.blocked, true);
   assert.deepEqual(actual.diff, expected);
+});
+
+test("code_execute schema exposes live gateway timeout cap, supports up to 300s, and explains clamped timeoutMs in sleep errors", async (t) => {
+  const h = await fixture(t, { config: { codeModeTimeoutSec: 5 } });
+
+  const list1 = await h.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  const execTool1 = list1.json.result.tools.find((tool) => tool.name === "code_execute");
+  assert.equal(execTool1.inputSchema.properties.timeoutMs.maximum, 5000);
+  assert.match(execTool1.inputSchema.properties.timeoutMs.description, /5000ms/);
+
+  // Passing a timeoutMs above gateway cap surfaces the clamp reason when sleep() exceeds remaining budget
+  const clampedSleep = await h.execute(`await sleep(10000);`, { timeoutMs: 60000, id: 2 });
+  assert.equal(clampedSleep.isError, true);
+  assert.match(clampedSleep.content[0].text, /requested timeoutMs \(60000ms\) was capped to gateway limit \(5000ms\)/);
+  assert.equal(h.gateway.activeCodeRunners.size, 0);
+
+  // Updating codeModeTimeoutSec up to 300s updates the advertised schema maximum
+  await h.gateway.reconcile({
+    gatewayConfig: { ...h.cfg, codeModeTimeoutSec: 300 },
+    servers: h.servers,
+  });
+  const list2 = await h.rpc({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} });
+  const execTool2 = list2.json.result.tools.find((tool) => tool.name === "code_execute");
+  assert.equal(execTool2.inputSchema.properties.timeoutMs.maximum, 300_000);
+  assert.match(execTool2.inputSchema.properties.timeoutMs.description, /300000ms/);
+
+  // Verify HubStore / normalizeGatewayConfig also accepts 300s and rejects >300s
+  const { normalizeGatewayConfig } = await import("../backend/store.mjs");
+  assert.equal(normalizeGatewayConfig({ codeModeTimeoutSec: 300 }).codeModeTimeoutSec, 300);
+  assert.equal(normalizeGatewayConfig({ codeModeTimeoutSec: 301 }).codeModeTimeoutSec, 30);
+});
+
+test("HttpUpstreamWorker formats fetch cause details, recovers expired HTTP 400 sessions, and only auto-retries readOnlyHint tools on socket reset", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-http-recovery-"));
+  const token = generateGatewayToken();
+  let sessionCounter = 0;
+  let activeSession = null;
+  let dropNextRead = false;
+  let dropNextWrite = false;
+  let rejectSessionWith400 = false;
+  const callCounts = { get_item: 0, mutate_item: 0 };
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      activeSession = `sess-${++sessionCounter}`;
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": activeSession });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "http-srv", version: "1" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (rejectSessionWith400 && req.headers["mcp-session-id"] === activeSession) {
+      rejectSessionWith400 = false;
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Invalid or expired session");
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "get_item", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+            { name: "mutate_item", annotations: { readOnlyHint: false }, inputSchema: { type: "object" } },
+          ],
+        },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      const toolName = msg.params.name;
+      callCounts[toolName] = (callCounts[toolName] || 0) + 1;
+      if (toolName === "get_item" && dropNextRead) {
+        dropNextRead = false;
+        req.socket.destroy();
+        return;
+      }
+      if (toolName === "mutate_item" && dropNextWrite) {
+        dropNextWrite = false;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ tool: toolName, session: req.headers["mcp-session-id"] }) }] },
+      }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({ home: dir, overflowDir: path.join(dir, "overflow") });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "remote",
+    name: "remote",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "code", hostedServerIds: ["remote"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("remote", { force: true });
+
+  const url = `http://127.0.0.1:${port}/mcp/code?target=codex`;
+  const runCode = async (code, id) => {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "code_execute", arguments: { code } } }),
+    });
+    assert.equal(resp.status, 200);
+    return (await resp.json()).result;
+  };
+
+  // 1. Warm session
+  const r1 = await runCode(`return (await mcp.remote.get_item({})).json;`, 1);
+  assert.notEqual(r1.isError, true, r1.content[0]?.text);
+  const firstSession = JSON.parse(r1.content[0].text).session;
+  assert.equal(firstSession, "sess-1");
+
+  // 2. Expired session via HTTP 400 with session error recovers transparently
+  rejectSessionWith400 = true;
+  const r2 = await runCode(`return (await mcp.remote.get_item({})).json;`, 2);
+  assert.notEqual(r2.isError, true, r2.content[0]?.text);
+  assert.equal(JSON.parse(r2.content[0].text).session, "sess-2");
+
+  // 3. Socket drop on readOnlyHint:true tool resets session and succeeds automatically on retry
+  dropNextRead = true;
+  const beforeRead = callCounts.get_item;
+  const r3 = await runCode(`return (await mcp.remote.get_item({})).json;`, 3);
+  assert.notEqual(r3.isError, true, r3.content[0]?.text);
+  assert.equal(JSON.parse(r3.content[0].text).session, "sess-3");
+  assert.equal(callCounts.get_item, beforeRead + 2);
+
+  // 4. Socket drop on non-readOnly tool does NOT auto-retry, surfaces cause details, and resets session for next call
+  dropNextWrite = true;
+  const beforeWrite = callCounts.mutate_item;
+  const r4 = await runCode(`return (await mcp.remote.mutate_item({})).json;`, 4);
+  assert.equal(r4.isError, true);
+  assert.equal(callCounts.mutate_item, beforeWrite + 1, "Mutating tool must never be auto-retried on socket drop");
+  assert.match(r4.content[0].text, /fetch failed \(/i, `Expected cause details in error, got: ${r4.content[0].text}`);
+
+  // Subsequent call re-initializes cleanly into a fresh session
+  const r5 = await runCode(`return (await mcp.remote.mutate_item({})).json;`, 5);
+  assert.notEqual(r5.isError, true, r5.content[0]?.text);
+  assert.equal(JSON.parse(r5.content[0].text).session, "sess-4");
+});
+
+test("Compact signatures prioritize required params, error hints match 'invalid parameter' and surface mentioned optional params, and search trims redundant metadata", async (t) => {
+  const { formatCompactOutputType } = await import("../backend/gateway-core.mjs");
+  const { transportSignature } = await import("../shared/models.mjs");
+
+  // 1. Required params placed late in a large schema must appear first and never be hidden in /* +N more */
+  const sshWriteSchema = {
+    type: "object",
+    required: ["path", "content"],
+    properties: {
+      agentSocket: { type: "string" },
+      authFlowMode: { enum: ["password_only", "password_plus_otp", "password_then_otp"] },
+      authentication: { enum: ["password", "private-key"] },
+      connectTimeoutSecs: { type: "integer" },
+      host: { type: "string" },
+      httpProxy: { type: "object" },
+      jumpHosts: { type: "array", items: { type: "string" } },
+      overwrite: { type: "boolean" },
+      passphraseCommand: { type: "string" },
+      password: { type: "string" },
+      passwordCommand: { type: "string" },
+      port: { type: "integer" },
+      privateKeyPath: { type: "string" },
+      dbx_connection: { enum: ["conn-1", "conn-2"] },
+      content: { type: "string" },
+      path: { type: "string" },
+    },
+  };
+  const sig = formatCompactParamsSignature(sshWriteSchema, 12);
+  assert.match(sig, /^content: string, path: string, /);
+  assert.match(sig, /\/\* \+\d+ more \*\/$/);
+
+  // Required output fields are prioritized when outputSchema exceeds maxProps
+  const wideOutputProps = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`opt${i}`, { type: "string" }]));
+  wideOutputProps.resultId = { type: "string" };
+  const outSig = formatCompactOutputType({ type: "object", required: ["resultId"], properties: wideOutputProps }, { maxProps: 6 });
+  assert.match(outSig, /^\{ resultId: string, /);
+
+  // 2. End-to-end Code Mode test for error hints + narrowed search metadata + return-dedup guidance
+  const fixtureTools = [
+    {
+      name: "sftp_write_file",
+      description: "Write a remote file over SFTP",
+      inputSchema: sshWriteSchema,
+    },
+    {
+      name: "list_connections",
+      description: "List saved connections",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`opt${i}`, { type: "string" }])),
+          dbx_connection: { enum: ["conn-1", "conn-2"] },
+        },
+      },
+    },
+  ];
+  const h = await fixture(t, {
+    listTools: fixtureTools,
+    onTool: ({ msg, reply }) => {
+      const name = msg.params.name;
+      if (name === "sftp_write_file") {
+        reply({ isError: true, content: [{ type: "text", text: "Error [DBX_TOOL_ERROR]: Missing or invalid parameter: path (expected a non-empty string)" }] });
+        return;
+      }
+      if (name === "list_connections") {
+        reply({ isError: true, content: [{ type: "text", text: "Error [CONNECTION_NOT_FOUND]: Pass `dbx_connection` to choose the connection." }] });
+        return;
+      }
+      reply({ content: [{ type: "text", text: "{}" }] });
+    },
+  });
+
+  // Seed catalog for primary server + a second server to verify server-filtered code_search_tools
+  h.gateway.catalog[h.servers[0].id] = {
+    transportSig: transportSignature(h.servers[0].transport),
+    probedAt: new Date().toISOString(),
+    tools: fixtureTools,
+  };
+  const extraSrv = { id: "extra", name: "extra", enabled: true, targets: ["codex"], transport: { type: "http", url: "http://127.0.0.1:9/extra" } };
+  h.gateway.catalog[extraSrv.id] = {
+    transportSig: transportSignature(extraSrv.transport),
+    probedAt: new Date().toISOString(),
+    tools: [{ name: "ping", description: "Ping", inputSchema: { type: "object" } }],
+  };
+  await h.gateway.reconcile({
+    gatewayConfig: { ...h.cfg, hostedServerIds: ["one", "extra"] },
+    servers: [h.servers[0], extraSrv],
+  });
+
+  // Search filtered by server narrows top-level `servers` and omits per-tool serverName/transport
+  const filteredSearch = await h.rpc({
+    jsonrpc: "2.0",
+    id: 101,
+    method: "tools/call",
+    params: { name: "code_search_tools", arguments: { server: "one", detail: "detailed" } },
+  });
+  const searchPayload = JSON.parse(filteredSearch.json.result.content[0].text);
+  assert.deepEqual(searchPayload.servers.map((s) => s.slug), ["one"]);
+  assert.equal(searchPayload.tools[0].server, "one");
+  assert.equal(Object.hasOwn(searchPayload.tools[0], "serverName"), false);
+  assert.equal(Object.hasOwn(searchPayload.tools[0], "transport"), false);
+  const writeTool = searchPayload.tools.find((item) => item.tool === "sftp_write_file");
+  assert.match(writeTool.call, /sftp_write_file\(\{ content: string, path: string, /);
+
+  // Unmatched server filter still lists all available servers so callers can discover valid slugs
+  const unmatchedSearch = await h.rpc({
+    jsonrpc: "2.0",
+    id: 102,
+    method: "tools/call",
+    params: { name: "code_search_tools", arguments: { server: "nonexistent" } },
+  });
+  const unmatchedPayload = JSON.parse(unmatchedSearch.json.result.content[0].text);
+  assert.deepEqual(unmatchedPayload.servers.map((s) => s.slug).sort(), ["extra", "one"]);
+
+  // code_execute description reminds callers not to return both r.json and r.text
+  const toolsList = await h.rpc({ jsonrpc: "2.0", id: 103, method: "tools/list", params: {} });
+  const execTool = toolsList.json.result.tools.find((item) => item.name === "code_execute");
+  assert.match(execTool.description, /return r\.json \?\? r\.text, never both/);
+
+  // Error hints fire on "Missing or invalid parameter: path" and "Pass `dbx_connection`"
+  const hintCheck = await h.execute(`
+    const a = await mcp.one.sftp_write_file({ remotePath: "/tmp/a", content: "hi" });
+    const b = await mcp.one.list_connections({});
+    return { a: a.text, b: b.text };
+  `);
+  const parsedHints = JSON.parse(hintCheck.content[0].text);
+  assert.match(parsedHints.a, /Hint — expected signature: mcp\.one\.sftp_write_file\(\{ content: string, path: string,/);
+  assert.match(parsedHints.b, /Hint — expected signature: mcp\.one\.list_connections\(\{ dbx_connection\?: "conn-1" \| "conn-2",/);
+});
+
+test("HTTP 400 session recovery never replays mutating tools on app-level or ambiguous 400s, while preserving 404 and explicit MCP session header recovery", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-http-400-guard-"));
+  const token = generateGatewayToken();
+  let sessionCounter = 0;
+  let next400Body = null;
+  let nextStatus = 200;
+  const callCounts = { mutate_item: 0, read_item: 0 };
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      const sid = `sess-${++sessionCounter}`;
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": sid });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "http-srv", version: "1" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "read_item", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+            { name: "mutate_item", annotations: { readOnlyHint: false }, inputSchema: { type: "object" } },
+          ],
+        },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      const toolName = msg.params.name;
+      callCounts[toolName] = (callCounts[toolName] || 0) + 1;
+      if (nextStatus !== 200) {
+        const status = nextStatus;
+        const body = next400Body || "";
+        nextStatus = 200;
+        next400Body = null;
+        res.writeHead(status, { "Content-Type": "text/plain" });
+        res.end(body);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ tool: toolName, session: req.headers["mcp-session-id"] }) }] },
+      }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({ home: dir, overflowDir: path.join(dir, "overflow") });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "remote",
+    name: "remote",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", hostedServerIds: ["remote"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("remote", { force: true });
+
+  const callDirect = async (toolName, id) => {
+    const resp = await fetch(`http://127.0.0.1:${port}/mcp/remote?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: toolName, arguments: {} } }),
+    });
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // Warm session S1
+  const warm = await callDirect("read_item", 1);
+  assert.equal(JSON.parse(warm.result.content[0].text).session, "sess-1");
+
+  // Application-level HTTP 400s containing "session" or incidentally mentioning "MCP-Session-Id header"
+  // must NEVER replay mutating tools or reset session
+  for (const [idx, body] of [
+    "Missing required parameter: sessionId",
+    "Invalid session configuration",
+    "Session already exists",
+    "Invalid or expired session",
+    "Invalid parameter: value copied from MCP-Session-Id header",
+    "Missing required field; MCP-Session-Id header was supplied",
+    "Request failed while MCP-Session-Id header was present",
+    "Invalid MCP-Session-Id format in imported CSV",
+    "X-MCP-Session-Id is missing",
+  ].entries()) {
+    nextStatus = 400;
+    next400Body = body;
+    const before = callCounts.mutate_item;
+    const res = await callDirect("mutate_item", 10 + idx);
+    assert.ok(res.error, `Expected error for HTTP 400 "${body}"`);
+    assert.equal(callCounts.mutate_item, before + 1, `Mutating tool must be called exactly once for HTTP 400 "${body}"`);
+  }
+  // Session S1 must still be intact (no spurious re-initialization)
+  assert.equal(sessionCounter, 1);
+
+  // Explicit MCP transport session-header rejection (HTTP 400) recovers transparently once
+  nextStatus = 400;
+  next400Body = "Bad Request: Missing or invalid Mcp-Session-Id header";
+  const beforeTransport400 = callCounts.mutate_item;
+  const recoveredTransport400 = await callDirect("mutate_item", 20);
+  assert.equal(callCounts.mutate_item, beforeTransport400 + 2);
+  assert.equal(JSON.parse(recoveredTransport400.result.content[0].text).session, "sess-2");
+
+  // Standard MCP HTTP 404 session expiration still recovers transparently once
+  nextStatus = 404;
+  next400Body = "Session not found";
+  const before404 = callCounts.mutate_item;
+  const recovered404 = await callDirect("mutate_item", 21);
+  assert.equal(callCounts.mutate_item, before404 + 2);
+  assert.equal(JSON.parse(recovered404.result.content[0].text).session, "sess-3");
+});
+
+test("Concurrent disconnect recovery uses session generations so delayed S1 failure never invalidates S2", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-http-gen-"));
+  const token = generateGatewayToken();
+  let initCount = 0;
+  const requestBArrived = deferred();
+  const releaseDelayedB = deferred();
+  const s2Established = deferred();
+  let armConcurrentDrop = false;
+  let bDroppedOnce = false;
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      const sid = `sess-${++initCount}`;
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": sid });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "gen-srv", version: "1" } },
+      }));
+      if (initCount === 2) s2Established.resolve();
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "read_a", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+            { name: "read_b", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+          ],
+        },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      const sid = req.headers["mcp-session-id"];
+      const toolName = msg.params.name;
+      if (armConcurrentDrop && sid === "sess-1" && toolName === "read_b" && !bDroppedOnce) {
+        bDroppedOnce = true;
+        requestBArrived.resolve();
+        // Hold B on S1 until A has already failed, re-initialized S2, and completed on S2
+        await releaseDelayedB.promise;
+        req.socket.destroy();
+        return;
+      }
+      if (armConcurrentDrop && sid === "sess-1" && toolName === "read_a") {
+        // Wait until B is also in flight on S1, then drop A immediately
+        await requestBArrived.promise;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ tool: toolName, session: sid }) }] },
+      }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({ home: dir, overflowDir: path.join(dir, "overflow") });
+  t.after(async () => {
+    requestBArrived.resolve();
+    releaseDelayedB.resolve();
+    s2Established.resolve();
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "gen",
+    name: "gen",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", hostedServerIds: ["gen"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("gen", { force: true });
+
+  const callDirect = async (toolName, id) => {
+    const resp = await fetch(`http://127.0.0.1:${port}/mcp/gen?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: toolName, arguments: {} } }),
+    });
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // Establish S1
+  const warm = await callDirect("read_a", 1);
+  assert.equal(JSON.parse(warm.result.content[0].text).session, "sess-1");
+  assert.equal(initCount, 1);
+
+  // Start B and A concurrently on S1
+  armConcurrentDrop = true;
+  const reqB = callDirect("read_b", 2);
+  await requestBArrived.promise;
+  const reqA = callDirect("read_a", 3);
+
+  // A drops on S1, establishes S2, and finishes on S2
+  const resA = await reqA;
+  assert.equal(JSON.parse(resA.result.content[0].text).session, "sess-2");
+  await s2Established.promise;
+  assert.equal(initCount, 2);
+
+  // Now release B's delayed disconnect from S1; B must NOT invalidate S2 and must reuse S2 directly
+  releaseDelayedB.resolve();
+  const resB = await reqB;
+  assert.equal(JSON.parse(resB.result.content[0].text).session, "sess-2");
+  assert.equal(initCount, 2, "Delayed failure from S1 must not clear S2 or trigger a 3rd initialize");
+
+  // Follow-up request still uses S2
+  const resC = await callDirect("read_a", 4);
+  assert.equal(JSON.parse(resC.result.content[0].text).session, "sess-2");
+  assert.equal(initCount, 2);
+});
+
+test("Automatic retry rejects conflicting readOnlyHint+destructiveHint and expired catalog entries across Code Mode, unified, and direct routing", async (t) => {
+  const { transportSignature } = await import("../shared/models.mjs");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-retry-trust-"));
+  const token = generateGatewayToken();
+  let dropNext = false;
+  const callCounts = { conflicting_tool: 0, clean_read: 0 };
+
+  const upstreamTools = [
+    { name: "conflicting_tool", annotations: { readOnlyHint: true, destructiveHint: true }, inputSchema: { type: "object" } },
+    { name: "clean_read", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+  ];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "s-trust" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "trust-srv", version: "1" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: upstreamTools } }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      const name = msg.params.name;
+      callCounts[name] = (callCounts[name] || 0) + 1;
+      if (dropNext) {
+        dropNext = false;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `ok:${name}` }] } }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({ home: dir, catalogTtlMs: 60_000 });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const server = {
+    id: "srv",
+    name: "srv",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  };
+  const sig = transportSignature(server.transport);
+  const seedCatalog = (probedAt) => {
+    gateway.catalog[server.id] = { transportSig: sig, probedAt, tools: upstreamTools };
+  };
+
+  const rpc = async (endpoint, body) => {
+    const resp = await fetch(`http://127.0.0.1:${port}${endpoint}?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // Exercise all three routing surfaces: Code Mode, Unified Lazy, Direct Per-Server
+  const routes = [
+    {
+      label: "code",
+      config: { enabled: true, port, token, routingMode: "code", hostedServerIds: ["srv"] },
+      invoke: (toolName, id) => rpc("/mcp/code", {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "code_execute", arguments: { code: `return (await mcp.srv.${toolName}({})).text;` } },
+      }),
+      isFailure: (res) => res?.result?.isError === true || Boolean(res?.error),
+    },
+    {
+      label: "unified-lazy",
+      config: { enabled: true, port, token, routingMode: "unified", unifiedLazyLoad: true, hostedServerIds: ["srv"] },
+      invoke: (toolName, id) => rpc("/mcp", {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "hub_call_tool", arguments: { server: "srv", tool: toolName, arguments: {} } },
+      }),
+      isFailure: (res) => Boolean(res?.error) || res?.result?.isError === true,
+    },
+    {
+      label: "direct",
+      config: { enabled: true, port, token, routingMode: "per-server", hostedServerIds: ["srv"] },
+      invoke: (toolName, id) => rpc("/mcp/srv", {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: toolName, arguments: {} },
+      }),
+      isFailure: (res) => Boolean(res?.error) || res?.result?.isError === true,
+    },
+  ];
+
+  let nextId = 1;
+  for (const route of routes) {
+    await gateway.reconcile({ gatewayConfig: route.config, servers: [server] });
+    // 1. Fresh catalog + conflicting annotations (readOnlyHint:true + destructiveHint:true) => NO auto-retry
+    seedCatalog(new Date().toISOString());
+    await route.invoke("clean_read", nextId++);
+    dropNext = true;
+    const beforeConflict = callCounts.conflicting_tool;
+    const conflictRes = await route.invoke("conflicting_tool", nextId++);
+    assert.equal(route.isFailure(conflictRes), true, `${route.label}: conflicting tool must fail on drop`);
+    assert.equal(callCounts.conflicting_tool, beforeConflict + 1, `${route.label}: conflicting annotations must never auto-retry`);
+
+    // 2. Expired catalog entry (older than catalogTtlMs) even on clean readOnlyHint:true => NO auto-retry
+    seedCatalog(new Date(Date.now() - 120_000).toISOString());
+    await route.invoke("clean_read", nextId++);
+    dropNext = true;
+    const beforeStale = callCounts.clean_read;
+    const staleRes = await route.invoke("clean_read", nextId++);
+    assert.equal(route.isFailure(staleRes), true, `${route.label}: stale catalog tool must fail on drop`);
+    assert.equal(callCounts.clean_read, beforeStale + 1, `${route.label}: expired catalog entry must never auto-retry`);
+
+    // 3. Fresh catalog + unambiguous readOnlyHint:true => auto-retries once and succeeds
+    seedCatalog(new Date().toISOString());
+    await route.invoke("clean_read", nextId++);
+    dropNext = true;
+    const beforeFresh = callCounts.clean_read;
+    const freshRes = await route.invoke("clean_read", nextId++);
+    assert.equal(route.isFailure(freshRes), false, `${route.label}: fresh readOnlyHint:true tool should auto-retry`);
+    assert.equal(callCounts.clean_read, beforeFresh + 2, `${route.label}: expected exactly one retry on fresh readOnlyHint:true`);
+  }
+});
+
+test("JSON-RPC and HTTP application errors containing ECONNRESET or socket hang up never trigger retry or session reset", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-rpc-econnreset-"));
+  const token = generateGatewayToken();
+  let initCount = 0;
+  let mode = "ok";
+  let callCount = 0;
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": `sess-${++initCount}` });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "app-err", version: "1" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: [{ name: "query_db", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } }] },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      callCount += 1;
+      if (mode === "rpc-econnreset") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32000, message: "Upstream database query failed: read ECONNRESET" },
+        }));
+        return;
+      }
+      if (mode === "http-500-hangup") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end("Downstream proxy socket hang up");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ session: req.headers["mcp-session-id"] }) }] },
+      }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({ home: dir });
+  t.after(async () => {
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "db",
+    name: "db",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", hostedServerIds: ["db"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("db", { force: true });
+
+  const callDirect = async (id) => {
+    const resp = await fetch(`http://127.0.0.1:${port}/mcp/db?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "query_db", arguments: {} } }),
+    });
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // Warm session
+  const warm = await callDirect(1);
+  assert.equal(JSON.parse(warm.result.content[0].text).session, "sess-1");
+  assert.equal(initCount, 1);
+
+  // JSON-RPC error containing ECONNRESET must neither retry nor reset session
+  mode = "rpc-econnreset";
+  const beforeRpc = callCount;
+  const rpcErrRes = await callDirect(2);
+  assert.match(rpcErrRes.error?.message || "", /ECONNRESET/);
+  assert.equal(callCount, beforeRpc + 1, "JSON-RPC error containing ECONNRESET must not retry");
+  assert.equal(initCount, 1, "JSON-RPC error containing ECONNRESET must not reset session");
+
+  // HTTP 500 containing "socket hang up" must neither retry nor reset session
+  mode = "http-500-hangup";
+  const beforeHttp = callCount;
+  const httpErrRes = await callDirect(3);
+  assert.match(httpErrRes.error?.message || "", /socket hang up/);
+  assert.equal(callCount, beforeHttp + 1, "HTTP 500 error containing socket hang up must not retry");
+  assert.equal(initCount, 1, "HTTP 500 error containing socket hang up must not reset session");
+
+  // Next call still reuses sess-1 cleanly
+  mode = "ok";
+  const after = await callDirect(4);
+  assert.equal(JSON.parse(after.result.content[0].text).session, "sess-1");
+  assert.equal(initCount, 1);
+});
+
+test("Compact output and input signatures preserve required fields under tight character budgets and degrade verbose enums cleanly", async () => {
+  const { formatCompactOutputType } = await import("../backend/gateway-core.mjs");
+
+  // P2 #4: Output schema with <= maxProps properties where character budget truncates optional fields before required `id`
+  const charTruncatedOutput = {
+    type: "object",
+    required: ["id"],
+    properties: {
+      longOptionalDescriptionAlpha: { type: "string" },
+      longOptionalDescriptionBeta: { type: "string" },
+      id: { type: "string" },
+    },
+  };
+  const tightOut = formatCompactOutputType(charTruncatedOutput, { maxProps: 10, maxChars: 48 });
+  assert.match(tightOut, /^\{ id: string, /);
+  assert.ok(tightOut.length <= 48, `Expected <= 48 chars, got ${tightOut.length}: ${tightOut}`);
+  // When all properties fit, declared order is preserved
+  const fullOut = formatCompactOutputType(charTruncatedOutput, { maxProps: 10, maxChars: 240 });
+  assert.equal(fullOut, "{ longOptionalDescriptionAlpha?: string, longOptionalDescriptionBeta?: string, id: string }");
+
+  // P2 #5: Verbose enum on earlier required field degrades to `unknown` so later required fields remain visible
+  const verboseEnumSchema = {
+    type: "object",
+    required: ["mode", "path", "content"],
+    properties: {
+      mode: { enum: ["alpha_option_one", "beta_option_two", "gamma_option_three", "delta_option_four"] },
+      path: { type: "string" },
+      content: { type: "string" },
+      extra: { type: "boolean" },
+    },
+  };
+  const degradedSig = formatCompactParamsSignature(verboseEnumSchema, 12, { maxChars: 80 });
+  assert.ok(degradedSig.length <= 80, `Expected <= 80 chars, got ${degradedSig.length}: ${degradedSig}`);
+  assert.match(degradedSig, /\bmode: unknown\b/);
+  assert.match(degradedSig, /\bpath: string\b/);
+  assert.match(degradedSig, /\bcontent: string\b/);
+
+  // Many required properties under a tight budget strictly respect maxChars and report omitted required count
+  const manyRequired = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`requiredField${i}`, { type: "string" }]));
+  const manyReqSig = formatCompactParamsSignature(
+    { type: "object", required: Object.keys(manyRequired), properties: manyRequired },
+    12,
+    { maxChars: 120 },
+  );
+  assert.ok(manyReqSig.length <= 120, `Expected <= 120 chars, got ${manyReqSig.length}: ${manyReqSig}`);
+  assert.match(manyReqSig, /\/\* \+\d+ more \(\d+ required\) \*\/$/);
+
+  // Oversized required property name does not drop a shorter required field or return empty string
+  const longNameSchema = {
+    type: "object",
+    required: ["very_long_required_parameter_name_".repeat(3), "id"],
+    properties: {
+      ["very_long_required_parameter_name_".repeat(3)]: { type: "string" },
+      id: { type: "string" },
+    },
+  };
+  const longNameSig = formatCompactParamsSignature(longNameSchema, 12, { maxChars: 72 });
+  assert.ok(longNameSig.length <= 72, `Expected <= 72 chars, got ${longNameSig.length}: ${longNameSig}`);
+  assert.match(longNameSig, /\bid: string\b/);
+  assert.match(longNameSig, /\(1 required\)/);
+
+  // P2-1: 5 required fields with verbose enums fit completely once degraded without reserving an unnecessary marker
+  const fiveVerboseSchema = {
+    type: "object",
+    required: ["a", "b", "c", "d", "e"],
+    properties: Object.fromEntries(
+      ["a", "b", "c", "d", "e"].map((k) => [k, { enum: [`${k}_verbose_option_alpha`, `${k}_verbose_option_beta`] }]),
+    ),
+  };
+  const fiveIn = formatCompactParamsSignature(fiveVerboseSchema, 12, { maxChars: 64 });
+  assert.equal(fiveIn, "a: unknown, b: unknown, c: unknown, d: unknown, e: unknown");
+  assert.ok(fiveIn.length <= 64);
+  const fiveOut = formatCompactOutputType(fiveVerboseSchema, { maxProps: 10, maxChars: 68 });
+  assert.equal(fiveOut, "{ a: unknown, b: unknown, c: unknown, d: unknown, e: unknown }");
+  assert.ok(fiveOut.length <= 68);
+
+  // P2-2: Wide required schema (1000 verbose required properties) degrades in O(N log N) and stays bounded
+  const wideRequiredProps = Object.fromEntries(
+    Array.from({ length: 1000 }, (_, i) => [`req_${i}`, { enum: [`long_enum_value_${i}_a`, `long_enum_value_${i}_b`] }]),
+  );
+  const wideRequiredSchema = {
+    type: "object",
+    required: Object.keys(wideRequiredProps),
+    properties: wideRequiredProps,
+  };
+  const tWide = Date.now();
+  const wideIn = formatCompactParamsSignature(wideRequiredSchema, 12, { maxChars: 240 });
+  const wideOut = formatCompactOutputType(wideRequiredSchema, { maxProps: 10, maxChars: 240 });
+  assert.ok(Date.now() - tWide < 1000, `Expected fast O(N log N) wide schema formatting, took ${Date.now() - tWide}ms`);
+  assert.ok(wideIn.length <= 240, `Expected <= 240 chars, got ${wideIn.length}`);
+  assert.match(wideIn, /\/\* \+\d+ more \(\d+ required\) \*\/$/);
+  assert.ok(wideOut.length <= 240, `Expected <= 240 chars, got ${wideOut.length}`);
+  assert.match(wideOut, /\/\* \+\d+ more \(\d+ required\) \*\/ \}$/);
+});
+
+test("Session invalidation during async resolveAuthHeaders re-initializes or reuses active session instead of dispatching uninitialized", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mh-http-header-race-"));
+  const token = generateGatewayToken();
+  let initCount = 0;
+  let dropMutateB = false;
+  let dropReadB = false;
+  const dispatchedSessions = [];
+  const headerGateEntered = deferred();
+  const releaseHeaderGate = deferred();
+  const headerGate2Entered = deferred();
+  const releaseHeaderGate2 = deferred();
+  let pauseMode = null;
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (msg.method === "initialize") {
+      const sid = `sess-${++initCount}`;
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": sid });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "hdr-race", version: "1" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized") {
+      res.writeHead(202).end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "mutate_a", annotations: { readOnlyHint: false }, inputSchema: { type: "object" } },
+            { name: "mutate_b", annotations: { readOnlyHint: false }, inputSchema: { type: "object" } },
+            { name: "read_b", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+          ],
+        },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      const sid = req.headers["mcp-session-id"] || null;
+      const toolName = msg.params.name;
+      dispatchedSessions.push({ toolName, sid });
+      if (!sid) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Uninitialized request without session");
+        return;
+      }
+      if (toolName === "mutate_b" && dropMutateB) {
+        dropMutateB = false;
+        req.socket.destroy();
+        return;
+      }
+      if (toolName === "read_b" && dropReadB) {
+        dropReadB = false;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ toolName, sid }) }] },
+      }));
+      return;
+    }
+    res.writeHead(202).end();
+  });
+
+  const gateway = new LocalMcpGateway({
+    home: dir,
+    resolveAuthHeaders: async () => {
+      if (pauseMode === "phase1") {
+        pauseMode = null;
+        headerGateEntered.resolve();
+        await releaseHeaderGate.promise;
+      } else if (pauseMode === "phase2") {
+        pauseMode = null;
+        headerGate2Entered.resolve();
+        await releaseHeaderGate2.promise;
+      }
+      return { "X-Test-Auth": "ok" };
+    },
+  });
+  t.after(async () => {
+    headerGateEntered.resolve();
+    releaseHeaderGate.resolve();
+    headerGate2Entered.resolve();
+    releaseHeaderGate2.resolve();
+    await gateway.dispose();
+    await new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const upstreamPort = await listen(upstream);
+  const port = await freePort();
+  const servers = [{
+    id: "hdr",
+    name: "hdr",
+    enabled: true,
+    targets: ["codex"],
+    transport: { type: "http", url: `http://127.0.0.1:${upstreamPort}/mcp` },
+  }];
+  await gateway.reconcile({
+    gatewayConfig: { enabled: true, port, token, routingMode: "per-server", hostedServerIds: ["hdr"] },
+    servers,
+  });
+  await gateway.probeUpstreamTools("hdr", { force: true });
+
+  const callDirect = async (toolName, id) => {
+    const resp = await fetch(`http://127.0.0.1:${port}/mcp/hdr?target=codex`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: toolName, arguments: {} } }),
+    });
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // Warm session S1
+  const warm = await callDirect("mutate_a", 1);
+  assert.equal(JSON.parse(warm.result.content[0].text).sid, "sess-1");
+  assert.equal(initCount, 1);
+
+  // Phase 1: Request A pauses in resolveAuthHeaders on S1 while mutating Request B drops and leaves worker uninitialized
+  pauseMode = "phase1";
+  const reqA1 = callDirect("mutate_a", 2);
+  await headerGateEntered.promise;
+  dropMutateB = true;
+  const resB1 = await callDirect("mutate_b", 3);
+  assert.ok(resB1.error, "Mutating B should fail on socket drop without retrying");
+  // Release A; A must detect invalidation before fetch, re-initialize S2, and dispatch once with S2
+  releaseHeaderGate.resolve();
+  const resA1 = await reqA1;
+  assert.equal(JSON.parse(resA1.result.content[0].text).sid, "sess-2");
+  assert.equal(initCount, 2);
+
+  // Phase 2: Request A pauses in resolveAuthHeaders on S2 while read-only Request B drops and establishes S3
+  pauseMode = "phase2";
+  const reqA2 = callDirect("mutate_a", 4);
+  await headerGate2Entered.promise;
+  dropReadB = true;
+  const resB2 = await callDirect("read_b", 5);
+  assert.equal(JSON.parse(resB2.result.content[0].text).sid, "sess-3");
+  assert.equal(initCount, 3);
+  // Release A; A must detect S2 -> S3 generation change, reuse S3 without re-initializing, and never send S2 or null
+  releaseHeaderGate2.resolve();
+  const resA2 = await reqA2;
+  assert.equal(JSON.parse(resA2.result.content[0].text).sid, "sess-3");
+  assert.equal(initCount, 3);
+
+  // Verify zero uninitialized requests were ever dispatched to upstream
+  assert.equal(dispatchedSessions.some((entry) => !entry.sid), false, `Found uninitialized dispatch: ${JSON.stringify(dispatchedSessions)}`);
+  assert.equal(dispatchedSessions.filter((entry) => entry.toolName === "mutate_a").length, 3);
+});
+
+test("Parameter error hints match 1-char keys cleanly without false-matching articles and stay fast on large schemas", async (t) => {
+  const { transportSignature } = await import("../shared/models.mjs");
+  const bigProps = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`opt_${i}`, { type: "string" }]));
+  bigProps.q = { type: "string" };
+  bigProps.x = { type: "number" };
+  bigProps.a = { type: "string" };
+  bigProps.path = { type: "string" };
+
+  const largeTools = [
+    {
+      name: "search_grid",
+      description: "Search grid coordinates",
+      inputSchema: { type: "object", properties: bigProps },
+    },
+  ];
+  const h = await fixture(t, {
+    listTools: largeTools,
+    onTool: ({ msg, reply }) => {
+      const mode = msg.params.arguments?.mode;
+      if (mode === "q") {
+        reply({ isError: true, content: [{ type: "text", text: "Missing required parameter: q" }] });
+        return;
+      }
+      if (mode === "x") {
+        reply({ isError: true, content: [{ type: "text", text: "Invalid arguments: Pass `x` as a coordinate" }] });
+        return;
+      }
+      if (mode === "huge") {
+        reply({
+          isError: true,
+          content: [{ type: "text", text: `Missing parameter: path (expected a non-empty string)\n${"noise ".repeat(10_000)}` }],
+        });
+        return;
+      }
+      reply({ content: [{ type: "text", text: "{}" }] });
+    },
+  });
+  h.gateway.catalog[h.servers[0].id] = {
+    transportSig: transportSignature(h.servers[0].transport),
+    probedAt: new Date().toISOString(),
+    tools: largeTools,
+  };
+
+  const t0 = Date.now();
+  const res = await h.execute(`
+    const qErr = await mcp.one.search_grid({ mode: "q" });
+    const xErr = await mcp.one.search_grid({ mode: "x" });
+    const hugeErr = await mcp.one.search_grid({ mode: "huge" });
+    return { q: qErr.text, x: xErr.text, huge: hugeErr.text };
+  `);
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 5000, `Expected fast large-schema hint matching, took ${elapsedMs}ms`);
+  const data = JSON.parse(res.content[0].text);
+  assert.match(data.q, /Hint — expected signature: mcp\.one\.search_grid\(\{ q\?: string,/);
+  assert.match(data.x, /Hint — expected signature: mcp\.one\.search_grid\(\{ x\?: number,/);
+  assert.match(data.huge, /Hint — expected signature: mcp\.one\.search_grid\(\{ path\?: string,/);
+  assert.doesNotMatch(data.huge, /expected signature: mcp\.one\.search_grid\(\{[^}]*\ba\?: string/);
 });

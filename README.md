@@ -220,7 +220,7 @@ flowchart TD
 | Per-server description budget | 4,000 chars (4K) | Presets: 2K / 4K / 8K / 16K (`1,024–16,384` in config) |
 | Code Mode read-only guard | Off | Blocks write/destructive tools via MCP annotations + write-verb heuristics |
 | Output compression | Off | 16K / 32K / 64K characters (not tokens); spill cap 10 MiB, 20 files / 24h TTL |
-| Code execution timeout | 30 s | Presets: 15 / 30 / 60 / 120 s |
+| Code execution timeout | 30 s | Presets: 15 / 30 / 60 / 120 / 300 s |
 
 </details>
 

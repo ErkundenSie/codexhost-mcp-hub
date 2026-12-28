@@ -256,13 +256,26 @@ export function compressTextPayload(text, maxChars) {
   if (looksJson) {
     try {
       const parsed = JSON.parse(trimmed);
-      const passes = [
+      const basePasses = [
         { maxArrayItems: 40, maxStringChars: 1200, maxDepth: 8 },
         { maxArrayItems: 16, maxStringChars: 500, maxDepth: 6 },
         { maxArrayItems: 6, maxStringChars: 220, maxDepth: 5 },
         { maxArrayItems: 3, maxStringChars: 120, maxDepth: 4 },
         { maxArrayItems: 2, maxStringChars: 64, maxDepth: 3 },
       ];
+      const dynamicPasses = [];
+      const seenStringCaps = new Set(basePasses.map((p) => p.maxStringChars));
+      for (const ratio of [0.85, 0.55, 0.35, 0.2, 0.11]) {
+        const cap = Math.floor(budget * ratio);
+        if (cap <= 1200 || seenStringCaps.has(cap)) continue;
+        seenStringCaps.add(cap);
+        dynamicPasses.push({
+          maxArrayItems: ratio >= 0.5 ? 100 : 60,
+          maxStringChars: cap,
+          maxDepth: 10,
+        });
+      }
+      const passes = [...dynamicPasses, ...basePasses];
       for (const opts of passes) {
         const candidate = JSON.stringify(trimJsonValue(parsed, opts));
         if (candidate.length <= budget) {
@@ -273,19 +286,76 @@ export function compressTextPayload(text, maxChars) {
           };
         }
       }
-      // Guarantee valid JSON fallback within budget even for extreme flat objects
-      const summary = JSON.stringify({
+      // Guarantee valid JSON fallback strictly within budget even for extreme flat objects
+      const baseWithPreviewLen = JSON.stringify({
         __truncated__: true,
         originalChars: str.length,
-        preview: truncateHeadTail(trimmed, Math.max(200, budget - 140)),
+        preview: "",
+      }).length;
+      const maxPreviewRawLen = Math.max(0, budget - baseWithPreviewLen);
+      if (maxPreviewRawLen > 0) {
+        const direct = JSON.stringify({
+          __truncated__: true,
+          originalChars: str.length,
+          preview: truncateHeadTail(trimmed, maxPreviewRawLen),
+        });
+        if (direct.length <= budget) {
+          return {
+            text: direct,
+            savedChars: Math.max(0, str.length - direct.length),
+            compressed: true,
+          };
+        }
+        let lo = 1;
+        let hi = maxPreviewRawLen - 1;
+        let best = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const cand = JSON.stringify({
+            __truncated__: true,
+            originalChars: str.length,
+            preview: truncateHeadTail(trimmed, mid),
+          });
+          if (cand.length <= budget) {
+            best = cand;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best) {
+          return {
+            text: best,
+            savedChars: Math.max(0, str.length - best.length),
+            compressed: true,
+          };
+        }
+      }
+      const minimalWithCount = JSON.stringify({
+        __truncated__: true,
+        originalChars: str.length,
       });
-      if (summary.length <= budget + 64) {
+      if (minimalWithCount.length <= budget) {
         return {
-          text: summary,
-          savedChars: Math.max(0, str.length - summary.length),
+          text: minimalWithCount,
+          savedChars: Math.max(0, str.length - minimalWithCount.length),
           compressed: true,
         };
       }
+      const minimal = '{"__truncated__":true}';
+      if (minimal.length <= budget) {
+        return {
+          text: minimal,
+          savedChars: Math.max(0, str.length - minimal.length),
+          compressed: true,
+        };
+      }
+      const containerFallback = budget >= 2 ? (Array.isArray(parsed) ? "[]" : "{}") : "0";
+      return {
+        text: containerFallback,
+        savedChars: Math.max(0, str.length - containerFallback.length),
+        compressed: containerFallback.length < str.length,
+      };
     } catch {
       // Fall back to plain-text head/tail truncation when not valid JSON
     }
@@ -355,7 +425,9 @@ export function compressToolCallResult(result, maxChars) {
           Math.min(origLen, remainingBudget - reserveForRest, Math.max(64, proportional)),
         );
         const out = compressTextPayload(block.text, share);
-        const finalText = out.text.length > remainingBudget ? truncateHeadTail(out.text, remainingBudget) : out.text;
+        const finalText = out.text.length > remainingBudget
+          ? (remainingBudget > 0 ? compressTextPayload(out.text, remainingBudget).text : "")
+          : out.text;
         const delta = Math.max(0, origLen - finalText.length);
         if (delta > 0) {
           compressed = true;
@@ -373,10 +445,12 @@ export function compressToolCallResult(result, maxChars) {
         for (let i = nextContent.length - 1; i >= 0 && toReclaim > 0; i--) {
           const block = nextContent[i];
           if (block?.type !== "text" || typeof block.text !== "string") continue;
-          const reclaimed = Math.min(toReclaim, block.text.length);
-          nextContent[i] = { ...block, text: truncateHeadTail(block.text, block.text.length - reclaimed) };
-          toReclaim -= reclaimed;
-          savedChars += reclaimed;
+          const targetLen = Math.max(0, block.text.length - toReclaim);
+          const nextText = targetLen > 0 ? compressTextPayload(block.text, targetLen).text : "";
+          const actualReclaimed = Math.max(0, block.text.length - nextText.length);
+          nextContent[i] = { ...block, text: nextText };
+          toReclaim = Math.max(0, toReclaim - actualReclaimed);
+          savedChars += actualReclaimed;
         }
         const notice = truncateHeadTail(note, noticeBudget);
         nextContent.push({ type: "text", text: notice });

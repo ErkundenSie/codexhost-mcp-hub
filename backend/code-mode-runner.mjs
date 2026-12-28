@@ -1034,9 +1034,12 @@ export function serializeHostError(err, fallback = "Host operation failed", fall
   }
 }
 
-async function runCode({ code, slugs = [], defaultSlug = "", timeoutMs = 30_000 }) {
+async function runCode({ code, slugs = [], defaultSlug = "", timeoutMs = 30_000, cappedFromTimeoutMs = null }) {
   const startedAt = Date.now();
   const maxTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
+  const clampedFromMs = Number.isFinite(Number(cappedFromTimeoutMs)) && Number(cappedFromTimeoutMs) > maxTimeoutMs
+    ? Math.round(Number(cappedFromTimeoutMs))
+    : null;
   const sandbox = Object.create(null);
   const decoders = new Map();
   let nextDecoderId = 1;
@@ -1121,7 +1124,10 @@ async function runCode({ code, slugs = [], defaultSlug = "", timeoutMs = 30_000 
       }
       const remaining = Math.max(0, maxTimeoutMs - (Date.now() - startedAt));
       if (ms > remaining) {
-        safeCallback(cb, false, `sleep(${ms}) exceeds remaining execution timeout (${remaining}ms)`);
+        const clampNote = clampedFromMs
+          ? `; requested timeoutMs (${clampedFromMs}ms) was capped to gateway limit (${maxTimeoutMs}ms)`
+          : "";
+        safeCallback(cb, false, `sleep(${ms}) exceeds remaining execution timeout (${remaining}ms of ${maxTimeoutMs}ms${clampNote})`);
         return;
       }
       const timer = setTimeout(() => safeCallback(cb, true, ""), Math.round(ms));

@@ -1632,12 +1632,13 @@ export function renderGatewayTab(ctx) {
       [64000, t("gatewayOutput64k")],
     ];
     const timeoutOptions = [
-      ...(![15, 30, 60, 120].includes(draftCodeTimeoutSec)
+      ...(![15, 30, 60, 120, 300].includes(draftCodeTimeoutSec)
         ? [[draftCodeTimeoutSec, t("gatewayCodeTimeoutSec", { n: draftCodeTimeoutSec })]] : []),
       [15, t("gatewayCodeTimeoutSec", { n: 15 })],
       [30, t("gatewayCodeTimeoutSec", { n: 30 })],
       [60, t("gatewayCodeTimeoutSec", { n: 60 })],
       [120, t("gatewayCodeTimeoutSec", { n: 120 })],
+      [300, t("gatewayCodeTimeoutSec", { n: 300 })],
     ];
     const descBudgetOptions = [
       ...(!PER_SERVER_DESC_BUDGET_PRESETS.includes(draftDescBudget)

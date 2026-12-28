@@ -122,3 +122,89 @@ test("plain-text compression and collapsed notices respect tiny and multi-block 
     assert.equal(raw.content[1].text.length, 500);
   }
 });
+
+test("budget-aware JSON compression retains large string fields proportionally instead of over-compressing to 1200 chars", async () => {
+  const { compressTextPayload } = await import("../backend/gateway-output.mjs");
+  const threeFilePayload = JSON.stringify({
+    fileA: "a".repeat(18_000),
+    fileB: "b".repeat(18_000),
+    fileC: "c".repeat(16_000),
+  });
+  const res32k = compressTextPayload(threeFilePayload, 32_000);
+  assert.equal(res32k.compressed, true);
+  assert.ok(res32k.text.length <= 32_000, `Expected <= 32000, got ${res32k.text.length}`);
+  assert.ok(res32k.text.length >= 15_000, `Expected budget-aware retention >= 15000 chars, got ${res32k.text.length}`);
+  const parsed32k = JSON.parse(res32k.text);
+  assert.ok(parsed32k.fileA.length > 4000, `Expected fileA > 4000 chars, got ${parsed32k.fileA.length}`);
+
+  const singleFieldPayload = JSON.stringify({ stdout: "z".repeat(50_000) });
+  const resSingle = compressTextPayload(singleFieldPayload, 32_000);
+  assert.equal(resSingle.compressed, true);
+  assert.ok(resSingle.text.length <= 32_000);
+  assert.ok(resSingle.text.length >= 24_000, `Expected single-field retention >= 24000 chars, got ${resSingle.text.length}`);
+  assert.ok(JSON.parse(resSingle.text).stdout.length > 20_000);
+});
+
+test("JSON compression fallback strictly fits tight budgets and always produces valid JSON", async () => {
+  const { compressTextPayload, compressToolCallResult } = await import("../backend/gateway-output.mjs");
+  const flat500 = JSON.stringify(
+    Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`flat_property_name_${i}`, `flat_value_payload_${i}`])),
+  );
+  const escapedPayload = JSON.stringify({
+    raw: '"quoted\\backslash\nnewline\ttab"'.repeat(400),
+    ...Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`escaped_key_${i}`, `"v\\${i}\n\t"${"\\\"".repeat(12)}`])),
+  });
+  const arrayPayload = JSON.stringify(
+    Array.from({ length: 200 }, (_, i) => ({ item: `entry_${i}`, note: '"quote\\slash\n"'.repeat(10) })),
+  );
+
+  for (const [kind, payload] of [["object", flat500], ["object", escapedPayload], ["array", arrayPayload]]) {
+    for (const budget of [1, 2, 8, 16, 21, 22, 48, 80, 128, 256]) {
+      const out = compressTextPayload(payload, budget);
+      assert.equal(out.compressed, true);
+      assert.ok(out.text.length <= budget, `compressTextPayload length ${out.text.length} exceeded budget ${budget}`);
+      const parsed = JSON.parse(out.text);
+      if (budget >= 22) {
+        assert.equal(parsed.__truncated__, true, `expected fallback summary for ${kind} budget ${budget}`);
+      } else if (budget >= 2) {
+        assert.deepEqual(parsed, kind === "array" ? [] : {});
+      } else {
+        assert.equal(parsed, 0);
+      }
+
+      const wrapped = compressToolCallResult({ content: [{ type: "text", text: payload }] }, budget);
+      const text = wrapped.result.content[0].text;
+      assert.ok(text.length <= budget, `compressToolCallResult length ${text.length} exceeded budget ${budget}`);
+      const wrappedParsed = JSON.parse(text);
+      if (budget >= 22) {
+        assert.equal(wrappedParsed.__truncated__, true);
+      } else if (budget >= 2) {
+        assert.deepEqual(wrappedParsed, kind === "array" ? [] : {});
+      } else {
+        assert.equal(wrappedParsed, 0);
+      }
+    }
+  }
+});
+
+test("multi-block compression preserves valid JSON during collapsed-block space reclamation", async () => {
+  const { compressToolCallResult } = await import("../backend/gateway-output.mjs");
+  const raw = {
+    content: [
+      { type: "text", text: JSON.stringify({ a: "x".repeat(1000) }) },
+      { type: "text", text: "ok" },
+    ],
+  };
+  for (const budget of [64, 80, 96, 100, 128, 256]) {
+    const res = compressToolCallResult(raw, budget);
+    assert.equal(res.compressed, true);
+    const totalChars = res.result.content
+      .filter((b) => b?.type === "text" && typeof b.text === "string")
+      .reduce((sum, b) => sum + b.text.length, 0);
+    assert.ok(totalChars <= budget, `total chars ${totalChars} exceeded budget ${budget}`);
+    assert.doesNotThrow(
+      () => JSON.parse(res.result.content[0].text),
+      `block 0 must remain valid JSON for budget ${budget}, got: ${res.result.content[0].text}`,
+    );
+  }
+});

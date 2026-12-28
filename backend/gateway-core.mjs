@@ -114,7 +114,11 @@ function truncateToolDescription(text, maxChars, { collapseWhitespace = false } 
 }
 const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CATALOG_ERROR_COOLDOWN_MS = 60 * 1000;
-const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param|invalid argument|unknown method)\b/i;
+const CATALOG_HEAL_ERR_RE = /\b(?:unknown tool|tool\b[^\n]{0,80}\bnot found|method not found|invalid param(?:eter)?s?|invalid arguments?|unknown method)\b/i;
+const PARAM_HINT_ERR_RE = new RegExp(
+  `${CATALOG_HEAL_ERR_RE.source}|\\b(?:missing(?:\\s+(?:or\\s+invalid|required))?\\s+(?:param(?:eter)?s?|arguments?|fields?|propert(?:y|ies))|required\\s+(?:param(?:eter)?s?|arguments?|fields?|propert(?:y|ies))|(?:unknown|unexpected)\\s+(?:param(?:eter)?s?|arguments?|fields?|propert(?:y|ies)))\\b|\\bpass\\s+\`[A-Za-z_][\\w-]*\``,
+  "i",
+);
 const SESSION_ID_PREFIX = "mshs1.";
 const MAX_ACTIVE_SESSIONS = 1024;
 const MAX_REVOKED_SESSIONS = 2048;
@@ -217,23 +221,159 @@ function renderType(schema, depth, budget) {
   return "any";
 }
 
-export function formatCompactParamsSignature(inputSchema, maxProps = 12) {
+function formatOmittedFieldsMarker(omittedTotal, omittedRequired = 0) {
+  if (omittedTotal <= 0) return "";
+  return omittedRequired > 0
+    ? `/* +${omittedTotal} more (${omittedRequired} required) */`
+    : `/* +${omittedTotal} more */`;
+}
+
+function degradeVerboseSignatureItems(items, maxContentChars) {
+  let total = 0;
+  const candidates = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    total += item.part.length + (i > 0 ? 2 : 0);
+    const savings = item.part.length - item.compactPart.length;
+    if (savings > 0) {
+      candidates.push({ idx: i, savings, isRequired: item.isRequired });
+    }
+  }
+  if (total <= maxContentChars || candidates.length === 0) return total;
+  candidates.sort((a, b) => {
+    if (b.savings !== a.savings) return b.savings - a.savings;
+    if (a.isRequired !== b.isRequired) return a.isRequired ? 1 : -1;
+    return a.idx - b.idx;
+  });
+  for (const cand of candidates) {
+    if (total <= maxContentChars) break;
+    items[cand.idx].part = items[cand.idx].compactPart;
+    total -= cand.savings;
+  }
+  return total;
+}
+
+export function formatCompactParamsSignature(inputSchema, maxProps = 12, { maxChars = 480, priorityKeys = null } = {}) {
   const props = inputSchema?.properties && typeof inputSchema.properties === "object"
     ? Object.entries(inputSchema.properties)
     : [];
   if (props.length === 0) return "";
   const reqSet = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
+  const prioritySet = priorityKeys ? new Set(priorityKeys) : null;
+  const requiredProps = [];
+  const priorityOptionalProps = [];
+  const otherOptionalProps = [];
+  for (const entry of props) {
+    const [key] = entry;
+    if (reqSet.has(key)) requiredProps.push(entry);
+    else if (prioritySet?.has(key)) priorityOptionalProps.push(entry);
+    else otherOptionalProps.push(entry);
+  }
+  const priorityProps = [...requiredProps, ...priorityOptionalProps];
+  const effectiveMaxProps = Math.max(maxProps, priorityProps.length);
+  const budget = Math.max(64, Number(maxChars) || 480);
+
+  const makeItem = ([key, value], isRequired) => {
+    const prefix = fieldName(key) + (isRequired ? ": " : "?: ");
+    const fullPart = prefix + formatSchemaType(value);
+    const compactPart = prefix + "unknown";
+    return {
+      key,
+      isRequired,
+      fullPart,
+      compactPart,
+      part: fullPart.length <= budget ? fullPart : compactPart,
+    };
+  };
+
+  const priorityItems = priorityProps.map((entry) => makeItem(entry, reqSet.has(entry[0])));
+  const optionalCandidates = otherOptionalProps.slice(0, Math.max(0, effectiveMaxProps - priorityProps.length));
+
+  if (props.length <= effectiveMaxProps) {
+    const allItems = [
+      ...priorityItems.map((item) => ({ ...item, part: item.fullPart })),
+      ...optionalCandidates.map((entry) => {
+        const item = makeItem(entry, false);
+        return { ...item, part: item.fullPart };
+      }),
+    ];
+    let allFullLen = 0;
+    let allCompactLen = 0;
+    for (let i = 0; i < allItems.length; i++) {
+      const sep = i > 0 ? 2 : 0;
+      allFullLen += sep + allItems[i].fullPart.length;
+      allCompactLen += sep + Math.min(allItems[i].fullPart.length, allItems[i].compactPart.length);
+    }
+    if (allFullLen <= budget) {
+      return allItems.map((item) => item.fullPart).join(", ");
+    }
+    if (allCompactLen <= budget) {
+      degradeVerboseSignatureItems(allItems, budget);
+      return allItems.map((item) => item.part).join(", ");
+    }
+  }
+
+  const optionalMarkerReserve = otherOptionalProps.length > 0
+    ? 2 + formatOmittedFieldsMarker(otherOptionalProps.length, 0).length
+    : 0;
+  const priorityLen = degradeVerboseSignatureItems(priorityItems, Math.max(0, budget - optionalMarkerReserve));
+
   const parts = [];
   let used = 0;
-  for (const [key, value] of props.slice(0, maxProps)) {
-    const prefix = fieldName(key) + (reqSet.has(key) ? ": " : "?: ");
-    let part = prefix + formatSchemaType(value);
-    if (used + part.length > 480) part = prefix + "unknown";
-    if (used + part.length > 480) break;
-    parts.push(part);
-    used += part.length + 2;
+  let includedRequired = 0;
+  const totalRequired = requiredProps.length;
+
+  if (priorityLen + optionalMarkerReserve <= budget) {
+    for (const item of priorityItems) {
+      parts.push(item.part);
+      if (item.isRequired) includedRequired += 1;
+    }
+    used = priorityLen;
+  } else {
+    for (const item of priorityItems) {
+      const sep = parts.length > 0 ? 2 : 0;
+      const remTotalAfter = props.length - (parts.length + 1);
+      const remReqAfter = totalRequired - (includedRequired + (item.isRequired ? 1 : 0));
+      const markerAfter = formatOmittedFieldsMarker(remTotalAfter, remReqAfter);
+      const markerExtra = markerAfter ? 2 + markerAfter.length : 0;
+      let candidate = item.part;
+      if (used + sep + candidate.length + markerExtra > budget) {
+        candidate = item.compactPart;
+      }
+      if (used + sep + candidate.length + markerExtra > budget) {
+        continue;
+      }
+      parts.push(candidate);
+      used += sep + candidate.length;
+      if (item.isRequired) includedRequired += 1;
+    }
   }
-  if (props.length > parts.length) parts.push(`/* +${props.length - parts.length} more */`);
+
+  if (includedRequired === totalRequired) {
+    for (const [key, value] of optionalCandidates) {
+      if (parts.length >= effectiveMaxProps) break;
+      const sep = parts.length > 0 ? 2 : 0;
+      const remTotalAfter = props.length - (parts.length + 1);
+      const markerAfter = formatOmittedFieldsMarker(remTotalAfter, 0);
+      const markerExtra = markerAfter ? 2 + markerAfter.length : 0;
+      const prefix = fieldName(key) + "?: ";
+      let candidate = prefix + formatSchemaType(value);
+      if (used + sep + candidate.length + markerExtra > budget) {
+        candidate = prefix + "unknown";
+      }
+      if (used + sep + candidate.length + markerExtra > budget) {
+        break;
+      }
+      parts.push(candidate);
+      used += sep + candidate.length;
+    }
+  }
+
+  const omittedTotal = props.length - parts.length;
+  const omittedRequired = totalRequired - includedRequired;
+  if (omittedTotal > 0) {
+    parts.push(formatOmittedFieldsMarker(omittedTotal, omittedRequired));
+  }
   return parts.join(", ");
 }
 
@@ -244,20 +384,138 @@ export function formatCompactOutputType(outputSchema, { maxProps = 10, maxChars 
     : [];
   if (props.length > 0) {
     const reqSet = new Set(Array.isArray(outputSchema.required) ? outputSchema.required : []);
-    const parts = [];
-    let used = 4; // "{  }"
+    const requiredProps = props.filter(([k]) => reqSet.has(k));
+    const optionalProps = props.filter(([k]) => !reqSet.has(k));
+    const totalRequired = requiredProps.length;
     const budget = Math.max(48, Number(maxChars) || 240);
-    for (const [key, value] of props.slice(0, maxProps)) {
-      const prefix = fieldName(key) + (reqSet.has(key) ? ": " : "?: ");
-      let part = prefix + formatSchemaType(value);
-      if (used + part.length > budget) part = prefix + "unknown";
-      if (used + part.length > budget) break;
-      parts.push(part);
-      used += part.length + 2;
+    const contentBudget = budget - 4; // "{  }"
+
+    // Preserve declared order when all properties fit (full or degraded) without truncation.
+    if (props.length <= maxProps) {
+      const declaredItems = props.map(([key, value]) => {
+        const isRequired = reqSet.has(key);
+        const prefix = fieldName(key) + (isRequired ? ": " : "?: ");
+        const fullPart = prefix + formatSchemaType(value);
+        const compactPart = prefix + "unknown";
+        return { key, isRequired, fullPart, compactPart, part: fullPart };
+      });
+      let allFullLen = 0;
+      let allCompactLen = 0;
+      for (let i = 0; i < declaredItems.length; i++) {
+        const sep = i > 0 ? 2 : 0;
+        allFullLen += sep + declaredItems[i].fullPart.length;
+        allCompactLen += sep + Math.min(declaredItems[i].fullPart.length, declaredItems[i].compactPart.length);
+      }
+      if (allFullLen <= contentBudget) {
+        return `{ ${declaredItems.map((item) => item.fullPart).join(", ")} }`;
+      }
+      if (allCompactLen <= contentBudget) {
+        degradeVerboseSignatureItems(declaredItems, contentBudget);
+        return `{ ${declaredItems.map((item) => item.part).join(", ")} }`;
+      }
     }
-    if (parts.length === 0) return "";
-    if (props.length > parts.length) parts.push(`/* +${props.length - parts.length} more */`);
-    return `{ ${parts.join(", ")} }`;
+
+    const renderDeclaredOrder = () => {
+      const parts = [];
+      let used = 4; // "{  }"
+      let includedRequired = 0;
+      for (const [key, value] of props.slice(0, maxProps)) {
+        const isRequired = reqSet.has(key);
+        const sep = parts.length > 0 ? 2 : 0;
+        const remTotalAfter = props.length - (parts.length + 1);
+        const remReqAfter = totalRequired - (includedRequired + (isRequired ? 1 : 0));
+        const markerAfter = formatOmittedFieldsMarker(remTotalAfter, remReqAfter);
+        const markerExtra = markerAfter ? 2 + markerAfter.length : 0;
+        const prefix = fieldName(key) + (isRequired ? ": " : "?: ");
+        let part = prefix + formatSchemaType(value);
+        if (used + sep + part.length + markerExtra > budget) part = prefix + "unknown";
+        if (used + sep + part.length + markerExtra > budget) break;
+        parts.push(part);
+        used += sep + part.length;
+        if (isRequired) includedRequired += 1;
+      }
+      return { parts, includedRequired };
+    };
+
+    const renderRequiredFirst = () => {
+      const effectiveMaxProps = Math.max(maxProps, requiredProps.length);
+      const requiredItems = requiredProps.map(([key, value]) => {
+        const prefix = fieldName(key) + ": ";
+        const fullPart = prefix + formatSchemaType(value);
+        const compactPart = prefix + "unknown";
+        return {
+          key,
+          isRequired: true,
+          fullPart,
+          compactPart,
+          part: fullPart.length <= contentBudget ? fullPart : compactPart,
+        };
+      });
+      const optionalCandidates = optionalProps.slice(0, Math.max(0, effectiveMaxProps - requiredProps.length));
+      const optMarkerReserve = optionalProps.length > 0
+        ? 2 + formatOmittedFieldsMarker(optionalProps.length, 0).length
+        : 0;
+      const requiredLen = degradeVerboseSignatureItems(requiredItems, Math.max(0, contentBudget - optMarkerReserve));
+
+      const parts = [];
+      let used = 4; // "{  }"
+      let includedRequired = 0;
+      if (requiredLen + optMarkerReserve <= contentBudget) {
+        for (const item of requiredItems) {
+          parts.push(item.part);
+          includedRequired += 1;
+        }
+        used = 4 + requiredLen;
+      } else {
+        for (const item of requiredItems) {
+          const sep = parts.length > 0 ? 2 : 0;
+          const remTotalAfter = props.length - (parts.length + 1);
+          const remReqAfter = totalRequired - (includedRequired + 1);
+          const markerAfter = formatOmittedFieldsMarker(remTotalAfter, remReqAfter);
+          const markerExtra = markerAfter ? 2 + markerAfter.length : 0;
+          let candidate = item.part;
+          if (used + sep + candidate.length + markerExtra > budget) {
+            candidate = item.compactPart;
+          }
+          if (used + sep + candidate.length + markerExtra > budget) {
+            continue;
+          }
+          parts.push(candidate);
+          used += sep + candidate.length;
+          includedRequired += 1;
+        }
+      }
+
+      if (includedRequired === totalRequired) {
+        for (const [key, value] of optionalCandidates) {
+          if (parts.length >= effectiveMaxProps) break;
+          const sep = parts.length > 0 ? 2 : 0;
+          const remTotalAfter = props.length - (parts.length + 1);
+          const markerAfter = formatOmittedFieldsMarker(remTotalAfter, 0);
+          const markerExtra = markerAfter ? 2 + markerAfter.length : 0;
+          const prefix = fieldName(key) + "?: ";
+          let candidate = prefix + formatSchemaType(value);
+          if (used + sep + candidate.length + markerExtra > budget) {
+            candidate = prefix + "unknown";
+          }
+          if (used + sep + candidate.length + markerExtra > budget) {
+            break;
+          }
+          parts.push(candidate);
+          used += sep + candidate.length;
+        }
+      }
+      return { parts, includedRequired };
+    };
+
+    const rendered = totalRequired > 0 ? renderRequiredFirst() : renderDeclaredOrder();
+    const omittedTotal = props.length - rendered.parts.length;
+    const omittedRequired = totalRequired - rendered.includedRequired;
+    if (rendered.parts.length === 0 && omittedRequired === 0) return "";
+    if (omittedTotal > 0) {
+      rendered.parts.push(formatOmittedFieldsMarker(omittedTotal, omittedRequired));
+    }
+    return `{ ${rendered.parts.join(", ")} }`;
   }
   const formatted = formatSchemaType(outputSchema);
   if (!formatted || formatted === "any" || formatted === "unknown" || formatted === "object") return "";
@@ -1096,7 +1354,9 @@ async function readStreamableSseUntilId(resp, targetId, maxBytes = MAX_HTTP_UPST
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`Upstream HTTP SSE response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+        const limitErr = new Error(`Upstream HTTP SSE response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+        limitErr.isLimitError = true;
+        throw limitErr;
       }
       buffer += decoder.decode(value, { stream: true });
       let idx;
@@ -1138,7 +1398,9 @@ async function readBoundedResponseText(resp, maxBytes = MAX_HTTP_UPSTREAM_BYTES)
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`Upstream HTTP response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+        const limitErr = new Error(`Upstream HTTP response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+        limitErr.isLimitError = true;
+        throw limitErr;
       }
       chunks.push(Buffer.from(value));
     }
@@ -1146,6 +1408,152 @@ async function readBoundedResponseText(resp, maxBytes = MAX_HTTP_UPSTREAM_BYTES)
     reader.releaseLock();
   }
   return Buffer.concat(chunks).toString("utf8");
+}
+
+const TRANSIENT_SOCKET_ERROR_CODES = new Set([
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+]);
+
+function formatFetchError(err) {
+  if (!(err instanceof Error)) {
+    const wrapped = new Error(String(err));
+    wrapped.isTransportError = true;
+    return wrapped;
+  }
+  if (
+    err.name === "AbortError" ||
+    err.code === "ABORT_ERR" ||
+    err.code === "REQUEST_CANCELLED" ||
+    err.code === "GATEWAY_SCOPE_CHANGED" ||
+    err.httpStatus ||
+    err.rpcError ||
+    err.isLimitError
+  ) {
+    return err;
+  }
+  const cause = err.cause;
+  if (!cause || typeof cause !== "object") {
+    err.isTransportError = true;
+    return err;
+  }
+  const parts = [];
+  if (typeof cause.code === "string" && cause.code) parts.push(cause.code);
+  if (typeof cause.message === "string" && cause.message && cause.message !== err.message) {
+    parts.push(cause.message);
+  }
+  if (parts.length === 0) {
+    err.isTransportError = true;
+    return err;
+  }
+  const detail = parts.join(": ");
+  if (err.message.includes(detail)) {
+    if (typeof cause.code === "string" && cause.code && !err.causeCode) err.causeCode = cause.code;
+    err.isTransportError = true;
+    return err;
+  }
+  const wrapped = new Error(`${err.message} (${detail})`, { cause });
+  if (typeof cause.code === "string" && cause.code) wrapped.causeCode = cause.code;
+  wrapped.isTransportError = true;
+  return wrapped;
+}
+
+function isTransientSocketDisconnect(err) {
+  if (!err || typeof err !== "object") return false;
+  if (
+    err.rpcError ||
+    err.httpStatus ||
+    err.name === "AbortError" ||
+    err.code === "ABORT_ERR" ||
+    err.code === "REQUEST_CANCELLED" ||
+    err.code === "GATEWAY_SCOPE_CHANGED" ||
+    err.isLimitError
+  ) {
+    return false;
+  }
+  const code = err.causeCode || err.cause?.code || err.code;
+  if (typeof code === "string" && TRANSIENT_SOCKET_ERROR_CODES.has(code)) return true;
+  if (!err.isTransportError) return false;
+  const msg = String(err.cause?.message || err.message || "");
+  return /other side closed|socket hang up|ECONNRESET|EPIPE/i.test(msg);
+}
+
+const APP_LEVEL_400_EXCLUSION_RE =
+  /\b(?:parameter|param|argument|arg|field|property|config(?:uration)?|already\s+exists|duplicate|limit|quota|permission|forbidden)\b/i;
+const TRANSPORT_400_EXACT_RE = new RegExp(
+  "^(?:" +
+    "(?:missing|required|invalid|unknown|expired|unrecognized|terminated|closed|bad|no\\s+valid)" +
+    "(?:\\s+or\\s+(?:missing|required|invalid|unknown|expired|unrecognized|terminated|closed|bad))?" +
+    "\\s+(?:the\\s+)?[`\"']?mcp-session-id[`\"']?(?:\\s+header)?(?:\\s+provided)?" +
+  "|" +
+    "(?:the\\s+)?[`\"']?mcp-session-id[`\"']?(?:\\s+header)?\\s+(?:is\\s+|was\\s+|has\\s+)?" +
+    "(?:missing|required|invalid|unknown|expired|not\\s+found|unrecognized|terminated|closed|rejected)" +
+  "|" +
+    "no\\s+valid\\s+session\\s+id\\s+provided" +
+  ")$",
+  "i",
+);
+const AMBIGUOUS_400_EXACT_RE = new RegExp(
+  "^(?:" +
+    "(?:invalid|expired|unknown|unrecognized|missing|no\\s+valid|terminated|closed)" +
+    "(?:\\s+or\\s+(?:invalid|expired|unknown|missing|terminated|closed))?" +
+    "\\s+(?:mcp\\s+)?session(?:\\s+id)?(?:\\s+provided)?" +
+  "|" +
+    "(?:mcp\\s+)?session(?:\\s+id)?\\s+(?:is\\s+|was\\s+|has\\s+)?" +
+    "(?:not\\s+found|expired|invalid|unknown|missing|required|terminated|closed)" +
+  ")$",
+  "i",
+);
+
+function normalizeHttp400SessionMessage(rawBody) {
+  let msg = String(rawBody || "").trim();
+  if (!msg) return "";
+  if (msg.startsWith("{") && msg.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(msg);
+      const extracted =
+        (typeof parsed?.error?.message === "string" && parsed.error.message) ||
+        (typeof parsed?.error === "string" && parsed.error) ||
+        (typeof parsed?.message === "string" && parsed.message) ||
+        "";
+      if (extracted) msg = extracted.trim();
+    } catch {
+      // Keep raw body when not valid JSON
+    }
+  }
+  msg = msg.replace(/\s+/g, " ").trim();
+  // Strip standard HTTP/transport error wrapper prefixes only.
+  for (let i = 0; i < 3; i++) {
+    const stripped = msg.replace(/^(?:(?:upstream\s+)?http\s+400|bad\s+request|error)\s*[:\-]\s*/i, "");
+    if (stripped === msg) break;
+    msg = stripped.trim();
+  }
+  return msg.replace(/[.!]+$/, "").trim();
+}
+
+function classifyExpiredSessionHttpError(err) {
+  if (!err?.httpStatus) return null;
+  if (err.httpStatus === 404) return "expired-404";
+  if (err.httpStatus !== 400) return null;
+  const body = typeof err.httpBody === "string"
+    ? err.httpBody
+    : String(err.message || "").replace(/^Upstream HTTP \d+(?::\s*)?/i, "");
+  if (!body) return null;
+  // Always fail closed on application/parameter/config errors before matching transport session patterns.
+  if (APP_LEVEL_400_EXCLUSION_RE.test(body)) return null;
+  const normalized = normalizeHttp400SessionMessage(body);
+  if (!normalized || APP_LEVEL_400_EXCLUSION_RE.test(normalized)) return null;
+  if (TRANSPORT_400_EXACT_RE.test(normalized)) {
+    return "transport-400";
+  }
+  if (AMBIGUOUS_400_EXACT_RE.test(normalized)) {
+    return "ambiguous-400";
+  }
+  return null;
 }
 
 /**
@@ -1164,6 +1572,7 @@ class HttpUpstreamWorker {
     this.status = "ready";
     this.sessionId = null;
     this.initialized = false;
+    this.sessionGeneration = 0;
     this.initPromise = null;
     this.nextRpcId = 1;
     this.lastError = null;
@@ -1247,41 +1656,119 @@ class HttpUpstreamWorker {
     return headers;
   }
 
-  async #postStreamable(url, payload, timeoutMs, externalSignal = null, beforeDispatch = null) {
+  #invalidateSession(expectedGeneration = undefined) {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.sessionGeneration) {
+      return false;
+    }
+    this.sessionId = null;
+    this.initialized = false;
+    this.sessionGeneration += 1;
+    return true;
+  }
+
+  async #postStreamable(
+    url,
+    payload,
+    timeoutMs,
+    externalSignal = null,
+    beforeDispatch = null,
+    attemptRef = null,
+    { requireInitialized = false } = {},
+  ) {
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort();
       else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
+    const deadline = Date.now() + timeoutMs;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-      const headers = await waitWithSignal(this.#buildHeaders(), controller.signal);
+      let headers;
+      let activeSessionId;
+      let activeGeneration;
+      let activeInitialized;
+      if (requireInitialized) {
+        const MAX_SESSION_ALIGN_ATTEMPTS = 4;
+        let aligned = false;
+        for (let tries = 0; tries < MAX_SESSION_ALIGN_ATTEMPTS; tries++) {
+          if (controller.signal.aborted) throw requestCancelledError();
+          const remainingMs = Math.max(1, deadline - Date.now());
+          await waitWithSignal(
+            this.#ensureStreamableInitialized(url, Math.min(remainingMs, DEFAULT_INIT_TIMEOUT_MS)),
+            controller.signal,
+          );
+          const initGeneration = this.sessionGeneration;
+          headers = await waitWithSignal(this.#buildHeaders(), controller.signal);
+          if (this.initialized && this.sessionGeneration === initGeneration) {
+            activeSessionId = this.sessionId;
+            activeGeneration = this.sessionGeneration;
+            activeInitialized = this.initialized;
+            aligned = true;
+            break;
+          }
+        }
+        if (!aligned) {
+          throw new Error(`Upstream "${this.server.name}" session changed repeatedly before dispatch`);
+        }
+      } else {
+        headers = await waitWithSignal(this.#buildHeaders(), controller.signal);
+        activeSessionId = this.sessionId;
+        activeGeneration = this.sessionGeneration;
+        activeInitialized = this.initialized;
+      }
+
+      // Synchronously align the dispatched mcp-session-id header with the captured session generation.
+      if (payload.method !== "initialize") {
+        if (activeSessionId) headers["mcp-session-id"] = activeSessionId;
+        else delete headers["mcp-session-id"];
+      }
       beforeDispatch?.();
-      const resp = await fetch(url, {
-        redirect: "error",
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const nextSession = resp.headers.get("mcp-session-id");
-      if (resp.ok && payload.method === "initialize" && nextSession) this.sessionId = nextSession;
+      if (attemptRef) {
+        attemptRef.generation = activeGeneration;
+        attemptRef.sessionId = activeSessionId;
+        attemptRef.initialized = activeInitialized;
+        attemptRef.dispatched = true;
+      }
+      let resp;
+      try {
+        resp = await fetch(url, {
+          redirect: "error",
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        throw formatFetchError(err);
+      }
+      const nextSession = resp.headers.get("mcp-session-id") || null;
       if (!resp.ok) {
         const text = await readBoundedResponseText(resp).catch(() => "");
         const err = new Error(`Upstream HTTP ${resp.status}${text ? `: ${text.slice(0, 240)}` : ""}`);
         err.httpStatus = resp.status;
+        err.httpBody = text.slice(0, 512);
         throw err;
       }
       const ct = String(resp.headers.get("content-type") || "").toLowerCase();
       if (ct.includes("text/event-stream") && payload.id !== undefined) {
-        const msgs = await readStreamableSseUntilId(resp, payload.id);
-        return { resp, msgs };
+        let msgs;
+        try {
+          msgs = await readStreamableSseUntilId(resp, payload.id);
+        } catch (err) {
+          throw formatFetchError(err);
+        }
+        return { resp, msgs, nextSession };
       }
-      const text = await readBoundedResponseText(resp);
+      let text;
+      try {
+        text = await readBoundedResponseText(resp);
+      } catch (err) {
+        throw formatFetchError(err);
+      }
       const msgs = parseJsonRpcResponseText(text);
-      return { resp, msgs };
+      return { resp, msgs, nextSession };
     } finally {
       clearTimeout(timer);
       if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
@@ -1291,9 +1778,10 @@ class HttpUpstreamWorker {
   async #ensureStreamableInitialized(url, timeoutMs) {
     if (this.initPromise) return this.initPromise;
     if (this.initialized) return;
+    const startGen = this.sessionGeneration;
     this.initPromise = (async () => {
       const id = this.nextRpcId++;
-      const { msgs } = await this.#postStreamable(
+      const { msgs, nextSession } = await this.#postStreamable(
         url,
         {
           jsonrpc: "2.0",
@@ -1312,10 +1800,15 @@ class HttpUpstreamWorker {
       if (reply?.error) {
         throw Object.assign(new Error(reply.error.message || "Upstream initialize error"), { rpcError: reply.error });
       }
+      if (this.sessionGeneration !== startGen) {
+        throw new Error(`Upstream "${this.server.name}" session reset during initialization`);
+      }
       this.serverInstructions = typeof reply?.result?.instructions === "string" && reply.result.instructions.trim()
         ? truncateToolDescription(reply.result.instructions.trim(), 2000)
         : null;
+      if (nextSession) this.sessionId = nextSession;
       this.initialized = true;
+      this.sessionGeneration += 1;
       // Fire notifications/initialized best-effort
       await this.#postStreamable(
         url,
@@ -1495,13 +1988,18 @@ class HttpUpstreamWorker {
       try {
         const headers = await waitWithSignal(this.#buildHeaders(), requestSignal);
         authorize?.();
-        const postResp = await fetch(endpoint, {
-          method: "POST",
-          redirect: "error",
-          signal: requestSignal,
-          headers,
-          body: JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, ...(rpcParams !== undefined ? { params: rpcParams } : {}) }),
-        });
+        let postResp;
+        try {
+          postResp = await fetch(endpoint, {
+            method: "POST",
+            redirect: "error",
+            signal: requestSignal,
+            headers,
+            body: JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, ...(rpcParams !== undefined ? { params: rpcParams } : {}) }),
+          });
+        } catch (err) {
+          throw formatFetchError(err);
+        }
         if (!postResp.ok) {
           await postResp.body?.cancel();
           throw new Error(`Upstream SSE POST HTTP ${postResp.status}`);
@@ -1573,7 +2071,11 @@ class HttpUpstreamWorker {
     this.ssePending.clear();
   }
 
-  async request(method, params, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null } = {}) {
+  async request(
+    method,
+    params,
+    { timeoutMs = DEFAULT_CALL_TIMEOUT_MS, countCall = false, signal = null, beforeDispatch = null, retryOnTransientDisconnect = false } = {},
+  ) {
     const url = expandVscodeUserHome(String(this.server?.transport?.url || "").trim(), this.home);
     if (!url) throw new Error(`Upstream "${this.server?.name || "unknown"}" is missing URL`);
     if (signal?.aborted) throw requestCancelledError();
@@ -1587,8 +2089,7 @@ class HttpUpstreamWorker {
       if (this.server.transport.type === "sse") {
         result = await this.#requestViaLegacySse(url, method, params, timeoutMs, signal, beforeDispatch);
       } else {
-        const executeStreamable = async () => {
-          await waitWithSignal(this.#ensureStreamableInitialized(url, Math.min(timeoutMs, DEFAULT_INIT_TIMEOUT_MS)), signal);
+        const executeStreamable = async (attemptRef = null) => {
           const id = this.nextRpcId++;
           const { msgs } = await this.#postStreamable(
             url,
@@ -1596,6 +2097,8 @@ class HttpUpstreamWorker {
             timeoutMs,
             signal,
             beforeDispatch,
+            attemptRef,
+            { requireInitialized: true },
           );
           const reply = msgs.find((m) => m?.id === id);
           if (!reply) throw new Error(`Upstream "${this.server.name}" returned empty JSON-RPC response`);
@@ -1604,14 +2107,46 @@ class HttpUpstreamWorker {
           }
           return reply.result;
         };
+        const canRetryDisconnect = Boolean(
+          retryOnTransientDisconnect ||
+          method === "tools/list" ||
+          method === "ping" ||
+          method === "prompts/list" ||
+          method === "resources/list",
+        );
+        const attempt = { generation: null, sessionId: null, initialized: false, dispatched: false };
         try {
-          result = await executeStreamable();
+          result = await executeStreamable(attempt);
         } catch (err) {
-          // Recover transparently once if remote session expired (HTTP 404)
-          if (this.sessionId && err?.httpStatus === 404) {
-            this.sessionId = null;
-            this.initialized = false;
-            result = await executeStreamable();
+          const sessionErrKind = attempt.dispatched && attempt.sessionId
+            ? classifyExpiredSessionHttpError(err)
+            : null;
+          if (sessionErrKind === "expired-404" || sessionErrKind === "transport-400") {
+            // Recover transparently once on MCP transport session expiration/rejection;
+            // generation check avoids invalidating a newer session established concurrently.
+            this.#invalidateSession(attempt.generation);
+            if (!signal?.aborted) {
+              result = await executeStreamable();
+            } else {
+              throw err;
+            }
+          } else if (sessionErrKind === "ambiguous-400") {
+            // Never auto-replay mutating tools on ambiguous HTTP 400 responses.
+            if (canRetryDisconnect && !signal?.aborted) {
+              this.#invalidateSession(attempt.generation);
+              result = await executeStreamable();
+            } else {
+              throw err;
+            }
+          } else if (attempt.dispatched && attempt.initialized && isTransientSocketDisconnect(err)) {
+            // Reset stale session/keep-alive state only if this request's session generation is still active;
+            // only auto-retry explicitly non-mutating requests so writes are never double-dispatched.
+            this.#invalidateSession(attempt.generation);
+            if (canRetryDisconnect && !signal?.aborted) {
+              result = await executeStreamable();
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -1632,8 +2167,7 @@ class HttpUpstreamWorker {
   }
 
   sleep() {
-    this.sessionId = null;
-    this.initialized = false;
+    this.#invalidateSession();
     this.status = "ready";
     this.#closeSse();
     this.onStateChange?.();
@@ -2002,6 +2536,7 @@ export class LocalMcpGateway {
     const prevPerServerCodeMode = this.isPerServerCodeModeActive();
     const prevPerServerOverrides = this.config.perServerCodeOverrides || null;
     const prevCodeModeReadOnly = Boolean(this.config.codeModeReadOnly);
+    const prevCodeModeTimeoutSec = this.config.codeModeTimeoutSec;
     const prevUnifiedLazy = Boolean(this.config.unifiedLazyLoad);
     const prevOverflowReader = this.#isOverflowReaderEnabled();
     const nextConfig = { ...this.config, ...(gatewayConfig || {}) };
@@ -2032,6 +2567,7 @@ export class LocalMcpGateway {
       prevPerServerCodeMode !== this.isPerServerCodeModeActive() ||
       overridesChanged ||
       prevCodeModeReadOnly !== Boolean(this.config.codeModeReadOnly) ||
+      prevCodeModeTimeoutSec !== this.config.codeModeTimeoutSec ||
       prevUnifiedLazy !== Boolean(this.config.unifiedLazyLoad) ||
       prevOverflowReader !== this.#isOverflowReaderEnabled();
 
@@ -2654,6 +3190,27 @@ export class LocalMcpGateway {
     return null;
   }
 
+  #isCachedToolExplicitlyReadOnly(server, toolName) {
+    if (!server) return false;
+    const cached = this.catalog[server.id];
+    if (
+      !cached ||
+      cached.transportSig !== transportSignature(server.transport) ||
+      !Array.isArray(cached.tools) ||
+      this.#isCatalogEntryExpired(cached)
+    ) {
+      return false;
+    }
+    const meta = cached.tools.find((t) => String(t?.name || "").trim() === toolName);
+    const annotations = meta?.annotations && typeof meta.annotations === "object" ? meta.annotations : null;
+    if (!annotations) return false;
+    return annotations.readOnlyHint === true && annotations.destructiveHint !== true;
+  }
+
+  #getCodeModeMaxTimeoutMs() {
+    return Math.max(5000, Math.min(300_000, (Number(this.config.codeModeTimeoutSec) || 30) * 1000));
+  }
+
   #getUpstreamInstructions(server) {
     if (!server) return "";
     const worker = this.workers.get(server.id);
@@ -2754,8 +3311,37 @@ export class LocalMcpGateway {
     const slug = this.slugByServerId.get(server.id) || gatewaySlugForServer(server.name, server.id);
     const exact = cachedTools.find((t) => String(t?.name || "").trim() === toolName);
     if (exact) {
-      if (!CATALOG_HEAL_ERR_RE.test(String(errorText || ""))) return "";
-      const sig = formatCompactParamsSignature(exact.inputSchema, 12);
+      const text = String(errorText || "").slice(0, 4096);
+      if (!PARAM_HINT_ERR_RE.test(text)) return "";
+      const propKeys = exact.inputSchema?.properties && typeof exact.inputSchema.properties === "object"
+        ? Object.keys(exact.inputSchema.properties)
+        : [];
+      const explicitTokens = new Set();
+      for (const m of text.matchAll(/`([^`\r\n]{1,128})`|'([^'\r\n]{1,128})'|"([^"\r\n]{1,128})"/g)) {
+        const tok = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+        if (tok) explicitTokens.add(tok);
+      }
+      for (const m of text.matchAll(
+        /\b(?:param(?:eter)?|field|arg(?:ument)?|prop(?:erty)?)\s*(?::|=|\s)\s*[`"']?([A-Za-z0-9_$.-]{1,128})[`"']?(?=$|[\s.,;:!?)}\]])/gi,
+      )) {
+        if (m[1]) explicitTokens.add(m[1]);
+      }
+      const generalTokens = new Set();
+      for (const m of text.matchAll(/[A-Za-z0-9_$][A-Za-z0-9_$.-]*/g)) {
+        const tok = m[0];
+        if (tok.length >= 2) generalTokens.add(tok);
+        if (tok.includes(".") || tok.includes("-")) {
+          for (const sub of tok.split(/[.-]+/)) {
+            if (sub.length >= 2) generalTokens.add(sub);
+          }
+        }
+      }
+      const mentionedKeys = propKeys.filter((k) => {
+        if (!k) return false;
+        if (explicitTokens.has(k)) return true;
+        return k.length >= 2 && generalTokens.has(k);
+      });
+      const sig = formatCompactParamsSignature(exact.inputSchema, 12, { priorityKeys: mentionedKeys });
       const expr = singleServer
         ? this.#formatSingleServerToolExpr(exact.name, sig)
         : `${/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(slug) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exact.name) ? `mcp.${slug}.${exact.name}` : `mcp[${JSON.stringify(slug)}][${JSON.stringify(exact.name)}]`}(${sig ? `{ ${sig} }` : "{}"})`;
@@ -2968,7 +3554,7 @@ export class LocalMcpGateway {
       ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. "
       : "";
     const execTailDesc =
-      "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, else parsed text. " +
+      "Each call returns `{ isError, text, json, content, structuredContent }`; json prefers structuredContent, else parsed text (return r.json ?? r.text, never both). " +
       "Filter and aggregate first; use await mapLimit(items, n, fn), await sleep(ms), and returnContent(r.content) for image/media blocks. " +
       (this.#isOverflowReaderEnabled()
         ? "Reuse saved output via await readOverflow(id, {query, offset, limit}) using .json.content or .json.matches. "
@@ -3013,6 +3599,7 @@ export class LocalMcpGateway {
       limit: { type: "integer", minimum: 1, maximum: 200, description: `Max tools to return (default ${DEFAULT_CODE_SEARCH_LIMIT}).` },
     };
     const inlineBlock = catalogBlock ? catalogBlock.block : "";
+    const maxTimeoutMs = this.#getCodeModeMaxTimeoutMs();
     return [
       {
         name: "code_search_tools",
@@ -3043,8 +3630,8 @@ export class LocalMcpGateway {
             timeoutMs: {
               type: "integer",
               minimum: 1000,
-              maximum: 120000,
-              description: "Optional execution timeout in ms (capped by gateway setting).",
+              maximum: maxTimeoutMs,
+              description: `Optional execution timeout in ms (default and gateway cap: ${maxTimeoutMs}ms).`,
             },
           },
         },
@@ -3058,8 +3645,6 @@ export class LocalMcpGateway {
     if (detail === "brief") {
       return {
         server: slug,
-        serverName: server.name,
-        transport: server.transport?.type || "stdio",
         tool: tool.name,
         description: truncateToolDescription(rawDesc, BRIEF_SEARCH_DESC_MAX_CHARS, { collapseWhitespace: true }),
       };
@@ -3081,8 +3666,6 @@ export class LocalMcpGateway {
         : truncateToolDescription(rawDesc, DETAILED_LIST_DESC_MAX_CHARS);
     return {
       server: slug,
-      serverName: server.name,
-      transport: server.transport?.type || "stdio",
       tool: tool.name,
       call: callExpr,
       ...(returnsSig ? { returns: returnsSig } : {}),
@@ -3163,6 +3746,11 @@ export class LocalMcpGateway {
       isUnified: false,
     });
 
+    const matchedServersSummary = serverFilter
+      ? serversSummary.filter((s) => s.slug.toLowerCase() === serverFilter || s.name.toLowerCase() === serverFilter)
+      : serversSummary;
+    const responseServers = matchedServersSummary.length > 0 ? matchedServersSummary : serversSummary;
+
     return {
       content: [
         {
@@ -3170,7 +3758,7 @@ export class LocalMcpGateway {
           text: JSON.stringify(
             {
               ...(readOnly ? { readOnlyGuard: true, blockedCount } : {}),
-              servers: serversSummary,
+              servers: responseServers,
               totalMatched,
               returned: matches.length,
               ...(notFoundTools ? { notFoundTools } : {}),
@@ -3310,6 +3898,48 @@ export class LocalMcpGateway {
     });
   }
 
+  #terminateCodeRunner(child, { graceful = false } = {}) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      let graceTimer = null;
+      const settle = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(graceTimer);
+        clearTimeout(hardTimer);
+        child.off("exit", settle);
+        child.off("close", settle);
+        resolve();
+      };
+      const forceKill = () => {
+        if (done || child.exitCode !== null || child.signalCode !== null) return settle();
+        try {
+          if (process.platform !== "win32") {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+          } else {
+            child.kill("SIGKILL");
+          }
+        } catch {
+          settle();
+        }
+      };
+      const hardTimer = setTimeout(settle, 1500);
+      hardTimer.unref?.();
+      child.once("exit", settle);
+      child.once("close", settle);
+      if (graceful) {
+        try { child.stdin?.end(); } catch { /* ignore */ }
+        graceTimer = setTimeout(forceKill, 120);
+        graceTimer.unref?.();
+      } else {
+        forceKill();
+      }
+    });
+  }
+
   async #runCodeModeScript(scopeServers, args = {}, targetId = "", signal = null, endpointSlug = "code") {
     const code = typeof args?.code === "string" ? args.code : "";
     if (!code.trim()) {
@@ -3334,8 +3964,13 @@ export class LocalMcpGateway {
     const startedAt = Date.now();
     const requestToken = this.config.token;
     const scopeSignatures = new Map(scopeServers.map((s) => [s.id, transportSignature(s.transport)]));
-    const maxTimeoutMs = Math.max(5000, Math.min(120_000, (Number(this.config.codeModeTimeoutSec) || 30) * 1000));
-    const timeoutMs = Math.max(1000, Math.min(maxTimeoutMs, Number(args?.timeoutMs) || maxTimeoutMs));
+    const maxTimeoutMs = this.#getCodeModeMaxTimeoutMs();
+    const requestedTimeoutMs = Number(args?.timeoutMs);
+    const wasTimeoutClamped = Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > maxTimeoutMs;
+    const timeoutMs = Math.max(
+      1000,
+      Math.min(maxTimeoutMs, Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0 ? requestedTimeoutMs : maxTimeoutMs),
+    );
     const scopeBySlug = new Map();
     const slugs = [];
     const exactLower = new Set();
@@ -3439,18 +4074,20 @@ export class LocalMcpGateway {
         runAbort.abort();
         // Keep the global slot occupied until the runner has actually exited,
         // then prewarm the next pristine runner so idle timeout starts post-run.
-        void killProcessTree(child)
+        // Code Mode runners run under --permission without child-process spawning,
+        // so direct exit/SIGKILL avoids slow Windows taskkill.exe startup overhead.
+        const runnerDone = this.#terminateCodeRunner(child, { graceful: diagnostics?.type === "done" })
           .finally(() => {
             this.activeCodeRunners.delete(child);
             this.#prewarm();
-          })
-          .then(() => this.#applyOutputCompression(mcpResult, {
-            serverSlug: endpointSlug === "code" ? "mcp-code" : endpointSlug,
-            toolName: "code_execute",
-            targetId: overflowScope,
-          }))
-          .catch(() => mcpResult)
-          .then((result) => {
+          });
+        const compressedResult = this.#applyOutputCompression(mcpResult, {
+          serverSlug: endpointSlug === "code" ? "mcp-code" : endpointSlug,
+          toolName: "code_execute",
+          targetId: overflowScope,
+        }).catch(() => mcpResult);
+        void Promise.all([runnerDone, compressedResult])
+          .then(([, result]) => {
             // Track the actual outgoing payload separately from Layer 1.
             const { structuredContent, ...payload } = result;
             execution.finalReturnedChars = JSON.stringify(payload).length;
@@ -3465,9 +4102,12 @@ export class LocalMcpGateway {
       const onExternalAbort = () => runAbort.abort();
 
       const timer = setTimeout(() => {
+        const clampNote = wasTimeoutClamped
+          ? ` (requested ${Math.round(requestedTimeoutMs)}ms was capped to gateway codeModeTimeoutSec=${Math.round(maxTimeoutMs / 1000)}s)`
+          : "";
         finish({
           isError: true,
-          content: [{ type: "text", text: `Code Mode execution timed out after ${timeoutMs}ms` }],
+          content: [{ type: "text", text: `Code Mode execution timed out after ${timeoutMs}ms${clampNote}` }],
         }, "timed_out");
       }, timeoutMs);
       timer.unref?.();
@@ -3576,9 +4216,10 @@ export class LocalMcpGateway {
                 },
                 {
                   countCall: true,
-                  timeoutMs: Math.min(Math.max(1, timeoutMs - (Date.now() - startedAt)) + 250, DEFAULT_CALL_TIMEOUT_MS),
+                  timeoutMs: Math.min(Math.max(1, timeoutMs - (Date.now() - startedAt)) + 250, Math.max(DEFAULT_CALL_TIMEOUT_MS, maxTimeoutMs)),
                   signal: runAbort.signal,
                   beforeDispatch: () => { assertScope(targetSrv); call.dispatched = true; },
+                  retryOnTransientDisconnect: this.#isCachedToolExplicitlyReadOnly(targetSrv, toolName),
                 },
               );
             } catch (err) {
@@ -3739,7 +4380,14 @@ export class LocalMcpGateway {
         }
       });
 
-      sendToRunner({ type: "run", code, slugs, defaultSlug, timeoutMs });
+      sendToRunner({
+        type: "run",
+        code,
+        slugs,
+        defaultSlug,
+        timeoutMs,
+        ...(wasTimeoutClamped ? { cappedFromTimeoutMs: Math.round(requestedTimeoutMs) } : {}),
+      });
       if (signal?.aborted) runAbort.abort();
     });
   }
@@ -3917,13 +4565,18 @@ export class LocalMcpGateway {
       isUnified: true,
     });
 
+    const matchedServersSummary = serverFilter
+      ? serversSummary.filter((s) => s.slug.toLowerCase() === serverFilter || s.name.toLowerCase() === serverFilter)
+      : serversSummary;
+    const responseServers = matchedServersSummary.length > 0 ? matchedServersSummary : serversSummary;
+
     return {
       content: [
         {
           type: "text",
           text: JSON.stringify(
             {
-              servers: serversSummary,
+              servers: responseServers,
               totalMatched,
               returned: matches.length,
               ...(notFoundTools ? { notFoundTools } : {}),
@@ -4000,7 +4653,10 @@ export class LocalMcpGateway {
       rawResult = await worker.request(
         "tools/call",
         { name: resolved.toolName, arguments: toolArgs },
-        { countCall: true },
+        {
+          countCall: true,
+          retryOnTransientDisconnect: this.#isCachedToolExplicitlyReadOnly(resolved.server, resolved.toolName),
+        },
       );
     } catch (err) {
       this.#maybeAutoHealCatalogFromCallError(resolved.server.id, err);
@@ -4286,6 +4942,7 @@ export class LocalMcpGateway {
         };
       }
 
+      const targetServer = scopeServers.find((s) => s.id === targetServerId) || null;
       try {
         const rawResult = await worker.request(
           "tools/call",
@@ -4293,7 +4950,10 @@ export class LocalMcpGateway {
             name: upstreamToolName,
             arguments: params?.arguments && typeof params.arguments === "object" ? params.arguments : {},
           },
-          { countCall: true },
+          {
+            countCall: true,
+            retryOnTransientDisconnect: this.#isCachedToolExplicitlyReadOnly(targetServer, upstreamToolName),
+          },
         );
         if (rawResult?.isError) this.#maybeAutoHealCatalogFromCallError(targetServerId, rawResult);
         const serverSlug = this.slugByServerId.get(targetServerId) || "mcp";

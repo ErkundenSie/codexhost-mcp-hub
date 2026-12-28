@@ -70,7 +70,7 @@ export function normalizeGatewayConfig(raw) {
   const parsedCodeTimeout = raw.codeModeTimeoutSec == null || raw.codeModeTimeoutSec === ""
     ? NaN : Number(raw.codeModeTimeoutSec);
   const codeModeTimeoutSec =
-    Number.isFinite(parsedCodeTimeout) && parsedCodeTimeout >= 5 && parsedCodeTimeout <= 120
+    Number.isFinite(parsedCodeTimeout) && parsedCodeTimeout >= 5 && parsedCodeTimeout <= 300
       ? Math.round(parsedCodeTimeout)
       : DEFAULT_GATEWAY_CODE_TIMEOUT_SEC;
   const parsedMaxChars = raw.outputMaxChars == null || raw.outputMaxChars === ""

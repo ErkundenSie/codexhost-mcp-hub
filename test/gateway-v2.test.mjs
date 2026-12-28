@@ -1163,3 +1163,26 @@ test("servers tab route tooltip syncs perServerCodeOverrides and runtime perServ
     );
   }
 });
+
+test("code execution timeout defaults to 30s, exposes 300s preset in drawer, and persists cleanly", async t => {
+  assert.equal(createDefaultGateway().codeModeTimeoutSec, 30);
+  for (const preset of [15, 30, 60, 120, 300]) {
+    assert.equal(normalizeGatewayConfig({ codeModeTimeoutSec: preset }).codeModeTimeoutSec, preset);
+  }
+  assert.equal(normalizeGatewayConfig({ codeModeTimeoutSec: 301 }).codeModeTimeoutSec, 30);
+  assert.equal(normalizeGatewayConfig({ codeModeTimeoutSec: 4 }).codeModeTimeoutSec, 30);
+
+  const h = setup(t);
+  h.overview.gateway.routingMode = "code";
+  await h.open();
+  const select = h.render().querySelector('[id="mh-gw-code-timeout-select"]');
+  assert.equal(select.getAttribute("data-value"), "30");
+  await select.fire("click");
+  const optionValues = h.render().querySelectorAll(".mh-dd-option").map(n => n.getAttribute("data-value"));
+  assert.deepEqual(optionValues, ["15", "30", "60", "120", "300"]);
+  await h.render().querySelector(".mh-dd-menu").querySelector('[data-value="300"]').fire("click");
+  assert.equal(h.state.gatewayDrawerDraft.codeModeTimeoutSec, 300);
+  await h.render().querySelector(".mh-gw-save-config-btn").fire("click");
+  await h.state._gwQueue;
+  assert.equal(h.calls[0].params.codeModeTimeoutSec, 300);
+});

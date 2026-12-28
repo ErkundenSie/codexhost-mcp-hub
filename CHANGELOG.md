@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v2.10.3] - 2026-12-28
+
+### ✨ Code Mode 超时、签名与结果压缩优化
+- **Code Mode 执行超时扩展至 300 秒档位**：在保持默认 `30s` 不变的前提下，将允许范围扩展为 `5–300s`，网关配置抽屉新增 `300s` 预设并同步更新双语 README；`code_execute` 工具 Schema 暴露实时超时上限，并在 `sleep()` 触发截断时给出清晰的上限提示。
+- **紧凑参数签名、返回类型与错误提示增强**：在字符预算紧张时优先保留必填参数与必填输出字段，采用 O(N log N) 降级策略先将冗长类型退化为 `unknown` 而不丢弃字段名，避免在全部紧凑字段可容纳时误留省略标记；修复 `invalid parameter` / `missing` / ``Pass `field` `` 错误提示匹配，改用有界 O(N) 词元提取并支持单字符参数名；按服务过滤 `code_search_tools` / `hub_search_tools` 时精简冗余字段，并在 `code_execute` 说明中强化 `return r.json ?? r.text` 指引。
+- **按预算比例保留 JSON 压缩与全预算合法 JSON 兜底**：大结果压缩按字符预算比例动态保留长字符串字段；收紧所有预算档位（含 22 字符以下极小预算及多文本块空间回收）的 JSON 兜底逻辑，确保输出严格不超过预算且始终可被 `JSON.parse()` 合法解析。
+
+### 🛡️ HTTP 上游会话与断连恢复加固
+- **严格收口 HTTP 400 会话识别**：仅对去除标准包装后完整锚定的 MCP 传输层 `mcp-session-id` / `No valid session ID provided` 拒绝响应执行自动恢复，先拦截应用层/参数/配置类 400 错误并禁止对写操作在歧义 400 下重放，同时保留标准 HTTP 404 会话过期恢复。
+- **并发会话代际对齐与安全重放校验**：为 `HttpUpstreamWorker` 引入单调会话代际（`sessionGeneration`），在异步 `resolveAuthHeaders` / 构建请求头前后校验已初始化状态与代际一致性，防止并发延迟失败清空新会话或发出未初始化请求；自动断连重试严格要求缓存目录未过期且满足 `readOnlyHint: true` 且 `destructiveHint !== true`，并显式排除 JSON-RPC 应用错误、HTTP 状态错误与取消错误。
+- **回归测试扩展**：自动化回归测试扩展至 **351 项全部通过**。
+
 ## [v2.10.2] - 2026-12-23
 
 ### ✨ Code Mode、搜索与协议体验升级
