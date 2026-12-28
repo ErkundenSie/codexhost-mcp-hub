@@ -3547,9 +3547,9 @@ export class LocalMcpGateway {
     const execScopeDesc = singleServerSlug
       ? `Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access ONLY to scoped MCP server "${singleServerSlug}" via ` +
         `\`await tools.<tool>(args)\` / \`await tools["<tool>"](args)\` / \`await callTool("<tool>", args)\` ` +
-        `(also compatible with \`await mcp[${JSON.stringify(singleServerSlug)}]["<tool>"](args)\`) and \`await listTools(query?)\`. `
+        `(also compatible with \`await mcp[${JSON.stringify(singleServerSlug)}]["<tool>"](args)\`) and \`await listTools(query?)\` (returns \`{ tools: [...], servers, totalMatched, returned }\`). `
       : "Execute an async JavaScript body in a restricted local Node runner (not an OS security sandbox) with access to scoped MCP tools via " +
-        "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)`. ";
+        "`await mcp[\"<server>\"][\"<tool>\"](args)` or `await callTool(server, tool, args)` and `await listTools(server?, query?)` (returns `{ tools: [...], servers, totalMatched, returned }`). ";
     const execGuardPrefix = readOnly
       ? "Read-only guard is active: destructive and write-like MCP tools are blocked before dispatch. "
       : "";

@@ -1510,6 +1510,7 @@ test("Per-server Code Mode degrades cleanly across 4 tiers within configurable d
 
   const smallTools = await listFor("alpha");
   assert.ok(smallTools[1].description.length <= budget);
+  assert.match(smallTools[1].description, /listTools\(query\?\)` \(returns `\{ tools: \[\.\.\.\], servers, totalMatched, returned \}`\)/);
   assert.match(smallTools[1].description, /call directly without needing code_search_tools first/);
   assert.match(smallTools[0].description, /Compact signatures are already listed/);
 
@@ -3465,10 +3466,11 @@ test("Compact signatures prioritize required params, error hints match 'invalid 
   const unmatchedPayload = JSON.parse(unmatchedSearch.json.result.content[0].text);
   assert.deepEqual(unmatchedPayload.servers.map((s) => s.slug).sort(), ["extra", "one"]);
 
-  // code_execute description reminds callers not to return both r.json and r.text
+  // code_execute description reminds callers not to return both r.json and r.text, and documents listTools() return shape
   const toolsList = await h.rpc({ jsonrpc: "2.0", id: 103, method: "tools/list", params: {} });
   const execTool = toolsList.json.result.tools.find((item) => item.name === "code_execute");
   assert.match(execTool.description, /return r\.json \?\? r\.text, never both/);
+  assert.match(execTool.description, /listTools\(server\?, query\?\)` \(returns `\{ tools: \[\.\.\.\], servers, totalMatched, returned \}`\)/);
 
   // Error hints fire on "Missing or invalid parameter: path" and "Pass `dbx_connection`"
   const hintCheck = await h.execute(`
